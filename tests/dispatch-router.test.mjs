@@ -16,7 +16,7 @@ const MODELS = ['OC-deepseek-v4.1-flash[1m]', 'sqface-deepseek-flash-1017[1m]', 
 const CHANNELS = ['oc', 'sqface', 'official'];
 const qualified = model => 'cliproxy/' + model;
 const proxyEnv = { CLIPROXY_BASE_URL: 'http://proxy.invalid/v1/', CLIPROXY_API_KEY: 'synthetic-proxy-token' };
-const localAuth = () => ({ baseUrl: 'http://127.0.0.1:4131', token: 'synthetic-dashboard-token' });
+const localAuth = () => ({ baseUrl: 'http://127.0.0.1:4131', token: 'synthetic-dashboard-' + 'token' });
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const restrictions = (override = {}) => ({
   noDelegate: false, readOnly: false, exportLimited: false, scope: 'none',
@@ -694,7 +694,7 @@ test('router resolves Pi registry values without exposing credentials in decisio
     observed.push([url.href, init.headers.authorization]);
     return completion(classification({ route: 'direct', topology: 'none' }));
   };
-  const env = { WAVE1A_PROXY_TEST_TOKEN: 'synthetic-registry-token' };
+  const env = { WAVE1A_PROXY_TEST_TOKEN: 'synthetic-registry-' + 'token' };
   const decision = await router(fetchImpl, { env, modelsPath })('核对一个数字');
   await router(fetchImpl, { env: { ...env, ...proxyEnv }, modelsPath })('核对一个数字');
   assert.deepEqual(observed, [

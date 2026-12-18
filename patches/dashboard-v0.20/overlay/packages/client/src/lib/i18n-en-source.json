@@ -293,7 +293,7 @@
   "packages.installAllMissing": "Install all missing",
   "packages.installApp": "Install app",
   "packages.installPackage": "Install Package",
-  "packages.installPiDashboardForQuickAccess": "Install PI Dashboard for quick access",
+  "packages.installPiDashboardForQuickAccess": "Install Lattice for quick access",
   "packages.installScope": "Install scope",
   "packages.installTo": "Install to",
   "packages.installViaChocolatey": "Install via Chocolatey:",

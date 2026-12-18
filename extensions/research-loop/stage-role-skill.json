@@ -178,5 +178,28 @@
       "3-review"
     ],
     "sessionBound": true
+  },
+  "reviewTriggers": {
+    "addsPermanentRole": false,
+    "waivesExistingMandatoryGates": false,
+    "reusePolicy": "Reuse an existing verified review only when charterHash, role, materialsDigest, and questionDigest all match and source evidence remains valid.",
+    "triggers": {
+      "high_cost_experiment_launch": {
+        "roles": ["research-critic", "evidence-auditor"],
+        "criteria": "Project budget share threshold or non-repeatable trial opportunity",
+        "mandatoryGatesPreserved": ["preregister", "budget-and-scope-check"]
+      },
+      "core_conclusion_adopt_or_overturn": {
+        "roles": ["research-critic", "evidence-auditor"],
+        "criteria": "Adopting or overturning a core scientific conclusion",
+        "mandatoryGatesPreserved": ["review-gate", "claim-gate"]
+      },
+      "full_manuscript_delivery": {
+        "roles": ["research-critic", "evidence-auditor"],
+        "optionalColdRead": true,
+        "nonInterchangeable": "Manuscript cold-read and independent raw-evidence audit cannot substitute for each other.",
+        "mandatoryGatesPreserved": ["review-gate", "claim-gate", "publish-authorization"]
+      }
+    }
   }
 }

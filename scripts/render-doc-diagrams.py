@@ -381,7 +381,7 @@ def doc_architecture_overview() -> str:
         <div class="header-left">
           <div class="title-row">
             <span class="num-badge">01</span>
-            <h1>Pi Research Harness 总体架构与双模式协同</h1>
+            <h1>Lattice 总体架构与双模式协同</h1>
           </div>
           <div class="subtitle">单会话内快速派发 Subagents · 项目工作台参考 Claude Code Agent Teams 编排 Multi-Agents</div>
         </div>
@@ -522,7 +522,7 @@ def doc_architecture_overview() -> str:
               <span class="pill indigo">主 Agent Plan 完成进度条</span>
               <span class="pill indigo">L0→L1→L2→L3→L4 原地展开（不切屏）</span>
               <span class="pill amber">to: "peers" 广播</span>
-              <span class="pill amber">8 条上限 + peerSettled</span>
+              <span class="pill amber">防循环保护 + peerSettled</span>
             </div>
           </div>
         </div>
@@ -655,9 +655,9 @@ def doc_subagent_routing() -> str:
               <span class="tag violet">按需升级</span>
             </div>
             <div class="chain">
-              <span class="pill violet">1. gpt-6.2-astra(high)</span>
+              <span class="pill violet">1. gpt-6.3-astra(high)</span>
               <span>→ 未解决且确需深度推理 →</span>
-              <span class="pill violet">2. gpt-6.2-astra(xhigh)</span>
+              <span class="pill violet">2. gpt-6.3-astra(xhigh)</span>
             </div>
             <div class="pill-row">
               <span class="pill"><b>evidence-auditor</b>（疑难证据交叉验证与根因定位）</span>
@@ -929,8 +929,8 @@ def doc_multiagent_topology() -> str:
               <div style="font-size:11.5px; color:#475569;">仅发进展/决策，跳过已结束节点。</div>
             </div>
             <div class="guard-card">
-              <div style="font-size:12px; font-weight:700; color:#0F172A; margin-bottom:3px;">防死循环配额上限</div>
-              <div style="font-size:11.5px; color:#475569;">同对队友单 Plan 最多 <b>8 条（4 轮）</b>直聊。</div>
+              <div style="font-size:12px; font-weight:700; color:#0F172A; margin-bottom:3px;">防循环保护</div>
+              <div style="font-size:11.5px; color:#475569;">支持设置同一对队友的消息上限；无法收敛时升级给父会话。</div>
             </div>
             <div class="guard-card">
               <div style="font-size:12px; font-weight:700; color:#0F172A; margin-bottom:3px;"><span class="mono">peerSettled</span> 保护</div>

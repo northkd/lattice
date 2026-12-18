@@ -9,7 +9,7 @@ npm run check:syntax
 npm run check:release
 ```
 
-安装完成后的测试覆盖独立宿主及 Pi 运行时。接口联调使用临时目录和合成会话。可通过 `PI_RESEARCH_TEST_CADDY` 指定本机 Caddy 来运行反代测试。新前端使用 [HTTP 和 WebSocket 接口](../extensions/research-host/API.md)。`config/dashboard-v020.json` 固定 Dashboard 上游提交，并逐文件记录 `patches/dashboard-v0.20/overlay/` 的源码摘要。`scripts/prepare-dashboard.sh` 将覆盖文件应用到新的 checkout；安装完成后可用 `node scripts/apply-dashboard-v020.mjs .runtime/dashboard-source --verify` 复核。历史快照见 [0.20 分支](https://github.com/northkd/pi-research-harness/tree/0.20)。
+安装完成后的测试覆盖独立宿主及 Pi 运行时。接口联调使用临时目录和合成会话。可通过 `PI_RESEARCH_TEST_CADDY` 指定本机 Caddy 来运行反代测试。新前端使用 [HTTP 和 WebSocket 接口](../extensions/research-host/API.md)。`config/dashboard-v020.json` 固定 Dashboard 上游提交，并逐文件记录 `patches/dashboard-v0.20/overlay/` 的源码摘要。`scripts/prepare-dashboard.sh` 将覆盖文件应用到新的 checkout；安装完成后可用 `node scripts/apply-dashboard-v020.mjs .runtime/dashboard-source --verify` 复核。历史快照见 [0.20 分支](https://github.com/northkd/lattice/tree/0.20)。
 
 ## 主线监督开发
 

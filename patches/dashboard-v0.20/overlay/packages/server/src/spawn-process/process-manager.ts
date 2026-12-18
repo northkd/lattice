@@ -175,6 +175,7 @@ export function getKeeperManager(): KeeperManager {
 // ── Public API ─────────────────────────────────────────────────────────────
 
 export interface SessionOptions {
+  researchLaunch?: { id: string; attach(transportId:string, keeper:ChildProcess, sockPath?:string):void };
   sessionFile?: string;
   mode?: "continue" | "fork";
   strategy?: SpawnStrategy;
@@ -889,6 +890,8 @@ export async function spawnPiSession(
   const opts = policy ? mergeCwdPolicy(policy, baseOpts) : baseOpts;
 
   const mechanism = chooseMechanism(opts, opts?.electronMode ?? false);
+  if (options?.researchLaunch && (mechanism !== 'headless' || opts.childCmd?.length || process.platform !== 'linux'
+      || opts.researchLaunch !== options.researchLaunch)) throw Error('research-native-launch-unavailable');
 
   let result: SpawnResult;
   switch (mechanism) {
@@ -1055,7 +1058,7 @@ async function spawnHeadless(cwd: string, options?: SessionOptions): Promise<Spa
   // bind the supervisor too (design D3a, D5). A fallback here is recorded and
   // the session simply runs uncapped.
   const heaped = applySessionHeap(piCmd, rt, "headless");
-  return spawnHeadlessViaKeeper(cwd, env, args, heaped.argv);
+  return spawnHeadlessViaKeeper(cwd, env, args, heaped.argv, options?.researchLaunch);
 }
 
 /**
@@ -1094,7 +1097,10 @@ async function spawnHeadlessViaKeeper(
   env: NodeJS.ProcessEnv,
   piArgs: string[],
   piCmd: string[],
+  researchLaunch?: SessionOptions['researchLaunch'],
 ): Promise<SpawnResult> {
+  delete env.PI_KEEPER_RESEARCH_LAUNCH;
+  if (researchLaunch) env.PI_KEEPER_RESEARCH_LAUNCH = researchLaunch.id;
   // sessionId is what the keeper uses to derive its UDS / named-pipe path.
   // This is a TRANSPORT-side identifier, distinct from pi's session UUID
   // (which only exists once pi's RPC mode boots). We mint a fresh one per
@@ -1143,6 +1149,8 @@ async function spawnHeadlessViaKeeper(
     };
   }
 
+  // Subscribe before the crash window: an early native exit is still evidence.
+  researchLaunch?.attach(transportId, result.process, result.sockPath);
   // Crash-detection window on the keeper process itself. Keeper applies
   // its own 300 ms window to pi internally; this catches keeper-side
   // failures (bind failure, pi-spawn-error, etc.) that exit the keeper

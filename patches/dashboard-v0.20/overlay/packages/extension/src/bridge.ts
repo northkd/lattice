@@ -185,6 +185,7 @@ function initBridge(pi: ExtensionAPI) {
     isConnected: () => inst.connection?.isConnected === true,
     send: (frame) => inst.connection.send(frame),
   });
+  inst.requestTranslationStatus = (options) => translationBridge.requestStatus(options);
   // Non-message usage drain cursor (usage / compaction / branch_summary
   // entries → `usage_recorded`). Baselined at every session_start (init,
   // reload, new/fork/resume) from the same snapshot as `usageSeed`; a
@@ -1268,7 +1269,7 @@ function initBridge(pi: ExtensionAPI) {
         // kick it once the register frame is on the wire. If session_start runs
         // later, its post-replay kick covers that order instead.
         inst.refreshNativeSubagents?.();
-        translationBridge.requestStatus();
+        translationBridge.requestStatus({ invalidate: false });
       });
     },
     onClose: () => {
@@ -1334,6 +1335,7 @@ function initBridge(pi: ExtensionAPI) {
       // projection with the socket. Re-query after the replay window closes
       // (events sent inside it are dropped) instead of restoring an idle poll.
       inst.refreshNativeSubagents?.();
+      translationBridge.requestStatus({ invalidate: false });
       // If agent is mid-turn, send synthetic agent_start so server sets status to "streaming"
       // `synthetic` lets the server's end-of-session scan see past it (D4).
       if (getBridgeState().isAgentStreaming) {
@@ -1583,7 +1585,7 @@ function initBridge(pi: ExtensionAPI) {
         type: "prompt_received",
         sessionId: inst.sessionId,
         fresh: !wasStreaming,
-        ...(promptId && !buffered ? { promptId } : {}),
+        ...(promptId && !buffered && !isResearchDispatchReceiptId(promptId) ? { promptId } : {}),
       });
       const expanded = expandPromptTemplateFromDisk(text, process.cwd(), pi);
       if (buffered) {
@@ -1612,7 +1614,16 @@ function initBridge(pi: ExtensionAPI) {
   const handleResearchReceipt = createResearchReceiptHandler({
     handle: handleCommand,
     getSessionId: () => inst.sessionId,
-    readHistory: () => inst.cachedCtx?.sessionManager?.getBranch?.() ?? [],
+    // Reconnect can follow a branch switch. Search the entire native session
+    // for this exact envelope, never infer absence from the selected branch.
+    readHistory: () => inst.cachedCtx?.sessionManager?.getEntries?.(),
+    isPromptQueued: (sessionId: string, _id: string, text: string) => {
+      const ctx = inst.cachedCtx;
+      if (!isActive() || !inst.sessionReady || sessionId !== inst.sessionId || !ctx) return undefined;
+      if (inst.bridgeSteering.includes(text) || bridgeFollowUp.views().length) return true;
+      if (getBridgeState().isAgentStreaming || ctx.isIdle?.() !== true) return undefined;
+      return ctx.hasPendingMessages?.();
+    },
     sendAck: message => inst.connection.send(message),
   });
   commandHandler.handle = async message => await handleResearchReceipt(message);

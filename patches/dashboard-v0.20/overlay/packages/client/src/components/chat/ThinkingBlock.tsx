@@ -1,6 +1,7 @@
 import { mdiChevronDown, mdiChevronRight, mdiHeadLightbulb } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import { useEffect, useRef, useState } from "react";
+import { useThinkingBlockTranslation } from "../../hooks/useThinkingTranslation.js";
 import { t as i18nT } from "../../lib/i18n/i18n.js";
 import { ElapsedBadge } from "../session/ElapsedBadge.js";
 import { MarkdownContent } from "../preview/MarkdownContent.js";
@@ -72,6 +73,8 @@ export function ThinkingBlock({
   inlineFlow,
   onExpandedChange,
 }: Props) {
+  // Replace completed reasoning sections directly with session translations when available.
+  const displayedContent = useThinkingBlockTranslation(content);
   // Live blocks mount expanded (0 disables the TIMER, not the open state);
   // replayed blocks mount collapsed. The streaming block uses defaultExpanded.
   const [expanded, setExpanded] = useState(streamedLive ?? defaultExpanded);
@@ -192,7 +195,7 @@ export function ThinkingBlock({
               : "mt-1 ml-4 p-2 bg-purple-500/5 rounded-xl shadow-md border border-purple-500/10 text-xs text-[var(--text-secondary)] overflow-x-auto max-h-[400px] overflow-y-auto"
           }
         >
-          <MarkdownContent content={content} />
+          <MarkdownContent content={displayedContent} />
           {isStreaming && (
             <span className="inline-block w-1.5 h-3 bg-purple-400/50 animate-pulse ml-0.5" />
           )}

@@ -107,8 +107,8 @@ function taskReadOnly(text) {
     const englishTarget = english?.[1].split(/\s+(?:and|or|nor)\s+(?:(?:do not|don't|must not|should not|never)\s+)?(?=(?:run|execute|modify|edit|write|change)\b)/i, 1)[0];
     if (english && /^(?:to\s+)?(?:(?:any|all|the|project|workspace|existing|source)\s+)*(?:files?|anything|everything|project|repository|workspace|code)?(?:\s+at all)?$/i.test(englishTarget)) return true;
     const chinese = clause.replace(/^(?:(?:本|当前|整个|全部)(?:任务|会话|工作|项目)\s*)(?:(?:必须|应当|应|需|须)\s*)?(?:(?:保持|为|是|设为|采用)\s*)?/, '')
-      .split(/(?:、|并且|并|且|或者|或|以及)\s*(?:(?:不要|不得|禁止|不允许|不能|不可|严禁)\s*)?(?=(?:运行|执行|修改|编辑|写入|写文件|改动|更改|进行))/, 1)[0].trim();
-    return /^(?:(?:只读|仅读)(?:$|[:：]|模式|分析|审查|评审|查看)|只做分析|仅做分析|只审查|仅审查|只评审|仅评审|只查看|仅查看|只分析|仅分析)/.test(chinese)
+      .split(/(?:、|并且|并|且|或者|或|以及)\s*(?:(?:不要|不得|禁止|不允许|不能|不可|严禁)\s*)?(?=(?:运行|执行|修改|编辑|写入|写文件|改动|更改|进行|转派|委派|派发|外发))/, 1)[0].trim();
+    return /^(?:(?:只读|仅读)(?:$|[:：、]|模式|分析|审查|评审|查看)|只做分析|仅做分析|只审查|仅审查|只评审|仅评审|只查看|仅查看|只分析|仅分析)/.test(chinese)
       || /^(?:不要|不得|禁止|不允许|不能|不可|严禁)\s*(?:修改|编辑|写入|写文件|改动|更改)\s*(?:(?:任何|所有|全部)?(?:项目|工作区)?(?:文件|内容|代码)|任何东西)?$/.test(chinese)
       || /^(?:不要|不得|禁止|不允许|不能|不可|严禁)(?:进行)?(?:任何|所有|全部)?(?:修改|编辑|写入|改动|更改)$/.test(chinese);
   });
@@ -123,7 +123,7 @@ export function detectDelegationRestrictions(text) {
   const value = typeof text === 'string' ? text : '';
   const noDelegate = /\b(?:do not|don't|must not|should not|never)\s+(?:(?:use|call|spawn|dispatch|continue|resume|restart|enable)\s+)?(?:(?:a|an|the)\s+)?(?:sub-?agents?|agents?|delegat(?:e|ion|ing)|dispatch(?:ing)?)\b/i.test(value)
     || /\bno\s+(?:sub-?agents?|delegation|delegating|dispatch(?:ing)?)\b/i.test(value)
-    || /(?:不要|不得|禁止|别|无需|不需要)\s*(?:(?:再|又|去|继续|恢复|马上|立刻|使用|调用|派发|委派|启用)\s*)*(?:子代理|子智能体|subagent|多智能体|多\s*agent|代理|委派|派发)/i.test(value)
+    || /(?<!解除|取消)(?:不要|不得|禁止|别|无需|不需要)\s*(?:(?:再|又|去|继续|恢复|马上|立刻|使用|调用|派发|委派|转派|启用)\s*)*(?:子代理|子智能体|subagent|多智能体|多\s*agent|代理|委派|派发|转派)/i.test(value)
     || /(?:只|仅)(?:能|需|用)?\s*(?:直接|自己)\s*(?:执行|处理|做)/i.test(value);
   const readOnly = taskReadOnly(value);
   const exportLimited = /\b(?:do not|don't|must not|never)\s+(?:send|share|export|upload|forward)\b[^.\n]{0,80}\b(?:external|third[- ]party|outside|model|provider)\b/i.test(value)
@@ -142,22 +142,25 @@ function detectDelegationResume(text, current) {
   const value = instructionClauses(text)
     .map(clause => clause.replace(/^(?:本|当前|整个|全部)(?:任务|会话|工作|项目)\s*/, ''))
     .filter(clause =>
-    /^(?:you (?:may|can)\b|ok(?:ay)? to\b|go ahead and\b|feel free to\b|(?:delegation|sub-?agents?|external|third[- ]party)\b|(?:resume|restart|continue|enable)\s+delegation\b|delegate\s+again\b|(?:use|call|spawn|dispatch)\s+(?:(?:a|the)\s+)?sub-?agents?\b|read[- ]?write\b|可以|允许|同意|恢复|继续|尽管|使用子代理|调用子代理|派发子代理|委派子代理|启用子代理)/i.test(clause)
-    && !/\b(?:not|never|cannot|can't|no|if|unless|example|diagnostic)\b|[?？()（）]|不(?:允许|得|能|可|要)|禁止|严禁|吗|示例|诊断/i.test(clause)
+    /^(?:you (?:may|can)\b|ok(?:ay)? to\b|go ahead and\b|feel free to\b|(?:delegation|sub-?agents?|external|third[- ]party)\b|(?:resume|restart|continue|enable)\s+delegation\b|delegate\s+again\b|(?:use|call|spawn|dispatch)\s+(?:(?:a|the)\s+)?sub-?agents?\b|read[- ]?write\b|可以|允许|同意|恢复|继续|尽管|使用子代理|调用子代理|派发子代理|委派子代理|启用子代理|解除|取消)/i.test(clause)
+    && !/\b(?:not|never|cannot|can't|no|if|unless|example|diagnostic)\b|[?？()（）]|不(?:允许|得|能|可|要)|严禁|吗|示例|诊断/i.test(clause)
+    && (!/禁止/.test(clause) || /^(?:解除|取消)\s*禁止(?:转派|委派|派发|外发|修改|写入)/.test(clause))
   ).join('\n');
   const delegation = !current.noDelegate && (
-    /\b(?:you may|you can|ok(?:ay)? to|go ahead and|feel free to)\s+(?:now\s+)?(?:delegate|use\s+(?:a\s+)?sub-?agents?|spawn\s+(?:a\s+)?sub-?agents?)\b/i.test(value)
+    /\b(?:you may|you can|ok(?:ay)? to|go ahead and|feel free to)\s+(?:now\s+)?(?:delegate|use\s+(?:a|the)?\s*sub-?agents?|spawn\s+(?:a|the)?\s*sub-?agents?)\b/i.test(value)
     || /\b(?:delegation|sub-?agents?)\s+(?:is|are)\s+(?:allowed|enabled|permitted|ok(?:ay)?)\b/i.test(value)
     || /\b(?:resume|restart|continue|enable)\s+delegation\b/i.test(value)
     || /\bdelegate\s+again\b/i.test(value)
     || /\b(?:use|call|spawn|dispatch)\s+(?:a\s+|the\s+)?sub-?agents?\b/i.test(value)
-    || /(?:可以|允许|同意|恢复|继续|尽管)\s*(?:使用|调用|派发|委派|启用)?\s*(?:子代理|子智能体|subagent|多智能体|多\s*agent|委派|派发)/i.test(value)
+    || /(?:可以|允许|同意|恢复|继续|尽管)\s*(?:使用|调用|派发|委派|转派|启用)?\s*(?:子代理|子智能体|subagent|多智能体|多\s*agent|委派|派发|转派)/i.test(value)
     || /(?:使用|调用|派发|委派|启用)\s*(?:子代理|子智能体|subagent|多智能体|多\s*agent)/i.test(value)
+    || /^(?:解除|取消)\s*禁止(?:转派|委派|派发)/m.test(value)
   );
   const readOnly = !current.readOnly && (
     /\b(?:you may|you can|ok(?:ay)? to|go ahead and|feel free to)\s+(?:now\s+)?(?:modify|edit|write|change)\b/i.test(value)
     || /\bread[- ]?write\s+(?:is\s+)?(?:allowed|enabled|ok)\b/i.test(value)
     || /(?:可以|允许|同意|恢复|继续)\s*(?:修改|编辑|写入|写文件|改动)/i.test(value)
+    || /^(?:解除|取消)\s*(?:只读|禁止(?:修改|写入))/m.test(value)
   );
   const exportAllowed = !current.exportLimited && (
     /\b(?:you may|you can|ok(?:ay)? to|go ahead and|feel free to)\s+(?:now\s+)?(?:send|share|export|upload)\b[^.\n]{0,40}\b(?:external|third[- ]party|model|provider)\b/i.test(value)

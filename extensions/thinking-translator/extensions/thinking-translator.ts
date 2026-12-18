@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { redactSecrets } from "../shared/redaction.js";
-import { authorizationPath, LOCAL_TRANSLATION_OWNER, readTranslationAuthorization, readTranslationRevision, translationModelFingerprint, writeTranslationAuthorization, writeTranslationRevocation } from "../shared/thinking-translation-auth.js";
-import { THINKING_TRANSLATION_CHANNEL, THINKING_TRANSLATION_MAX_CHARS, THINKING_TRANSLATION_MIN_INTERVAL_MS, type ThinkingTranslationFrame } from "../shared/thinking-translation.js";
+import { authorizationPath, LOCAL_TRANSLATION_OWNER, readTranslationAuthorization, readTranslationPolicy, readTranslationRevision, translationModelFingerprint, writeTranslationAuthorization, writeTranslationRevocation } from "../shared/thinking-translation-auth.js";
+import {
+	DEFAULT_TRANSLATION_ENABLED,
+	DEFAULT_TRANSLATION_MODEL,
+	isShortThinkingTitleParagraph as isShortTitleParagraph,
+	splitThinkingSections,
+	THINKING_SECTION_TITLE_MAX_LENGTH as THINKING_TITLE_MAX_LENGTH,
+	THINKING_TRANSLATION_CHANNEL,
+	THINKING_TRANSLATION_MAX_CHARS,
+	THINKING_TRANSLATION_MIN_INTERVAL_MS,
+	type ThinkingTranslationFrame,
+} from "../shared/thinking-translation.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Markdown, truncateToWidth } from "@earendil-works/pi-tui";
@@ -43,15 +53,15 @@ type ConfigState = { config: ResolvedTranslatorConfig; paths: ConfigPathInfo[]; 
 const CONFIG_FILE_NAME = "thinking-translator.json";
 const TRANSLATION_WIDGET_KEY = "thinking-translator.translation";
 const TRANSLATION_WIDGET_TITLE = "思考翻译";
-const THINKING_TITLE_MAX_LENGTH = 40;
 const TRANSLATION_WIDGET_HIDE_DELAY_MS = 30_000;
 const MAX_WIDGET_BODY_LINES = 20;
 const TRANSLATION_WIDGET_PLACEMENT: WidgetPlacement = "aboveEditor";
 const DEFAULT_CONFIG: ResolvedTranslatorConfig = {
-	enabled: false,
+	enabled: DEFAULT_TRANSLATION_ENABLED,
 	targetLanguage: "Simplified Chinese",
 	contentTypes: ["thinking"],
 	minLatinChars: 250,
+	translatorModel: DEFAULT_TRANSLATION_MODEL,
 };
 const configErrorNotified = new Set<string>();
 const thinkingStreamBlocks = new Map<string, ThinkingStreamBlockState>();
@@ -77,6 +87,7 @@ let cachedContext: NotifierContext | undefined;
 let publishFrame: (frame: ThinkingTranslationFrame) => void = () => {};
 let pendingFrameTimer: ReturnType<typeof setTimeout> | undefined;
 let lastDisplayPayload = "";
+let lastPublishAt = 0;
 let lastStatusKey = "";
 let activeRequests = 0;
 const pendingTranslations: Array<() => Promise<void>> = [];
@@ -92,11 +103,16 @@ function frameIdentity(ctx: NotifierContext) {
 
 function publishStatus(ctx: NotifierContext, state?: "disabled" | "ready" | "blocked"): void {
 	const sessionId = sessionIdOf(ctx);
-	const grant = sessionId ? readTranslationAuthorization(sessionId) : null;
+	if (!sessionId) return;
+	const policy = readTranslationPolicy(sessionId);
+	const enabled = policy.kind === "grant" ? policy.grant.enabled : policy.kind === "absent" ? DEFAULT_TRANSLATION_ENABLED : false;
+	const modelRef = policy.kind === "grant" ? policy.grant.model : policy.kind === "absent" && DEFAULT_TRANSLATION_ENABLED ? DEFAULT_TRANSLATION_MODEL : undefined;
 	let model: any;
-	try { if (grant?.enabled) model = ctx.modelRegistry?.find?.(grant.model.provider, grant.model.id); } catch { /* Registry not ready or stale context: blocked, never a fallback. */ }
-	const resolved = state ?? (!grant?.enabled ? "disabled" : model && model.api !== "pi-virtual" && translationModelFingerprint(model) === grant.modelFingerprint ? "ready" : "blocked");
-	const key = `${sessionIdOf(ctx)}:${translationDisplayEpoch}:${resolved}`;
+	try { if (enabled && modelRef) model = ctx.modelRegistry?.find?.(modelRef.provider, modelRef.id); } catch { /* Registry not ready or stale context: blocked, never a fallback. */ }
+	const modelValid = !!model && model.api !== "pi-virtual"
+		&& (policy.kind !== "grant" || translationModelFingerprint(model) === policy.grant.modelFingerprint);
+	const resolved = state ?? (!enabled ? "disabled" : modelValid ? "ready" : "blocked");
+	const key = `${sessionId}:${translationDisplayEpoch}:${resolved}`;
 	if (key === lastStatusKey) return;
 	lastStatusKey = key;
 	const identity = frameIdentity(ctx);
@@ -122,17 +138,22 @@ function publishDisplay(ctx: NotifierContext, immediate = false): void {
 		const payload = JSON.stringify(blocks);
 		if (payload === lastDisplayPayload) return;
 		lastDisplayPayload = payload;
+		if (blocks.length > 0) lastPublishAt = Date.now();
 		publishFrame(blocks.length ? { ...identity, kind: "snapshot", blocks } : { ...identity, kind: "clear" });
 	};
-	if (immediate) flush();
-	else pendingFrameTimer = setTimeout(flush, THINKING_TRANSLATION_MIN_INTERVAL_MS);
+	const hasActiveBlocks = translationEntries.some((e) => e.expiresAt > Date.now() && e.text);
+	const remainingCooldown = hasActiveBlocks && lastPublishAt > 0
+		? Math.max(0, THINKING_TRANSLATION_MIN_INTERVAL_MS - (Date.now() - lastPublishAt) + 5)
+		: 0;
+	if (immediate && remainingCooldown === 0) flush();
+	else pendingFrameTimer = setTimeout(flush, immediate ? remainingCooldown : Math.max(THINKING_TRANSLATION_MIN_INTERVAL_MS, remainingCooldown));
 }
 
 function queueTranslation(work: () => Promise<void>): void {
-	if (pendingTranslations.length >= 8) return;
+	if (pendingTranslations.length >= 32) return;
 	pendingTranslations.push(work);
 	const drain = () => {
-		while (activeRequests < 2 && pendingTranslations.length) {
+		while (activeRequests < 4 && pendingTranslations.length) {
 			const next = pendingTranslations.shift()!;
 			activeRequests++;
 			void next().catch(() => {}).finally(() => { activeRequests--; drain(); });
@@ -147,7 +168,14 @@ function queueTranslation(work: () => Promise<void>): void {
 export default function thinkingTranslator(pi: ExtensionAPI) {
 	publishFrame = (frame) => { try { pi.events.emit(THINKING_TRANSLATION_CHANNEL, frame); } catch { /* The display bridge is optional. */ } };
 	const disposeStatusRequest = pi.events.on("thinking-translator:status-request", (request: unknown) => {
-		if (!cachedContext || (request as { sessionId?: string })?.sessionId !== sessionIdOf(cachedContext)) return;
+		if (!cachedContext) return;
+		const req = request as { sessionId?: string; invalidate?: boolean } | undefined;
+		if (req?.sessionId !== sessionIdOf(cachedContext)) return;
+		if (req?.invalidate === false) {
+			lastStatusKey = "";
+			publishStatus(cachedContext);
+			return;
+		}
 		invalidateTranslationWidget(cachedContext);
 		publishStatus(cachedContext);
 	});
@@ -230,11 +258,23 @@ function loadConfig(ctx?: NotifierContext): ResolvedTranslatorConfig {
 /** Only the private, exact-session user authorization is authoritative. Project files are never read. */
 function loadConfigState(ctx?: NotifierContext): ConfigState {
 	const sessionId = ctx && sessionIdOf(ctx);
-	const grant = sessionId ? readTranslationAuthorization(sessionId) : null;
+	if (!sessionId) {
+		return { config: { ...DEFAULT_CONFIG, enabled: false, translatorModel: undefined }, paths: [], errors: [] };
+	}
+	const policy = readTranslationPolicy(sessionId);
+	const exists = policy.kind !== "absent";
+	const config: ResolvedTranslatorConfig =
+		policy.kind === "grant"
+			? { ...DEFAULT_CONFIG, enabled: policy.grant.enabled, translatorModel: policy.grant.model }
+			: policy.kind === "revoked"
+				? { ...DEFAULT_CONFIG, enabled: false, translatorModel: policy.revocation.model }
+				: policy.kind === "invalid"
+					? { ...DEFAULT_CONFIG, enabled: false, translatorModel: undefined }
+					: { ...DEFAULT_CONFIG };
 	return {
-		config: grant ? { ...DEFAULT_CONFIG, enabled: grant.enabled, translatorModel: grant.model } : { ...DEFAULT_CONFIG },
-		paths: sessionId ? [{ scope: "global", path: authorizationPath(sessionId), exists: !!grant }] : [],
-		errors: [],
+		config,
+		paths: [{ scope: "global", path: authorizationPath(sessionId), exists }],
+		errors: policy.kind === "invalid" ? [{ scope: "global", path: authorizationPath(sessionId), error: new Error("invalid translation authorization") }] : [],
 	};
 }
 
@@ -290,14 +330,23 @@ function resolveTranslatorModel(ctx: any, config: ResolvedTranslatorConfig): any
 
 	const model = registry.find(modelRef.provider, modelRef.id);
 	if (!model || model.api === "pi-virtual") {
+		publishStatus(ctx, "blocked");
 		notifyMissingModel(ctx, `${modelRef.provider}/${modelRef.id}`, `thinking-translator model not found: ${modelRef.provider}/${modelRef.id}; translation skipped`);
 		return undefined;
 	}
 	const sessionId = sessionIdOf(ctx);
-	const grant = sessionId ? readTranslationAuthorization(sessionId) : null;
-	if (!grant?.enabled || translationModelFingerprint(model) !== grant.modelFingerprint) {
+	const policy = sessionId ? readTranslationPolicy(sessionId) : { kind: "invalid" as const };
+	if (policy.kind === "revoked" || policy.kind === "invalid") {
+		publishStatus(ctx, policy.kind === "revoked" ? "disabled" : "blocked");
+		return undefined;
+	}
+	if (policy.kind === "grant" && (!policy.grant.enabled || translationModelFingerprint(model) !== policy.grant.modelFingerprint)) {
 		publishStatus(ctx, "blocked");
 		notifyMissingModel(ctx, "authorization-mismatch", "翻译授权或模型配置已变化；请重新选择模型并确认。未调用其他模型。");
+		return undefined;
+	}
+	if (policy.kind === "absent" && !DEFAULT_TRANSLATION_ENABLED) {
+		publishStatus(ctx, "disabled");
 		return undefined;
 	}
 	missingModelWarningKey = undefined;
@@ -392,7 +441,7 @@ async function translateStreamEventBlock(streamEvent: unknown, ctx: any, display
 
 	for (const { source, sequence } of sources) {
 		if (redactSecrets(source.text) !== source.text) { notifyTranslationFailure(ctx, "sensitive visible text"); continue; }
-		if (!/[A-Za-z]/.test(source.text) || (!shouldTranslate(source.text, config) && !source.final)) continue;
+		if (!shouldTranslateStreamSection(source.text, Boolean(source.final))) continue;
 		if (source.text.length > MAX_SOURCE_CHARS) { notifyTranslationFailure(ctx, "source limit"); continue; }
 		queueTranslation(async () => {
 			try {
@@ -508,6 +557,39 @@ function nextTranslationSequence(): number {
 }
 
 /**
+ * 为推理模型生成非思考模式的请求载荷覆写回调，避免译文模型先输出长段内部推理。
+ */
+function disableTranslatorReasoningPayload(model: any): ((payload: unknown) => unknown) | undefined {
+	if (!model?.reasoning) return undefined;
+	const format = typeof model?.compat?.thinkingFormat === "string" ? model.compat.thinkingFormat : "";
+	const id = typeof model?.id === "string" ? model.id.toLowerCase() : "";
+	if (format === "deepseek" || format === "zai" || (!format && id.includes("deepseek"))) {
+		return (payload: unknown) => {
+			if (!payload || typeof payload !== "object") return payload;
+			return { ...(payload as Record<string, unknown>), thinking: { type: "disabled" } };
+		};
+	}
+	if (format === "qwen") {
+		return (payload: unknown) => {
+			if (!payload || typeof payload !== "object") return payload;
+			return { ...(payload as Record<string, unknown>), enable_thinking: false };
+		};
+	}
+	if (format === "qwen-chat-template") {
+		return (payload: unknown) => {
+			if (!payload || typeof payload !== "object") return payload;
+			const next = { ...(payload as Record<string, unknown>) };
+			const kwargs = next.chat_template_kwargs && typeof next.chat_template_kwargs === "object"
+				? (next.chat_template_kwargs as Record<string, unknown>)
+				: {};
+			next.chat_template_kwargs = { ...kwargs, enable_thinking: false };
+			return next;
+		};
+	}
+	return undefined;
+}
+
+/**
  * 翻译单个段落或文本块，流式输出到固定框；
  * 先创建占位条目再逐 delta 刷新，实现近实时显示。
  */
@@ -522,12 +604,24 @@ async function translateAndShowBlock(
 	if (displayEpoch !== translationDisplayEpoch) return;
 
 	const sessionId = sessionIdOf(ctx);
-	const grant = sessionId ? readTranslationAuthorization(sessionId) : null;
-	if (!grant?.enabled || translationModelFingerprint(translatorModel) !== grant.modelFingerprint) return;
+	if (!sessionId) return;
+	const policy = readTranslationPolicy(sessionId);
+	if (policy.kind === "revoked" || policy.kind === "invalid") return;
+	const modelFingerprint = translationModelFingerprint(translatorModel);
+	if (policy.kind === "grant") {
+		if (!policy.grant.enabled || modelFingerprint !== policy.grant.modelFingerprint) return;
+	} else if (!DEFAULT_TRANSLATION_ENABLED || translatorModel.provider !== DEFAULT_TRANSLATION_MODEL.provider || translatorModel.id !== DEFAULT_TRANSLATION_MODEL.id || translatorModel.api === "pi-virtual") {
+		return;
+	}
 	const signal = activeController.signal;
 	const stillAuthorized = () => {
-		const current = sessionId ? readTranslationAuthorization(sessionId) : null;
-		return displayEpoch === translationDisplayEpoch && !signal.aborted && !!current?.enabled && current.revision === grant.revision && current.acceptedAt === grant.acceptedAt && current.modelFingerprint === grant.modelFingerprint;
+		if (displayEpoch !== translationDisplayEpoch || signal.aborted) return false;
+		const current = readTranslationPolicy(sessionId);
+		if (current.kind === "revoked" || current.kind === "invalid") return false;
+		if (policy.kind === "grant") {
+			return current.kind === "grant" && current.grant.enabled && current.revision === policy.revision && current.grant.acceptedAt === policy.grant.acceptedAt && current.grant.modelFingerprint === modelFingerprint;
+		}
+		return current.kind === "absent" && DEFAULT_TRANSLATION_ENABLED;
 	};
 	const entry: TranslationEntry = { text: "", source, expiresAt: Date.now() + TRANSLATION_WIDGET_HIDE_DELAY_MS };
 	translationEntries.push(entry);
@@ -539,15 +633,24 @@ async function translateAndShowBlock(
 		if (auth.baseUrl && auth.baseUrl !== translatorModel.baseUrl) throw new Error("translation endpoint differs from authorization");
 		const prompt = buildTranslationPrompt(source.text, config.targetLanguage);
 		publishStatus(ctx, "ready");
+		const onPayload = disableTranslatorReasoningPayload(translatorModel);
 		const eventStream = getModelRegistry(ctx)!.stream(
 			translatorModel,
 			{ messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
-			{ maxTokens: Math.min(8192, Math.max(1024, Math.ceil(source.text.length * 1.3))), signal },
+			{
+				sessionId: sessionId || runtimeId,
+				maxTokens: Math.min(8192, Math.max(1024, Math.ceil(source.text.length * 1.3))),
+				signal,
+				...(onPayload ? { onPayload } : {}),
+			},
 		);
 
 		for await (const event of eventStream) {
 			if (!stillAuthorized()) { invalidateTranslationWidget(ctx); return; }
-			if (event.type === "error") throw new Error("translation stream failed");
+			if (event.type === "error") {
+				const detail = (event as any)?.error?.errorMessage || (event as any)?.error?.message || "translation stream failed";
+				throw new Error(String(detail));
+			}
 			if (event.type === "text_delta" && typeof event.delta === "string") {
 				entry.text = (entry.text + event.delta).slice(0, 12_000);
 				refreshWidget(ctx, displayEpoch, displaySequence);
@@ -616,7 +719,7 @@ function refreshWidget(ctx: NotifierContext, displayEpoch: number, displaySequen
  */
 function finalizeWidget(ctx: NotifierContext, displayEpoch: number, displaySequence: number): void {
 	if (displayEpoch !== translationDisplayEpoch) return;
-	publishDisplay(ctx);
+	publishDisplay(ctx, true);
 	if (displaySequence < latestTranslationDisplaySequence) return;
 	latestTranslationDisplaySequence = displaySequence;
 	clearTranslationHideTimer();
@@ -769,29 +872,6 @@ function getCompletedThinkingSections(text: string, finalized: boolean, maxTitle
 }
 
 /**
- * 按“短标题段 + 空行 + 正文段”切分 thinking；标题段与其后正文段会合并成同一个可翻译段落。
- */
-function splitThinkingSections(text: string, maxTitleLength = THINKING_TITLE_MAX_LENGTH): string[] {
-	const normalized = text.replace(/\r\n/g, "\n").trim();
-	if (!normalized) return [];
-	const paragraphs = normalized.split(/\n\s*\n/).map((paragraph) => paragraph.trim()).filter(Boolean);
-	if (paragraphs.length === 0) return [];
-
-	const sections: string[] = [];
-	for (let index = 0; index < paragraphs.length; index++) {
-		const paragraph = paragraphs[index] ?? "";
-		const nextParagraph = paragraphs[index + 1];
-		if (isShortTitleParagraph(paragraph, maxTitleLength) && nextParagraph) {
-			sections.push(`${paragraph}\n\n${nextParagraph}`);
-			index++;
-			continue;
-		}
-		sections.push(paragraph);
-	}
-	return sections;
-}
-
-/**
  * 判断某一行是否像标题；它必须是短行、后面紧跟空行，且自身前面也是段落边界。
  */
 function isThinkingTitleLine(lines: string[], index: number, maxTitleLength = THINKING_TITLE_MAX_LENGTH): boolean {
@@ -806,11 +886,14 @@ function isThinkingTitleLine(lines: string[], index: number, maxTitleLength = TH
 }
 
 /**
- * 判断某个空行分段后的段落是否像标题；只有短单行段落才会和后一个正文段合并。
+ * 流式阶段按完整段落送译；已经以空行闭合的英文自然语言段落无论长短都不丢弃，避免整块替换时出现中英混杂。
  */
-function isShortTitleParagraph(paragraph: string, maxTitleLength = THINKING_TITLE_MAX_LENGTH): boolean {
-	if (!paragraph || paragraph.includes("\n")) return false;
-	return Array.from(paragraph.trim()).length <= maxTitleLength;
+function shouldTranslateStreamSection(text: string, finalized: boolean): boolean {
+	const latin = (text.match(/[A-Za-z]/g) ?? []).length;
+	if (latin === 0) return false;
+	const cjk = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+	if (latin <= cjk) return false;
+	return finalized || latin >= 12 || /\b[A-Za-z]{2,}\b/.test(text);
 }
 
 /**

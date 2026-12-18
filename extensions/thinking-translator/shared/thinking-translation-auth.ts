@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { TranslationAuthorization, TranslationOwner } from "./thinking-translation.js";
+import type { TranslationAuthorization, TranslationModelRef, TranslationOwner, TranslationPolicy, TranslationRevocation } from "./thinking-translation.js";
 
 const MAX_AUTHORIZATION_BYTES = 16_384;
 export const LOCAL_TRANSLATION_OWNER = { iss: "urn:pi-dashboard:local-operator", sub: "local-operator" } as const;
@@ -36,32 +36,71 @@ function trustedDirectory(agentDir: string, create: boolean): string {
   return dir;
 }
 
+function validOwner(owner: unknown): owner is TranslationOwner {
+  const o = owner as TranslationOwner | undefined;
+  return !!o && typeof o.iss === "string" && o.iss.length > 0 && o.iss.length <= 500
+    && typeof o.sub === "string" && o.sub.length > 0 && o.sub.length <= 500;
+}
+
+function validModelRef(model: unknown): model is TranslationModelRef {
+  const m = model as TranslationModelRef | undefined;
+  return !!m && typeof m.provider === "string" && m.provider.length > 0 && m.provider.length <= 200
+    && !m.provider.includes("/") && !m.provider.startsWith("@")
+    && typeof m.id === "string" && m.id.length > 0 && m.id.length <= 400 && !m.id.startsWith("@");
+}
+
 function validGrant(v: unknown, sessionId: string): v is TranslationAuthorization {
   if (!v || typeof v !== "object") return false;
   const a = v as TranslationAuthorization;
   return a.version === 1 && a.sessionId === sessionId && typeof a.enabled === "boolean"
-    && a.model && typeof a.model.provider === "string" && a.model.provider.length > 0 && a.model.provider.length <= 200 && !a.model.provider.includes("/") && !a.model.provider.startsWith("@")
-    && typeof a.model.id === "string" && a.model.id.length > 0 && a.model.id.length <= 400 && !a.model.id.startsWith("@")
+    && validModelRef(a.model)
     && /^[a-f0-9]{64}$/.test(a.modelFingerprint) && a.targetLanguage === "Simplified Chinese"
     && Array.isArray(a.contentTypes) && a.contentTypes.length === 1 && a.contentTypes[0] === "thinking"
     && typeof a.acceptedAt === "string" && Number.isFinite(Date.parse(a.acceptedAt))
-    && !!a.owner && typeof a.owner.iss === "string" && a.owner.iss.length > 0 && a.owner.iss.length <= 500 && typeof a.owner.sub === "string" && a.owner.sub.length > 0 && a.owner.sub.length <= 500;
+    && validOwner(a.owner);
 }
 
-function readAuthorizationText(sessionId: string, agentDir: string): string | null {
+function validRevocation(v: unknown, sessionId: string): v is TranslationRevocation {
+  if (!v || typeof v !== "object") return false;
+  const r = v as TranslationRevocation;
+  return r.version === 1 && r.sessionId === sessionId && r.enabled === false
+    && typeof r.acceptedAt === "string" && Number.isFinite(Date.parse(r.acceptedAt))
+    && validOwner(r.owner)
+    && (r.model === undefined || validModelRef(r.model))
+    && (r.modelFingerprint === undefined || /^[a-f0-9]{64}$/.test(r.modelFingerprint));
+}
+
+function readAuthorizationRaw(
+  sessionId: string,
+  agentDir: string,
+): { status: "missing" } | { status: "invalid" } | { status: "ok"; text: string } {
+  if (!sessionId) return { status: "invalid" };
   let fd: number | undefined;
   try {
-    trustedDirectory(agentDir, false);
-    fd = openSync(authorizationPath(sessionId, agentDir), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      trustedDirectory(agentDir, false);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? { status: "missing" } : { status: "invalid" };
+    }
+    try {
+      fd = openSync(authorizationPath(sessionId, agentDir), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? { status: "missing" } : { status: "invalid" };
+    }
     const stat = fstatSync(fd);
-    if (!stat.isFile() || !privateOwnedStat(stat) || stat.size > MAX_AUTHORIZATION_BYTES) return null;
+    if (!stat.isFile() || !privateOwnedStat(stat) || stat.size > MAX_AUTHORIZATION_BYTES) return { status: "invalid" };
     const text = readFileSync(fd, "utf8");
-    return Buffer.byteLength(text) <= MAX_AUTHORIZATION_BYTES ? text : null;
+    return Buffer.byteLength(text) <= MAX_AUTHORIZATION_BYTES ? { status: "ok", text } : { status: "invalid" };
   } catch {
-    return null;
+    return { status: "invalid" };
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+function readAuthorizationText(sessionId: string, agentDir: string): string | null {
+  const raw = readAuthorizationRaw(sessionId, agentDir);
+  return raw.status === "ok" ? raw.text : null;
 }
 
 export function readTranslationAuthorization(sessionId: string, agentDir = translationAgentDir()): TranslationAuthorization | null {
@@ -70,6 +109,27 @@ export function readTranslationAuthorization(sessionId: string, agentDir = trans
     const value: unknown = text === null ? null : JSON.parse(text);
     return validGrant(value, sessionId) ? value : null;
   } catch { return null; }
+}
+
+export function readTranslationPolicy(sessionId: string, agentDir = translationAgentDir()): TranslationPolicy {
+  const raw = readAuthorizationRaw(sessionId, agentDir);
+  if (raw.status === "missing") return { kind: "absent" };
+  if (raw.status === "invalid") return { kind: "invalid" };
+  try {
+    const value: unknown = JSON.parse(raw.text);
+    const revision = createHash("sha256").update(raw.text).digest("hex");
+    if (validGrant(value, sessionId)) {
+      return value.enabled
+        ? { kind: "grant", grant: value, revision }
+        : { kind: "revoked", revocation: { ...value, enabled: false }, revision };
+    }
+    if (validRevocation(value, sessionId)) {
+      return { kind: "revoked", revocation: value, revision };
+    }
+    return { kind: "invalid" };
+  } catch {
+    return { kind: "invalid" };
+  }
 }
 
 /** Includes revocation tombstones, so absence cannot revive an earlier pending enable. */

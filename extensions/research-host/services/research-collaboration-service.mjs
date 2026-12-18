@@ -235,8 +235,17 @@ export function createResearchCollaborationService(deps) {
       operationalLimits: { maxTotal: RESEARCH_SESSION_LIMITS.maxTotal, maxResident: RESEARCH_SESSION_LIMITS.maxResident, minAvailableMemoryBytes: RESEARCH_SESSION_LIMITS.minAvailableMemory },
       tenures, detachedSessionIds: Object.keys(state.detached), plans, communications,
       nativeQueue: state.nativeQueue.map(({ leaseToken: _token, attemptId: _attempt, lastSeenAt, ...row }) => {
-        const unknown = !terminalNative(row) && row.status !== 'queued' && (!lastSeenAt || now().getTime() - Date.parse(lastSeenAt) > 45_000);
-        return copy(unknown ? { ...row, status: 'recovery-required', queueReason: 'heartbeat-missing' } : row);
+        const terminal = terminalNative(row);
+        const unknown = !terminal && row.status !== 'queued' && (!lastSeenAt || now().getTime() - Date.parse(lastSeenAt) > 45_000);
+        const projected = unknown ? { ...row, status: 'recovery-required', queueReason: 'heartbeat-missing' } : { ...row };
+        if (terminal && typeof projected.task === 'string') {
+          const characters = Array.from(projected.task);
+          if (characters.length > 240) {
+            projected.task = characters.slice(0, 240).join('');
+            projected.taskTruncated = true;
+          }
+        }
+        return projected;
       }),
       ...extras,
     };
@@ -528,7 +537,7 @@ export function createResearchCollaborationService(deps) {
   const listActiveTenures = () => [...states.values()].flatMap(state => {
     const current = currentOf(state);
     if (!current) return [];
-    return [{ cwd: state.cwd, ownerKey: current.dispatchOwnerKey ?? state.ownerKey, tenureId: current.id, mainSessionId: current.mainSessionId }];
+    return [{ cwd: state.cwd, ownerKey: current.dispatchOwnerKey ?? state.ownerKey, tenureId: current.id, mainSessionId: current.mainSessionId, adoptionId: current.adoptionId }];
   });
   const hasActiveChildren = sessionId => [...states.values()].some(state =>
     state.nativeQueue.some(row => row.parentSessionId === sessionId && !terminalNative(row))

@@ -208,7 +208,9 @@ export function EditorTabs({ openFiles, activeIndex, onActivate, onClose, onReor
           <button
             type="button"
             aria-label={t("editor.closeFile", {
-              name: file.viewer === "research" ? t("editor.research", undefined, "res-workflow") : basename(file.path),
+              name: file.viewer === "research"
+                ? t("editor.research", undefined, "res-workflow")
+                : basename(file.path),
             }, "Close {name}")}
             onClick={(e) => {
               e.stopPropagation();

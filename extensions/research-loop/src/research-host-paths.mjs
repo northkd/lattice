@@ -18,6 +18,10 @@ export function researchHostPaths({ home = os.homedir(), env = process.env } = {
     : absoluteDirectory(env.PI_RESEARCH_ACCESS_MODE_STORE_DIR, 'invalid-research-access-mode-directory');
   const taskPermission = configured === undefined ? undefined
     : absoluteDirectory(env.PI_RESEARCH_TASK_PERMISSION_STORE_DIR, 'invalid-research-task-permission-directory');
+  const receipts = configured === undefined ? undefined
+    : absoluteDirectory(env.PI_RESEARCH_RECEIPTS_DIR, 'invalid-research-receipts-directory');
+  const sessionRestrictions = configured === undefined ? undefined
+    : absoluteDirectory(env.PI_RESEARCH_SESSION_RESTRICTIONS_DIR, 'invalid-research-session-restrictions-directory');
   return {
     stateDir,
     authBoundary: configured === undefined ? home : path.dirname(stateDir),
@@ -26,5 +30,7 @@ export function researchHostPaths({ home = os.homedir(), env = process.env } = {
     workbenchDir: legacyWorkbench ?? path.join(stateDir, 'res-workflow'),
     accessModeStoreDir: accessMode ?? path.join(stateDir, 'research-access-modes'),
     taskPermissionStoreDir: taskPermission ?? path.join(stateDir, 'research-task-permissions'),
+    receiptsDir: receipts ?? path.join(stateDir, 'research-receipts'),
+    sessionRestrictionsDir: sessionRestrictions ?? path.join(stateDir, 'research-session-restrictions'),
   };
 }

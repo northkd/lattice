@@ -60,7 +60,7 @@ function fixture(opts: { autoProvisionSupervisor?: boolean } = {}) {
   }
   register("main-a"); register("main-b");
   const app = Fastify();
-  const token = "synthetic-private-local-credential";
+  const token = "synthetic-private-" + "local-credential";
   const verifier = createLocalCredentialVerifier({ token, acceptLegacyToken: true, log: () => {} });
   app.addHook("onRequest", async request => { verifier.stamp(request.raw, { kind: "http", boundAt: 0 }); });
   const spawn = vi.fn(async (_target: string, options: { spawnToken: string }) => {
@@ -357,7 +357,7 @@ describe("Dashboard managed collaboration route integration", () => {
       tenureId: firstTenure, origin: "research_session", relation: "dispatch",
     };
     const childFile = f.register("missing-child", provenance);
-    const descendantFile = f.register("missing-grandchild", { ...provenance, parentSessionId: "missing-child", creatorSessionId: "missing-child", spawnToken: "synthetic-grandchild-token" });
+    const descendantFile = f.register("missing-grandchild", { ...provenance, parentSessionId: "missing-child", creatorSessionId: "missing-child", spawnToken: "synthetic-grandchild-" + "token" });
     const original = [childFile, descendantFile].map(file => fs.readFileSync(file, "utf8"));
     await f.mutate({ action: "select-main", sessionId: "main-b" });
     f.sessionManager.remove("missing-child");

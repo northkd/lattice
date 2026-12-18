@@ -5,12 +5,44 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, readJson, maybeJson, processIdentity, privateDir, sameProcess, nativeHistoryHasPrompt, fail } from './files.mjs';
+import { atomicJson, readJson, maybeJson, processIdentity, privateDir, sameProcess, nativeHistoryHasPrompt, sessionHeader, fail } from './files.mjs';
+import { isResearchDispatchReceiptId } from '../services/research-dispatch-receipts.mjs';
 import { createSessionJournal } from './journal.mjs';
-import { extractNativeSessionUpdates, updateActiveToolCalls, observedToolName } from './event-status.mjs';
+import { extractNativeSessionUpdates, extractTrustedAssistantModel, updateActiveToolCalls, observedToolName } from './event-status.mjs';
 
 const MAX_RECORD = 64 * 1024 * 1024;
 const dialogMethods = new Set(['confirm', 'select', 'input', 'editor']);
+
+// A successful Pi prompt RPC can mean queued. Only the matching session's
+// persisted user message permits an ACK. An unknown result stays in the outbox.
+export async function deliverResearchWakeup({ config, text, images, promptId, delivery, hash, old, rpc, save, record, now = Date.now }) {
+  function observed() {
+    const header = sessionHeader(config.sessionFile);
+    if (header.id !== config.sessionId || header.cwd !== config.cwd) fail('session-history-identity-mismatch');
+    return nativeHistoryHasPrompt(config.sessionFile, text, images);
+  }
+  function acknowledge(fresh) {
+    save({ hash, phase: 'accepted', at: new Date(now()).toISOString() });
+    record({ type: 'prompt_received', sessionId: config.sessionId, promptId, fresh });
+    return { accepted: true, duplicate: !fresh };
+  }
+  if (old && old.hash !== hash) fail('session-prompt-idempotency-conflict');
+  if (observed()) return acknowledge(false);
+  const pending = { accepted: false, disposition: 'unconfirmed' };
+  if (old) {
+    const elapsed = now() - Date.parse(old.at);
+    if (old.phase !== 'sending' || !Number.isFinite(elapsed) || elapsed < 120_000) return pending;
+    const state = await rpc({ type: 'get_state' }, 5000);
+    const s = state.data;
+    if (!state.success || s?.sessionId !== config.sessionId || s.sessionFile !== config.sessionFile
+        || s.isStreaming !== false || s.isCompacting !== false || s.pendingMessageCount !== 0) return pending;
+    if (observed()) return acknowledge(false);
+  }
+  save({ hash, phase: 'sending', at: new Date(now()).toISOString() });
+  const result = await rpc({ type: 'prompt', message: text, ...(images ? { images } : {}), streamingBehavior: delivery });
+  if (observed()) return acknowledge(true);
+  return result.success === true && result.data?.disposition === 'queued' ? { accepted: false, disposition: 'queued' } : pending;
+}
 
 export async function runKeeper(configFile) {
   const config = readJson(configFile, 2 * 1024 * 1024);
@@ -37,7 +69,7 @@ export async function runKeeper(configFile) {
   const requests = new Map(), dialogs = new Map(), activeToolCalls = new Map();
   let adoptionTail = Promise.resolve(), retirementCommitted = false, retirementResponseSent = false;
   let journalDirty = false;
-  const journal = createSessionJournal(config.directory);
+  const journal = createSessionJournal(config.directory, config.launchId);
   let sequence = journal.sequence, input = '', closed = false, ready = false;
   const status = { schema: 'pi-research-session-keeper.v1', sessionId: config.sessionId, cwd: config.cwd, sessionFile: config.sessionFile,
     launchId: config.launchId,
@@ -65,7 +97,7 @@ export async function runKeeper(configFile) {
   });
   const rpc = (command, timeoutMs = 30_000) => new Promise((resolve, reject) => {
     const id = 'host-' + randomUUID();
-    const timer = setTimeout(() => { requests.delete(id); reject(new Error('session-worker-command-outcome-unknown')); }, timeoutMs);
+    const timer = timeoutMs === null ? null : setTimeout(() => { requests.delete(id); reject(new Error('session-worker-command-outcome-unknown')); }, timeoutMs);
     requests.set(id, { resolve, reject, timer });
     write({ ...command, id }).catch(error => { clearTimeout(timer); requests.delete(id); reject(error); });
   });
@@ -85,6 +117,14 @@ export async function runKeeper(configFile) {
     const old = receipts[promptId];
     if (!old && Object.keys(receipts).length >= 16_384) fail('session-prompt-receipt-capacity');
     if (old && old.hash !== hash) fail('session-prompt-idempotency-conflict');
+    if (isResearchDispatchReceiptId(promptId)) {
+      return deliverResearchWakeup({ config, text, promptId, images, delivery, hash, old, rpc, record,
+        save: row => {
+          atomicJson(receiptsFile, { schema: 'pi-research-session-receipts.v1', receipts: { ...receipts, [promptId]: row } });
+          receipts[promptId] = row;
+        },
+      });
+    }
     if (old?.phase === 'accepted') {
       record({ type: 'prompt_received', sessionId: config.sessionId, promptId, fresh: false });
       return { accepted: true, duplicate: true };
@@ -136,6 +176,7 @@ export async function runKeeper(configFile) {
   if (config.extensionPath) args.push('-e', config.extensionPath);
   args.push('--mode', 'rpc', '--session', config.sessionFile);
   if (config.model) args.push('--model', config.model);
+  if (config.thinkingLevel !== undefined) args.push('--thinking', config.thinkingLevel);
   if (config.name) args.push('--name', config.name);
   const errorFd = fs.openSync(path.join(config.directory, 'worker.stderr.log'), 'a', 0o600);
   const worker = spawn(config.piCommand, args, { cwd: config.cwd, env: { ...process.env, ...config.env, PI_RESEARCH_HOST_SESSION_ID: config.sessionId }, stdio: ['pipe', 'pipe', errorFd] });
@@ -157,6 +198,10 @@ export async function runKeeper(configFile) {
       const updates = extractNativeSessionUpdates(event, dialogs.size > 0);
       if (updates && ['tool_execution_start', 'tool_execution_end'].includes(event.type)) delete updates.currentTool;
       if (updates) Object.assign(status, updates);
+      const observedAssistant = extractTrustedAssistantModel(event);
+      if (observedAssistant) {
+        status.lastObservedAssistantModel = { ...observedAssistant, observedAt: new Date().toISOString() };
+      }
       if (updateActiveToolCalls(activeToolCalls, event) && !dialogs.size) status.currentTool = observedToolName(activeToolCalls);
       if (event.type === 'extension_ui_request' && dialogMethods.has(event.method)) {
         const request = { ...event, receivedAt: new Date().toISOString() }; dialogs.set(event.id, request);
@@ -168,7 +213,8 @@ export async function runKeeper(configFile) {
           }
         }, event.timeout).unref();
       }
-      record(event);
+      // The RPC worker cannot acknowledge a research envelope on keeper's behalf.
+      if (event.type !== 'prompt_received' || !isResearchDispatchReceiptId(event.promptId)) record(event);
     }
   });
   worker.once('error', error => { status.error = error.code ?? 'session-worker-launch-failed'; persist(); });
@@ -199,6 +245,12 @@ export async function runKeeper(configFile) {
               if (!ready) fail('session-worker-not-ready');
               return rpc(request.command, Math.min(Math.max(Number(request.timeoutMs) || 30_000, 1000), 300_000));
             });
+            if (request.command?.type === 'get_state' && value.success === true) {
+              if (value.data?.thinkingLevel !== undefined) status.thinkingLevel = value.data.thinkingLevel;
+              if (value.data?.model?.provider && value.data?.model?.id)
+                status.model = value.data.model.provider + '/' + value.data.model.id;
+              persist();
+            }
           } else if (request.action === 'deliver') {
             value = await serializeAdoption(() => {
               if (!ready) fail('session-worker-not-ready');
@@ -242,8 +294,13 @@ export async function runKeeper(configFile) {
   if (fs.existsSync(config.socketPath)) fail('session-keeper-socket-already-exists');
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(config.socketPath, resolve); });
   fs.chmodSync(config.socketPath, 0o600);
+  process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
   try {
-    const response = await rpc({ type: 'get_state' }, config.startupTimeoutMs ?? 30_000);
+    // The host has its own bounded wait for HTTP callers. Keep the one initial
+    // identity query correlated for the life of this worker, so a slow Pi
+    // startup can still register. Exit rejects the pending read and shutdown
+    // remains available. All ordinary commands retain their existing timeout.
+    const response = await rpc({ type: 'get_state' }, null);
     if (response.success !== true || response.data?.sessionId !== config.sessionId || response.data?.sessionFile !== config.sessionFile) fail('session-worker-identity-mismatch');
     ready = true; status.phase = 'ready'; status.nativeRegistrationConfirmed = true;
     status.status = response.data.isStreaming ? 'streaming' : 'idle';
@@ -267,7 +324,6 @@ export async function runKeeper(configFile) {
     try { fs.rmSync(path.join(lock, 'owner.json')); fs.rmdirSync(lock); } catch { /* retain uncertain lock */ }
     journal.close(); process.exit(0);
   }
-  process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
   return { server, worker };
 }
 

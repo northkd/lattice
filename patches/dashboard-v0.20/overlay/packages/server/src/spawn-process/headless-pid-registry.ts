@@ -177,6 +177,7 @@ export interface HeadlessPidRegistry {
    * spawn-correlation-token, add-rpc-stdin-dispatch-with-keeper-sidecar.
    */
   linkByToken(spawnToken: string, sessionId: string, pid?: number): boolean;
+  reserveResearchLink?(token:string,observe:(sid:string,pid:number)=>void):()=>void;
   /**
    * Tier 2 link: find entry by `pid` (where `!sessionId`), set its
    * `sessionId`. Returns `true` on match. Used when the bridge sent
@@ -197,6 +198,7 @@ export interface HeadlessPidRegistry {
    * returns `entry.pid` unchanged.
    */
   getPid(sessionId: string): number | undefined;
+  researchLink?(sessionId:string): {pid:number;keeperPid:number}|undefined;
   /**
    * Terminate the process linked to a session ID with SIGTERM → 2 s →
    * SIGKILL escalation via the shared `killProcess` ladder. Returns true
@@ -273,6 +275,8 @@ export interface HeadlessPidRegistryOptions {
 
 export function createHeadlessPidRegistry(options?: HeadlessPidRegistryOptions): HeadlessPidRegistry {
   const entries = new Map<number, HeadlessEntry>();
+  const awaiting = new Map<string,(sid:string,pid:number)=>void>();
+  const protectedKeepers = new WeakSet<HeadlessEntry>();
   const pidFilePath = options?.pidFilePath ?? DEFAULT_PID_FILE;
   let keeperWriter: KeeperWriter | null = options?.keeperManager ?? null;
 
@@ -392,6 +396,7 @@ export function createHeadlessPidRegistry(options?: HeadlessPidRegistryOptions):
       spawnToken?: string,
       keeperOpts?: KeeperRegisterOptions,
     ) {
+      if (entries.get(pid)?.process === proc || proc.exitCode != null || proc.signalCode != null) return;
       const entry: HeadlessEntry = {
         pid,
         cwd,
@@ -403,16 +408,30 @@ export function createHeadlessPidRegistry(options?: HeadlessPidRegistryOptions):
         entry.keeperPid = keeperOpts.keeperPid;
         entry.keeperSockPath = keeperOpts.keeperSockPath;
       }
+      if (spawnToken && awaiting.has(spawnToken)) protectedKeepers.add(entry);
       entries.set(pid, entry);
       proc.on("exit", () => {
+        if (entries.get(pid) !== entry) return;
         entries.delete(pid);
         persist();
       });
       persist();
     },
 
+    reserveResearchLink(token,observe) {
+      if (awaiting.has(token)) throw Error('research-link-already-reserved');
+      awaiting.set(token,observe);
+      return ()=>{if (awaiting.get(token)===observe) awaiting.delete(token);};
+    },
     linkByToken(spawnToken: string, sessionId: string, pid?: number): boolean {
       if (!spawnToken) return false;
+      const pending=awaiting.get(spawnToken);
+      if (pending) {
+        // A research launch is reserved before spawn. Never fall through to
+        // cwd FIFO or promote a PID until the independent keeper frame agrees.
+        if (pid && Number.isSafeInteger(pid) && pid>1) pending(sessionId,pid);
+        return true;
+      }
       for (const entry of entries.values()) {
         if (entry.spawnToken === spawnToken && !entry.sessionId) {
           entry.sessionId = sessionId;
@@ -437,7 +456,7 @@ export function createHeadlessPidRegistry(options?: HeadlessPidRegistryOptions):
       // Tier 2a: match by Map key (= spawn-time pid). Always tried first
       // because it's O(1) and exact for non-keeper mode.
       const direct = entries.get(pid);
-      if (direct && !direct.sessionId) {
+      if (direct && !direct.sessionId && !protectedKeepers.has(direct)) {
         direct.sessionId = sessionId;
         return true;
       }
@@ -450,7 +469,7 @@ export function createHeadlessPidRegistry(options?: HeadlessPidRegistryOptions):
       // mis-maps and `/ctx-stats` dispatches to the wrong keeper).
       // See change: add-rpc-stdin-dispatch-with-keeper-sidecar.
       for (const entry of entries.values()) {
-        if (entry.piPid === pid && !entry.sessionId) {
+        if (entry.piPid === pid && !entry.sessionId && !protectedKeepers.has(entry)) {
           entry.sessionId = sessionId;
           return true;
         }
@@ -460,7 +479,7 @@ export function createHeadlessPidRegistry(options?: HeadlessPidRegistryOptions):
 
     linkSession(sessionId: string, cwd: string): boolean {
       for (const entry of entries.values()) {
-        if (entry.cwd === cwd && !entry.sessionId) {
+        if (entry.cwd === cwd && !entry.sessionId && !protectedKeepers.has(entry)) {
           entry.sessionId = sessionId;
           // Positional-resolution observability (HS-4): report ONLY when
           // cwd-FIFO — which matches on arrival order, not identity — resolved
@@ -496,6 +515,7 @@ export function createHeadlessPidRegistry(options?: HeadlessPidRegistryOptions):
     relinkByKeeperPid(keeperPid: number, sessionId: string, piPid?: number): boolean {
       for (const entry of entries.values()) {
         if (entry.keeperPid === keeperPid) {
+          if (protectedKeepers.has(entry) && (entry.sessionId !== sessionId || entry.piPid !== piPid)) return false;
           entry.sessionId = sessionId;
           if (piPid !== undefined) entry.piPid = piPid;
           persist();
@@ -503,6 +523,13 @@ export function createHeadlessPidRegistry(options?: HeadlessPidRegistryOptions):
         }
       }
       return false;
+    },
+
+    researchLink(sessionId:string) {
+      const rows=[...entries.values()].filter(e=>e.sessionId===sessionId);
+      const entry=rows.length===1 ? rows[0] : undefined;
+      if (!entry?.keeperPid || !entry.piPid || entry.keeperPid===entry.piPid) return undefined;
+      return {pid:entry.piPid,keeperPid:entry.keeperPid};
     },
 
     getPid(sessionId: string): number | undefined {

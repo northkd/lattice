@@ -6,7 +6,7 @@ import { LayerHostProvider } from "@blackbelt-technology/pi-dashboard-client-uti
 import { useEscapeDismiss } from "@blackbelt-technology/pi-dashboard-client-utils/escape-stack";
 import { useFocusTrap } from "@blackbelt-technology/pi-dashboard-client-utils/useFocusTrap";
 import type { ResearchWorkbenchObservation } from "@blackbelt-technology/pi-dashboard-shared/research-workbench.js";
-import { claimEvidence, type Claim, type ResearchProjection, type StageId } from "./research-projection.js";
+import { claimEvidence, projectClaimDisplayState, type Claim, type ResearchProjection, type StageId } from "./research-projection.js";
 import { STAGES } from "./ResearchOverviewAndBudget.js";
 
 export function ResearchStageOverview({ projection, objective, viewStage, onSelectStage, onStartStage, onOpenArtifact }: {
@@ -76,7 +76,7 @@ export function ResearchTaskOverview({ projection, claims, observation, stale, a
   onOpenBudget?: () => void;
 }) {
   const active = projection.executions.filter(row => row.source === "observation" && ["streaming", "started", "running", "queued", "pending"].includes(row.status));
-  const blocked = claims.filter(claim => claim.acceptance?.verdict === "blocked" || claim.acceptance?.unresolvedObligations?.length);
+  const blocked = claims.filter(claim => projectClaimDisplayState(claim).needsVerification);
   const conversation = projection.executions.find(row => row.kind === "pi-session" && row.sessionId === activeSessionId);
   const current = STAGES.find(stage => stage.id === projection.stage);
   return <aside className="research-task-overview" aria-label="运行概览" data-testid="research-task-overview">

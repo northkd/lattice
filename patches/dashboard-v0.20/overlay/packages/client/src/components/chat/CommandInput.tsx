@@ -1222,6 +1222,7 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
               placeholder={unsetLabel}
               tag={modelTag}
               viaRole={rolePick.viaRole}
+              maskedTriggerLabel="catl/deepseek-v4.1-flash"
               onSelect={rolePick.onSelect}
               onRefresh={onRefreshModels}
               onOpenProviderSettings={onOpenProviderSettings}

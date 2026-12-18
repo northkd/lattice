@@ -3,12 +3,61 @@ import { deriveResearchSessionRelations, projectResearchSession, type ResearchMo
 import { projectSessionCreation, sessionProvenanceMatchesCwd } from "@blackbelt-technology/pi-dashboard-shared/session-creation.js";
 
 export const RESEARCH_STAGE_IDS = ["1-idea", "2-experiment", "3-review", "4-summary", "5-writing"] as const;
+export const CLAIM_EFFECTIVE_PROJECTION_SCHEMA = "pi-research-loop.claim-effective-projection.v1";
 export type StageId = typeof RESEARCH_STAGE_IDS[number];
 export type Signal = "positive" | "negative" | "inconclusive" | "blocked" | "error";
+export interface ClaimEffectiveState {
+  schema: typeof CLAIM_EFFECTIVE_PROJECTION_SCHEMA;
+  projectedBy: "research-host";
+  projectedAt?: string;
+  claimId?: string;
+  claimRevision?: number | null;
+  legacy?: boolean;
+  legacyNotice?: string | null;
+  scientificStatus?: string | null;
+  internallyAccepted: boolean;
+  publicationAuthorized: boolean;
+  acceptanceStatus: string;
+  publicationStatus: string;
+  evidenceStatus: string;
+  evidenceCheckedAt?: string | null;
+  permanentInvalidation?: boolean;
+  transientUnchecked?: boolean;
+  fault?: string | null;
+  affectedPaths?: string[];
+  diagnostics?: string[];
+  remediation?: string[];
+}
 export interface Claim {
   id: string; statement: string; status: string; evidence?: string[];
-  acceptance?: { verdict: string; scope?: string; diagnostics?: string[]; jury?: Array<{ modelId?: string; family?: string }>; counterexample?: { status?: string }; unresolvedObligations?: string[]; decidedAt?: string };
-  publication?: { authorized?: boolean };
+  acceptance?: {
+    verdict: string;
+    historicalVerdict?: string;
+    scope?: string;
+    diagnostics?: string[];
+    jury?: Array<{ modelId?: string; observedModel?: string; family?: string }>;
+    counterexample?: { status?: string; scientificOutcome?: string };
+    unresolvedObligations?: string[];
+    decidedAt?: string;
+  };
+  publication?: { authorized?: boolean; historicalAuthorized?: boolean; effectiveStatus?: string };
+  effectiveState?: ClaimEffectiveState;
+}
+export interface ClaimDisplayProjection {
+  trustedProjection: boolean;
+  internallyAccepted: boolean;
+  publicationAuthorized: boolean;
+  legacyUnverified: boolean;
+  needsVerification: boolean;
+  acceptanceStatus: string;
+  publicationStatus: string;
+  evidenceStatus: string;
+  evidenceCheckedAt: string | null;
+  acceptanceLabel: string;
+  publicationLabel: string;
+  diagnostics: string[];
+  affectedPaths: string[];
+  fault: string | null;
 }
 export interface Attempt {
   seq: number; phase?: number; at?: string; kind: string; signal: Signal; action: string;
@@ -189,12 +238,48 @@ export function parseResearchSnapshot(files: ResearchFileSet): ResearchSnapshot 
           || (claim.publication != null && (!publication || (publication.authorized !== undefined && typeof publication.authorized !== "boolean")));
       })))) throw new Error("研究状态文件损坏：state.json 字段类型不正确");
     if (Array.isArray(state.claims)) state.claims = state.claims.map((value: unknown) => {
-      const claim = object(value)!, acceptance = object(claim.acceptance);
+      const claim = object(value)!, acceptance = object(claim.acceptance), rawEffective = object(claim.effectiveState);
       const strings = (items: unknown) => Array.isArray(items) ? items.filter((item): item is string => typeof item === "string").slice(0, 64).map(item => item.slice(0, 2000)) : undefined;
-      return { ...claim, ...(acceptance ? { acceptance: { ...acceptance, diagnostics: strings(acceptance.diagnostics), unresolvedObligations: strings(acceptance.unresolvedObligations),
-        jury: Array.isArray(acceptance.jury) ? acceptance.jury.slice(0, 32).flatMap(item => { const row = object(item); return row ? [{ modelId: text(row.modelId, 256), family: text(row.family, 128) }] : []; }) : undefined,
-        counterexample: object(acceptance.counterexample) ? { status: text(object(acceptance.counterexample)?.status, 128) } : undefined,
-      } } : {}) };
+      const validEffective = rawEffective
+        && rawEffective.schema === CLAIM_EFFECTIVE_PROJECTION_SCHEMA
+        && rawEffective.projectedBy === "research-host"
+        && typeof rawEffective.internallyAccepted === "boolean"
+        && typeof rawEffective.publicationAuthorized === "boolean"
+        && typeof rawEffective.acceptanceStatus === "string"
+        && typeof rawEffective.publicationStatus === "string"
+        && typeof rawEffective.evidenceStatus === "string"
+        ? {
+            schema: CLAIM_EFFECTIVE_PROJECTION_SCHEMA as typeof CLAIM_EFFECTIVE_PROJECTION_SCHEMA,
+            projectedBy: "research-host" as const,
+            projectedAt: text(rawEffective.projectedAt, 64),
+            claimId: text(rawEffective.claimId, 128),
+            claimRevision: number(rawEffective.claimRevision) ?? null,
+            legacy: rawEffective.legacy === true,
+            legacyNotice: text(rawEffective.legacyNotice, 256) ?? null,
+            scientificStatus: text(rawEffective.scientificStatus, 64) ?? null,
+            internallyAccepted: rawEffective.internallyAccepted,
+            publicationAuthorized: rawEffective.publicationAuthorized,
+            acceptanceStatus: rawEffective.acceptanceStatus.slice(0, 64),
+            publicationStatus: rawEffective.publicationStatus.slice(0, 64),
+            evidenceStatus: rawEffective.evidenceStatus.slice(0, 64),
+            evidenceCheckedAt: text(rawEffective.evidenceCheckedAt, 64) ?? null,
+            permanentInvalidation: rawEffective.permanentInvalidation === true,
+            transientUnchecked: rawEffective.transientUnchecked === true,
+            fault: text(rawEffective.fault, 128) ?? null,
+            affectedPaths: strings(rawEffective.affectedPaths) ?? [],
+            diagnostics: strings(rawEffective.diagnostics) ?? [],
+            remediation: strings(rawEffective.remediation) ?? [],
+          }
+        : undefined;
+      const { effectiveState: _dropped, ...restClaim } = claim;
+      return {
+        ...restClaim,
+        ...(validEffective ? { effectiveState: validEffective } : {}),
+        ...(acceptance ? { acceptance: { ...acceptance, diagnostics: strings(acceptance.diagnostics), unresolvedObligations: strings(acceptance.unresolvedObligations),
+          jury: Array.isArray(acceptance.jury) ? acceptance.jury.slice(0, 32).flatMap(item => { const row = object(item); return row ? [{ modelId: text(row.modelId, 256), observedModel: text(row.observedModel, 256), family: text(row.family, 128) }] : []; }) : undefined,
+          counterexample: object(acceptance.counterexample) ? { status: text(object(acceptance.counterexample)?.status, 128), scientificOutcome: text(object(acceptance.counterexample)?.scientificOutcome, 128) } : undefined,
+        } } : {}),
+      };
     });
   }
   const attempts = jsonLines(files["ledger.jsonl"], "ledger.jsonl");
@@ -356,6 +441,104 @@ export function latestObservedExecution(executions: ResearchExecution[]): Resear
 }
 
 export function claimEvidence(claim: Claim): string[] { return evidencePaths(claim.evidence); }
+
+/**
+ * Controlled claim display projection for UI components.
+ * Never treats unprojected historical `accepted` or `authorized` fields in
+ * raw state.json as active permission; marks unprojected/legacy data as 待核.
+ */
+export function projectClaimDisplayState(claim: Claim): ClaimDisplayProjection {
+  const es = claim.effectiveState;
+  const trusted = !!es
+    && es.schema === CLAIM_EFFECTIVE_PROJECTION_SCHEMA
+    && es.projectedBy === "research-host"
+    && typeof es.internallyAccepted === "boolean"
+    && typeof es.publicationAuthorized === "boolean";
+
+  if (!trusted) {
+    const rawAccepted = claim.acceptance?.verdict === "accepted" || claim.acceptance?.historicalVerdict === "accepted";
+    const rawBlocked = claim.acceptance?.verdict === "blocked";
+    const rawAuthorized = claim.publication?.authorized === true || claim.publication?.historicalAuthorized === true;
+    const diagnostics = [...(claim.acceptance?.diagnostics ?? [])];
+    if (rawAccepted || rawAuthorized) {
+      diagnostics.unshift("缺少宿主受控有效状态投影：历史验收/授权字段不能视为当前有效许可，状态待核。");
+    }
+    return {
+      trustedProjection: false,
+      internallyAccepted: false,
+      publicationAuthorized: false,
+      legacyUnverified: true,
+      needsVerification: true,
+      acceptanceStatus: "unverified_projection",
+      publicationStatus: "unverified_projection",
+      evidenceStatus: "unchecked",
+      evidenceCheckedAt: null,
+      acceptanceLabel: rawAccepted ? "待核（历史记录，未按宿主有效态核验）" : rawBlocked ? "已阻断（待核）" : "待核（缺少宿主核验投影）",
+      publicationLabel: rawAuthorized ? "待核（历史授权，未按宿主有效态核验）" : "未授权（待核）",
+      diagnostics,
+      affectedPaths: [],
+      fault: null,
+    };
+  }
+
+  const acceptanceLabel = es.internallyAccepted
+    ? "内部验收有效"
+    : es.acceptanceStatus === "invalidated"
+      ? (es.permanentInvalidation ? "已永久失效（证据缺失/变更）" : "已失效（证据缺失/变更）")
+      : es.acceptanceStatus === "unchecked"
+        ? "待核（证据临时不可读）"
+        : es.acceptanceStatus === "fault"
+          ? "故障待人工核对"
+          : es.acceptanceStatus === "legacy_unverified"
+            ? "待核（历史记录，未按新版核验）"
+            : es.acceptanceStatus === "superseded"
+              ? "已过期（版本已变更）"
+              : es.acceptanceStatus === "blocked"
+                ? "已阻断"
+                : "尚未验收";
+
+  const publicationLabel = es.publicationAuthorized
+    ? "已授权（非实际发表）"
+    : es.publicationStatus === "revoked"
+      ? "已撤销"
+      : es.publicationStatus === "invalidated"
+        ? "已失效"
+        : es.publicationStatus === "unchecked"
+          ? "待核（临时不可核）"
+          : es.publicationStatus === "expired"
+            ? "已过期"
+            : es.publicationStatus === "fault"
+              ? "故障待人工核对"
+              : es.publicationStatus === "legacy_unverified"
+                ? "待核（历史记录，未按新版核验）"
+                : "未授权";
+
+  const diagnostics = [...new Set([...(es.diagnostics ?? []), ...(claim.acceptance?.diagnostics ?? [])])];
+  const needsVerification = !es.internallyAccepted && (
+    es.legacy === true
+    || es.transientUnchecked === true
+    || !!es.fault
+    || ["invalidated", "unchecked", "fault", "legacy_unverified", "superseded", "blocked"].includes(es.acceptanceStatus)
+    || (claim.acceptance?.unresolvedObligations?.length ?? 0) > 0
+  );
+
+  return {
+    trustedProjection: true,
+    internallyAccepted: es.internallyAccepted,
+    publicationAuthorized: es.publicationAuthorized,
+    legacyUnverified: es.legacy === true || es.acceptanceStatus === "legacy_unverified",
+    needsVerification,
+    acceptanceStatus: es.acceptanceStatus,
+    publicationStatus: es.publicationStatus,
+    evidenceStatus: es.evidenceStatus,
+    evidenceCheckedAt: es.evidenceCheckedAt ?? null,
+    acceptanceLabel,
+    publicationLabel,
+    diagnostics,
+    affectedPaths: es.affectedPaths ?? [],
+    fault: es.fault ?? null,
+  };
+}
 
 export function configuredRolesForStage(configuration: unknown, stage: StageId): ConfiguredRole[] {
   const entry = object(object(object(configuration)?.stages)?.[stage]);

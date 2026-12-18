@@ -11,6 +11,7 @@ import { useI18n } from "../../lib/i18n/i18n.js";
 import { ANTHROPIC_PEER_ENTRY_ID } from "../../lib/package/anthropic-peer.js";
 import { peerAutoInstallStore, usePeerAutoInstall } from "../../lib/package/peer-auto-install-store.js";
 import { InlineMessage } from "../primitives/InlineMessage.js";
+import { LatticeLogo } from "../primitives/PiLogo.js";
 import { PeerAutoInstallStatus, SECONDARY_BUTTON_CLASS } from "../settings/PeerAutoInstallStatus.js";
 
 /** Result of the app-level create-project call (see `lib/create-project.ts`). */
@@ -424,7 +425,9 @@ export function LandingPage({
     <div className="flex-1 flex items-center justify-center p-6 overflow-auto">
       <div className="flex flex-col gap-4 w-full max-w-xl">
         <div className="text-center">
-          <div className="text-6xl mb-2 text-[var(--accent-primary)] opacity-50" aria-hidden="true">π</div>
+          <div className="mb-2 flex justify-center" aria-hidden="true">
+            <LatticeLogo size={56} className="opacity-90" />
+          </div>
           <div className="text-lg font-semibold text-[var(--text-primary)]">
             {allDone
               ? t("landing.pickSession", undefined, "Pick a session on the left to continue")

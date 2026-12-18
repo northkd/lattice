@@ -35,7 +35,7 @@ function finalSequence(fd, size, allowPartial = false) {
   fail('session-journal-record-too-large');
 }
 
-export function createSessionJournal(directory) {
+export function createSessionJournal(directory, keeperLaunchId) {
   privateDir(directory);
   const file = path.join(directory, 'events.jsonl'), indexFile = path.join(directory, 'events.index');
   const fd = fs.openSync(file, 'a+', 0o600), indexFd = fs.openSync(indexFile, 'a+', 0o600);
@@ -47,7 +47,8 @@ export function createSessionJournal(directory) {
   return {
     get sequence() { return sequence; },
     append(event, durable = true) {
-      const entry = { sequence: ++sequence, event }, bytes = Buffer.from(JSON.stringify(entry) + '\n');
+      // Only the keeper supplies a launch ID. Never derive provenance from the event payload.
+      const entry = { sequence: ++sequence, ...(keeperLaunchId ? { keeperLaunchId } : {}), event }, bytes = Buffer.from(JSON.stringify(entry) + '\n');
       if (bytes.length > MAX_LINE_BYTES) fail('session-journal-record-too-large');
       fs.writeSync(fd, bytes); offset += bytes.length; dirty = true;
       if (durable || sequence % 128 === 0 || offset - checkpointOffset >= 64 * 1024) {

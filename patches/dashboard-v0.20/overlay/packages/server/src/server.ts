@@ -17,7 +17,7 @@ import type { ExitIntent } from "@blackbelt-technology/pi-dashboard-shared/boot-
 import { isRecoveryAllowed } from "@blackbelt-technology/pi-dashboard-shared/boot-state.js";
 import { findBundledExtension, registerBridgeExtension } from "@blackbelt-technology/pi-dashboard-shared/bridge-register.js";
 import type { PackageOperationCompleteMessage, ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
-import type { AuthConfig, DashboardConfig, SpawnStrategy } from "@blackbelt-technology/pi-dashboard-shared/config.js";
+import type { AuthConfig, DashboardConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import { CONFIG_DIR, CONFIG_FILE, getPluginConfig as getPluginConfigFromFile, loadConfig, resolvePublicBaseUrls, writeConfigFileSecure } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import { CustomEventGroupsStore } from "@blackbelt-technology/pi-dashboard-shared/custom-event-groups-store.js";
 import { parseFileHandlerClaimKey } from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/file-handler.js";
@@ -268,7 +268,8 @@ import { registerDoctorRoutes } from "./routes/doctor-routes.js";
 import { registerFileRoutes } from "./routes/file-routes.js";
 import { registerFolderProjectRoutes } from "./routes/folder-project-routes.js";
 import { registerResWorkflowRoutes } from "./routes/res-workflow-routes.js";
-import { createResearchSessionResumer, registerResWorkflowResearchSessionRoutes } from "./routes/res-workflow-research-session-routes.js";
+import { createResearchNative } from './rpc-keeper/research-native.js';
+import { createDashboardResearchEventSubscriber, createResearchSessionResumer, registerResWorkflowResearchSessionRoutes } from "./routes/res-workflow-research-session-routes.js";
 import { registerScienceViewerRoutes } from "./routes/science-viewer-routes.js";
 import { registerScienceInstancesRoutes } from "./routes/science-instances-routes.js";
 import type { ScienceInstancesHost } from "@blackbelt-technology/pi-dashboard-shared/science-instances.js";
@@ -357,11 +358,12 @@ import { setLocalAcpHost, spawnAcpSession, validatePluginAcpSpawn } from "./spaw
 import { CwdPolicyRegistry } from "./spawn-process/cwd-policy.js";
 import { keeperOptsFromSpawnResult } from "./spawn-process/headless-pid-registry.js";
 import { createIdleTimer } from "./spawn-process/idle-timer.js";
-import { getKeeperManager, setCwdPolicyRegistry, spawnPiSession, type SpawnResult } from "./spawn-process/process-manager.js";
+import { researchTracker } from './spawn-process/research-tracking.js';
+import { getKeeperManager, setCwdPolicyRegistry, spawnPiSession } from "./spawn-process/process-manager.js";
 import { removePid, writePid } from "./spawn-process/server-pid.js";
 import { createSessionTerminator } from "./spawn-process/session-terminator.js";
 import { registerSpawnEnvContributorForPlugin, setSpawnEnvPluginEnabledCheck } from "./spawn-process/spawn-env-contributors.js";
-import { armSpawnWatchdog } from "./spawn-process/spawn-register-watchdog.js";
+import { armSpawnWatchdog, getSpawnRegisterWatchdog } from "./spawn-process/spawn-register-watchdog.js";
 import { createTerminalGateway } from "./terminal/terminal-gateway.js";
 import { createTerminalManager, deriveTranscriptCapBytes } from "./terminal/terminal-manager.js";
 import { createAcmeCredentials } from "./tls/sources/acme/credentials.js";
@@ -495,6 +497,13 @@ export interface ServerConfig {
    * See change: expand-mcp-tiered-surface (D6).
    */
   onRoute?: (route: { method: string | string[]; url: string }) => void;
+  /**
+   * Optional genuinely host-witnessed session event stream (e.g. a host keeper
+   * reading worker stdout into a host-owned journal). When omitted, dashboard
+   * research routes keep observed assistant model explicitly `unknown` rather
+   * than trusting bridge/plugin `event_forward` frames as host proof.
+   */
+  subscribeTrustedResearchEvents?: (listener: (sessionId: string, event: unknown, meta?: { source?: string; trustedHostRuntime?: boolean; sequence?: number; launchId?: string; reportAttempt?: number }) => void) => (() => void) | void;
 }
 
 export interface DashboardServer {
@@ -1439,7 +1448,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // Resolve package version once at startup
   const __require = createRequire(import.meta.url);
   let pkgVersion = "unknown";
-  try { pkgVersion = __require("../package.json").version ?? "unknown"; } catch {}
+  try { pkgVersion = __require("../package.json").version ?? "unknown"; } catch { pkgVersion = "unknown"; }
   const selfHostname = os.hostname();
 
   // Pending cold-start recovery offer (ask mode). Held so it replays to every
@@ -1841,7 +1850,13 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     ...(pushService ? { pushDispatcher: pushService.dispatcher } : {}),
     pendingClientCorrelations,
     pendingPromptAcks,
-    onPromptReceived: (sessionId, promptId) => { for (const handler of dispatchReceiptAcks) handler(sessionId, promptId); },
+    onPromptReceived: (sessionId, promptId) => {
+      for (const handler of dispatchReceiptAcks) {
+        void Promise.resolve().then(() => handler(sessionId, promptId)).catch(() => {
+          console.warn('[research] ACK persistence failed; durable outbox will retry');
+        });
+      }
+    },
     dispatchPluginPiMessage,
     dispatchPluginRequest,
     dispatchPluginRawEvent,
@@ -2640,11 +2655,17 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   });
   const resWorkflowAccessDeps = {
     knownCwds: () => [
-      ...sessionManager.listAll().filter(session => originOf(session).local).map(session => session.cwd),
-      ...sessionArchive.rows().filter(session => originOf(session).local).map(session => session.cwd),
-      ...preferencesStore.getPinnedDirectories(),
+      ...new Set([
+        ...sessionManager.listAll().filter(session => originOf(session).local).map(session => session.cwd),
+        ...sessionArchive.rows().filter(session => originOf(session).local).map(session => session.cwd),
+        ...preferencesStore.getPinnedDirectories(),
+      ]),
     ],
-    history: () => [...sessionManager.listAll(), ...sessionArchive.rows()],
+    history: () => [...sessionManager.listAll(), ...sessionArchive.rows()].map(session => {
+      if (!("assets" in session) && !("notifyLog" in session)) return session;
+      const { assets: _assets, notifyLog: _notifyLog, ...light } = session;
+      return light;
+    }),
     hostPolicy: policyRegistry,
     isResolverActive: identityEnforced,
     admitOptions: { onIndeterminate: cwdAdmissionLogger },
@@ -2685,18 +2706,11 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       try { return getKeeperManager().isKeeperAlive(sid); }
       catch { return false; }
     });
-  const trackResearchSpawn = (cwd: string, result: SpawnResult,
-    strategy: SpawnStrategy = loadConfig().spawnStrategy, registrationTimeoutMs?: number) => {
-    if (!result.success) return;
-    armSpawnWatchdog(cwd, strategy, result, undefined, registrationTimeoutMs);
-    if (result.process && result.pid) {
-      browserGateway.headlessPidRegistry.register(
-        result.pid, cwd, result.process, result.spawnToken, keeperOptsFromSpawnResult(result));
-    }
-    if (result.dashboardSpawned) pendingDashboardSpawns.set(cwd, (pendingDashboardSpawns.get(cwd) ?? 0) + 1);
-  };
+  const researchNative = createResearchNative(id=>browserGateway.headlessPidRegistry.researchLink?.(id), isResearchSessionProcessGone,
+    browserGateway.headlessPidRegistry, token=>getSpawnRegisterWatchdog().clearByToken(token));
+  const trackResearchSpawn = researchTracker(browserGateway.headlessPidRegistry, pendingDashboardSpawns, researchNative.needsTracking);
   const researchCollaboration = registerResWorkflowResearchSessionRoutes(fastify, {
-    networkGuard, sessionManager,
+    networkGuard, sessionManager, researchNative,
     isSessionProcessGone: isResearchSessionProcessGone,
     history: resWorkflowAccessDeps.history,
     connection: access => resWorkflowService.connection(access),
@@ -2704,6 +2718,13 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     detachParticipant: (access, id) => resWorkflowParticipants!.detach(access, id),
     notifyParent: (sessionId, text, promptId) => piGateway.sendToSession(sessionId, { type: "send_prompt", sessionId, text, promptId, delivery: "steer" }),
     subscribeReceiptAcks: handler => { dispatchReceiptAcks.add(handler); return () => { dispatchReceiptAcks.delete(handler); }; },
+    subscribeEvents: createDashboardResearchEventSubscriber({
+      subscribeTrustedHostEvents: config.subscribeTrustedResearchEvents,
+      subscribeGatewayBridgeEvents: handler => {
+        pluginRawEventSubs.add(handler);
+        return () => { pluginRawEventSubs.delete(handler); };
+      },
+    }),
     terminateSession: (sessionId, opts) => sessionTerminator.terminate(sessionId, opts),
     sendShutdownHint: (sessionId) => piGateway.sendToSession(sessionId, { type: "shutdown", sessionId }),
     markManualClose: (sessionId) => {
@@ -2735,7 +2756,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       spawn: spawnPiSession,
       spawnStrategy: () => loadConfig().spawnStrategy,
       registrationTimeoutMs: () => loadConfig().spawnRegisterTimeoutMs,
-      isProcessGone: isResearchSessionProcessGone,
+      isProcessGone: isResearchSessionProcessGone, researchNative,
       findLiveSessionBySessionFile: file => piGateway.findLiveSessionBySessionFile(file),
       onSpawnResult: trackResearchSpawn,
     }),
@@ -4463,7 +4484,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
             socket.destroy();
             return;
           }
-          const wsReqHeaders = request.headers as unknown as Record<string, unknown>;
+          const wsReqHeaders: Record<string, unknown> = request.headers;
           if (
             !isPluginWsOriginAdmitted(
               request.headers.origin,
@@ -4531,7 +4552,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
             status: 400,
             scope,
             remoteAddress,
-            headers: request.headers as unknown as Record<string, unknown>,
+            headers: request.headers,
             // Presence only — read from the URL/protocol header, never consumed.
             ticketPresent: extractTicket(request.url, secWsProtocol) !== null,
           });
@@ -4541,7 +4562,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         }
         const ticket = extractTicket(request.url, secWsProtocol);
         const consumeTicket = (t: string, s: CoreWsRouteScope) => wsTicketStore.consumeDetailed(t, s);
-        const wsHeaders = request.headers as unknown as Record<string, unknown>;
+        const wsHeaders: Record<string, unknown> = request.headers;
         // §9.2: when the resolver is active a browser socket MUST present a
         // principal-bearing identity ticket — cookie / local-IPC token /
         // trusted-network / no-ticket browser upgrades are all refused. Other
@@ -5223,11 +5244,11 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       terminalGateway.close();
       // Kill all active terminal PTY processes
       for (const t of terminalManager.list()) {
-        try { terminalManager.kill(t.id); } catch {}
+        try { terminalManager.kill(t.id); } catch { console.warn('[dashboard] terminal shutdown failed'); }
       }
       // Abort every in-flight provider OAuth flow (releases callback ports,
       // stops device-code polls).
-      try { const { abortAllFlows } = await import("./auth/provider-auth-adapter.js"); abortAllFlows(); } catch {}
+      try { const { abortAllFlows } = await import("./auth/provider-auth-adapter.js"); abortAllFlows(); } catch { console.warn('[dashboard] provider flow shutdown failed'); }
       // Close second port before main server
       if (secondFastify) {
         try { await secondFastify.close(); } catch { /* ignore */ }

@@ -25,6 +25,9 @@ export function createNativePromptReceipts(pi, ctx, acknowledge) {
     if (ctx.sessionManager.getSessionId() !== sessionId) return false;
     if (receipt.status !== 'accepted') {
       receipt.status = 'accepted';
+      receipt.receiptKind = 'prompt-delivery';
+      receipt.provesReviewTermination = false;
+      receipt.provesScientificAcceptance = false;
       pi.appendEntry(ENTRY, { ...receipt });
     }
     await acknowledge(sessionId, receipt.promptId);
@@ -57,7 +60,10 @@ export function createNativePromptReceipts(pi, ctx, acknowledge) {
       return false;
     }
     if (pending) return false;
-    pending = { sessionId, promptId: message.promptId, contentHash, status: 'submitted' };
+    pending = {
+      sessionId, promptId: message.promptId, contentHash, status: 'submitted',
+      receiptKind: 'prompt-delivery', provesReviewTermination: false, provesScientificAcceptance: false,
+    };
     pi.appendEntry(ENTRY, { ...pending });
     const content = message.images?.length
       ? [{ type: 'text', text: message.text }, ...message.images]

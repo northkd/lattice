@@ -223,7 +223,7 @@ SDK 检查拦截 `fetch`，不发网络模型请求。
 | 版本衔接结果 | `currentRevision = 2`，`bindingRevision = 1` |
 | 真实模型网络请求 | 0 |
 | 用户生产数据与服务器操作 | 0 |
-| GitHub CI | 以[当前分支 GitHub Actions](https://github.com/northkd/pi-research-harness/actions?query=branch%3Afeat%2Fautonomous-collaboration-20261106)实际运行结果为准 |
+| GitHub CI | 以[当前分支 GitHub Actions](https://github.com/northkd/lattice/actions?query=branch%3Afeat%2Fautonomous-collaboration-20261106)实际运行结果为准 |
 
 测试组存在重叠。
 本节不把各组相加为唯一总数。

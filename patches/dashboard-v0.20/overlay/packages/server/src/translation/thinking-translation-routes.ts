@@ -1,5 +1,5 @@
-import { readTranslationAuthorization, readTranslationRevision, translationModelFingerprint, writeTranslationAuthorization, writeTranslationRevocation, LOCAL_TRANSLATION_OWNER } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation-auth.js";
-import type { TranslationAuthorization, TranslationModelRef, TranslationOwner } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation.js";
+import { readTranslationPolicy, readTranslationRevision, translationModelFingerprint, writeTranslationAuthorization, writeTranslationRevocation, LOCAL_TRANSLATION_OWNER } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation-auth.js";
+import { DEFAULT_TRANSLATION_ENABLED, DEFAULT_TRANSLATION_MODEL, type TranslationAuthorization, type TranslationModelRef, type TranslationOwner } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { canAccessSession, sessionPrincipalOf } from "../identity/session-access.js";
 import { resolveModel } from "../res-workflow/strict-model.js";
@@ -26,11 +26,32 @@ export function registerThinkingTranslationRoutes(fastify: FastifyInstance, deps
     return { id, owner: principal ?? LOCAL_TRANSLATION_OWNER };
   };
   const status = (id: string, owner: TranslationOwner) => {
-    const grant = readTranslationAuthorization(id, deps.agentDir);
-    const own = grant && grant.owner.iss === owner.iss && grant.owner.sub === owner.sub;
+    const policy = readTranslationPolicy(id, deps.agentDir);
+    if (policy.kind === "absent") {
+      return {
+        success: true,
+        sessionId: id,
+        enabled: DEFAULT_TRANSLATION_ENABLED,
+        model: DEFAULT_TRANSLATION_ENABLED ? DEFAULT_TRANSLATION_MODEL : null,
+        contentTypes: ["thinking"],
+        targetLanguage: "Simplified Chinese",
+        runtime: deps.service.runtimeStatus(id),
+      };
+    }
+    if (policy.kind === "invalid") {
+      return {
+        success: true, sessionId: id, enabled: false,
+        model: null, contentTypes: ["thinking"], targetLanguage: "Simplified Chinese",
+        runtime: deps.service.runtimeStatus(id),
+      };
+    }
+    const record = policy.kind === "grant" ? policy.grant : policy.revocation;
+    const own = record.owner.iss === owner.iss && record.owner.sub === owner.sub;
     return {
-      success: true, sessionId: id, enabled: own ? grant.enabled : false,
-      model: own ? grant.model : null, contentTypes: ["thinking"], targetLanguage: "Simplified Chinese",
+      success: true, sessionId: id,
+      enabled: own && policy.kind === "grant" ? policy.grant.enabled : false,
+      model: own ? (record.model ?? null) : null,
+      contentTypes: ["thinking"], targetLanguage: "Simplified Chinese",
       runtime: deps.service.runtimeStatus(id),
     };
   };
@@ -45,8 +66,10 @@ export function registerThinkingTranslationRoutes(fastify: FastifyInstance, deps
     const body = request.body;
     if (typeof body.enabled !== "boolean") return reply.code(400).send({ success: false, error: "enabled must be boolean" });
     const revision = readTranslationRevision(scope.id, deps.agentDir);
-    const prior = readTranslationAuthorization(scope.id, deps.agentDir);
-    if (prior && (prior.owner.iss !== scope.owner.iss || prior.owner.sub !== scope.owner.sub)) return reply.code(409).send({ success: false, error: "translation authorization belongs to another operator" });
+    const priorPolicy = readTranslationPolicy(scope.id, deps.agentDir);
+    if (priorPolicy.kind === "invalid") return reply.code(409).send({ success: false, error: "translation authorization is invalid; retry explicitly" });
+    const priorOwner = priorPolicy.kind === "grant" ? priorPolicy.grant.owner : priorPolicy.kind === "revoked" ? priorPolicy.revocation.owner : null;
+    if (priorOwner && (priorOwner.iss !== scope.owner.iss || priorOwner.sub !== scope.owner.sub)) return reply.code(409).send({ success: false, error: "translation authorization belongs to another operator" });
     if (!body.enabled) {
       try { writeTranslationRevocation(scope.id, scope.owner, deps.agentDir); }
       catch { return reply.code(409).send({ success: false, error: "translation revocation could not be saved; retry explicitly" }); }

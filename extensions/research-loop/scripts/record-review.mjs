@@ -2,17 +2,17 @@
 /**
  * Bridge a completed Stage 3 workflow result into the research-loop state.
  *
- * A workflow sandbox cannot call Pi tools, so the main agent saves the workflow
- * result and runs this script once. It writes every round's trace and the
- * REVIEWER_MEMORY.md chain, then evaluates review-gate.
+ * Uses the exact same batch validation, artifact canonicalization, chain
+ * hashing, and host-receipt verification functions as the Pi tool entry point.
  *
  * Usage:
- *   node record-review.mjs --input result.json --observed-model cliproxy/... --author-model cliproxy/... \
+ *   node record-review.mjs --input result.json --author-model cliproxy/... \
+ *     [--run-id run-1] [--observed-model cliproxy/...] [--materials-digest sha256:...] \
  *     [--cwd /path/to/project] [--stage-dir review-stage] [--max-rounds 4] [--no-gate]
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { gateReview, recordRound } from '../src/reviewer.mjs';
+import { importReviewRun } from '../src/reviewer.mjs';
 import { rootDir } from '../src/ledger.mjs';
 
 function args(argv) {
@@ -36,52 +36,47 @@ const cwd = path.resolve(opts.cwd ?? process.cwd());
 const stageDir = opts['stage-dir'] ?? 'review-stage';
 const observedModel = typeof opts['observed-model'] === 'string' ? opts['observed-model'] : undefined;
 const authorModel = typeof opts['author-model'] === 'string' ? opts['author-model'] : undefined;
+const runId = typeof opts['run-id'] === 'string' ? opts['run-id'] : undefined;
+const materialsDigest = typeof opts['materials-digest'] === 'string' ? opts['materials-digest'] : undefined;
+const verifyMaterialsOnDisk = opts['verify-materials-on-disk'] === true;
 
-const raw = JSON.parse(fs.readFileSync(opts.input, 'utf8'));
-const rounds = Array.isArray(raw)
-  ? raw
-  : Array.isArray(raw.rounds)
-    ? raw.rounds
-    : Array.isArray(raw?.workflow?.value?.rounds)
-      ? raw.workflow.value.rounds
-      : raw.score !== undefined
-        ? [raw]
-        : [];
-
-if (!rounds.length) {
-  console.error('record-review: no rounds found in input');
-  process.exit(2);
-}
-
-// Ensure the project has a frozen charter; the loop state is authoritative.
 if (!fs.existsSync(path.join(rootDir(cwd), 'state.json'))) {
   console.error(`record-review: no research charter at ${rootDir(cwd)}; call research_loop configure first`);
   process.exit(2);
 }
 
-const written = [];
-for (const round of rounds) {
-  const response = typeof round.output === 'string' && round.output.trim().startsWith('{')
-    ? round.output
-    : JSON.stringify({
-        score: round.score,
-        verdict: round.verdict,
-        weaknesses: round.weaknesses ?? '',
-        fixes: round.fixes ?? '',
-        memory: round.memory ?? '',
-      });
-  const result = recordRound(cwd, stageDir, {
-    round: Number(round.round),
-    observedModel: round.observedModel ?? observedModel,
-    response,
-    changedFiles: Array.isArray(round.changedFiles) ? round.changedFiles : [],
-  });
-  written.push({ round: result.trace.round, score: result.trace.score, verdict: result.trace.verdict });
+let raw;
+try {
+  raw = JSON.parse(fs.readFileSync(opts.input, 'utf8'));
+} catch (err) {
+  console.error(`record-review: failed to parse input JSON: ${err.message}`);
+  process.exit(2);
 }
 
-const gate = opts['no-gate'] === true
-  ? null
-  : gateReview({ authorModel, maxRounds: Number(opts['max-rounds'] ?? 4) })({ cwd, stageDir });
+const result = importReviewRun(cwd, stageDir, raw, {
+  runId,
+  observedModel,
+  authorModel,
+  materialsDigest,
+  expectedMaterialsDigest: materialsDigest,
+  verifyMaterialsOnDisk,
+  maxRounds: Number(opts['max-rounds'] ?? 4),
+  noGate: opts['no-gate'] === true,
+});
 
-console.log(JSON.stringify({ ok: true, stageDir, written, gate }, null, 2));
-process.exit(gate && gate.verdict === 'blocked' ? 1 : 0);
+console.log(JSON.stringify(result, null, 2));
+
+if (!result.writtenOk) {
+  process.exit(1);
+}
+if (opts['no-gate'] === true) {
+  process.exit(0);
+}
+if (result.accepted === true && result.gate?.verdict === 'accepted') {
+  process.exit(0);
+}
+if (result.gate?.verdict === 'provisional') {
+  // provisional is legitimate non-convergence, not formal acceptance.
+  process.exit(3);
+}
+process.exit(1);

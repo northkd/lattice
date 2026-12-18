@@ -96,7 +96,7 @@ test('run with a historical saved budget launches once and recovery never launch
   const f = fixture(t);
   details(await f.tool.execute('configure-offline', { ...configure, autoRun: false }, undefined, undefined, f.ctx));
   f.saveBudget();
-  const raw = await f.tool.execute('run-budgeted', { action: 'run', maxExplorers: 1 }, undefined, undefined, f.ctx);
+  const raw = await f.tool.execute('run-budgeted', { action: 'run', maxExplorers: 1, stopAfter: 'plan' }, undefined, undefined, f.ctx);
   const provisional = raw.details ?? raw;
   assert.equal(provisional.launched, true);
   assert.notEqual(provisional.tracking, 'unavailable', provisional.reason);
@@ -122,7 +122,7 @@ test('a foreign native owner is not registered as the current research run', asy
   const f = fixture(t, { foreignOwner: true });
   details(await f.tool.execute('configure-offline', { ...configure, autoRun: false }, undefined, undefined, f.ctx));
   f.saveBudget();
-  const raw = await f.tool.execute('foreign-owner', { action: 'run', maxExplorers: 1 }, undefined, undefined, f.ctx);
+  const raw = await f.tool.execute('foreign-owner', { action: 'run', maxExplorers: 1, stopAfter: 'plan' }, undefined, undefined, f.ctx);
   const result = raw.details ?? raw;
   assert.equal(f.spawned(), 1);
   assert.equal(f.records().filter(e => e.kind === 'run-registered').length, 0);
@@ -131,7 +131,7 @@ test('a foreign native owner is not registered as the current research run', asy
 
 test('autoRun without a saved policy launches once through the native host', async t => {
   const f = fixture(t);
-  const result = details(await f.tool.execute('configure-without-budget', { ...configure, autoRun: true }, undefined, undefined, f.ctx));
+  const result = details(await f.tool.execute('configure-without-budget', { ...configure, autoRun: true, stopAfter: 'plan' }, undefined, undefined, f.ctx));
   assert.equal(result.autoRun.launched, true);
   assert.equal(f.spawned(), 1);
   assert.equal(f.pings(), 0);

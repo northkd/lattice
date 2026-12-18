@@ -72,7 +72,7 @@ import { isProjectSetupOutdated, projectSetupLabel } from "../folder/folder-menu
 import { SignedInUserBar } from "../identity/UserBar.js";
 import { FolderOpenSpecSection } from "../openspec/FolderOpenSpecSection.js";
 import { InstallButton } from "../packages/InstallButton.js";
-import { PiLogo } from "../primitives/PiLogo.js";
+import { LatticeLogo } from "../primitives/PiLogo.js";
 import { Toast, useToast } from "../primitives/Toast.js";
 import { QuestionStack } from "../questions/QuestionStack.js";
 import { ThemePicker } from "../settings/ThemePicker.js";
@@ -2521,8 +2521,8 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
           <YoloBarLink />
           <div className="flex min-w-0 gap-1.5 items-center">
             <button onClick={() => navigate("/")} className="session-nav-brand focus-ring flex min-w-0 items-center gap-2 leading-none text-[var(--accent-text)] transition-colors" title={t("common.home", undefined, "Home")}>
-              <PiLogo size={22} />
-              <span className="truncate text-sm font-semibold text-[var(--text-primary)]">Pi Research</span>
+              <LatticeLogo size={22} />
+              <span className="truncate text-sm font-semibold text-[var(--text-primary)]">Lattice</span>
             </button>
           </div>
           <div className="flex gap-1 items-center">

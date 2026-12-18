@@ -63,3 +63,91 @@ export function isThinkingTranslationFrame(value: unknown): value is ThinkingTra
     return chars <= THINKING_TRANSLATION_MAX_CHARS;
   });
 }
+
+export const DEFAULT_TRANSLATION_ENABLED = true;
+
+export const DEFAULT_TRANSLATION_MODEL: TranslationModelRef = {
+  provider: "cliproxy",
+  id: "OC-deepseek-v4.1-flash[1m]",
+};
+
+export interface TranslationRevocation {
+  version: 1;
+  sessionId: string;
+  enabled: false;
+  acceptedAt: string;
+  owner: TranslationOwner;
+  model?: TranslationModelRef;
+  modelFingerprint?: string;
+}
+
+export type TranslationPolicy =
+  | { kind: "absent" }
+  | { kind: "revoked"; revocation: TranslationRevocation; revision: string }
+  | { kind: "grant"; grant: TranslationAuthorization; revision: string }
+  | { kind: "invalid" };
+
+export const THINKING_SECTION_TITLE_MAX_LENGTH = 40;
+
+export function normalizeThinkingSectionKey(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim();
+}
+
+export function isShortThinkingTitleParagraph(paragraph: string, maxTitleLength = THINKING_SECTION_TITLE_MAX_LENGTH): boolean {
+  if (!paragraph || paragraph.includes("\n")) return false;
+  return Array.from(paragraph.trim()).length <= maxTitleLength;
+}
+
+/**
+ * Split a thinking block by blank lines, pairing any short title line with its following paragraph.
+ * Shared between thinking-translator and Dashboard so inline replacement aligns 1-to-1.
+ */
+export function splitThinkingSections(text: string, maxTitleLength = THINKING_SECTION_TITLE_MAX_LENGTH): string[] {
+  const normalized = normalizeThinkingSectionKey(text);
+  if (!normalized) return [];
+  const paragraphs = normalized.split(/\n\s*\n/).map((paragraph) => paragraph.trim()).filter(Boolean);
+  if (paragraphs.length === 0) return [];
+
+  const sections: string[] = [];
+  for (let index = 0; index < paragraphs.length; index++) {
+    const paragraph = paragraphs[index] ?? "";
+    const nextParagraph = paragraphs[index + 1];
+    if (isShortThinkingTitleParagraph(paragraph, maxTitleLength) && nextParagraph) {
+      sections.push(`${paragraph}\n\n${nextParagraph}`);
+      index++;
+      continue;
+    }
+    sections.push(paragraph);
+  }
+  return sections;
+}
+
+function lookupSectionTranslation(section: string, translations: ReadonlyMap<string, string>): string | undefined {
+  return translations.get(section) ?? (section.length > 6000 ? translations.get(section.slice(0, 6000).trim()) : undefined);
+}
+
+/** Replace full or completed thinking sections using an in-memory original -> translation map. */
+export function replaceThinkingWithTranslations(
+  text: string,
+  translations: ReadonlyMap<string, string>,
+  maxTitleLength = THINKING_SECTION_TITLE_MAX_LENGTH,
+): string {
+  if (!text || translations.size === 0) return text;
+  const normalized = normalizeThinkingSectionKey(text);
+  if (!normalized) return text;
+  const wholeMatch = lookupSectionTranslation(normalized, translations);
+  if (wholeMatch) return wholeMatch;
+
+  const sections = splitThinkingSections(normalized, maxTitleLength);
+  if (sections.length === 0) return text;
+  let replaced = false;
+  const nextSections = sections.map((section) => {
+    const translated = lookupSectionTranslation(section, translations);
+    if (translated) {
+      replaced = true;
+      return translated;
+    }
+    return section;
+  });
+  return replaced ? nextSections.join("\n\n") : text;
+}

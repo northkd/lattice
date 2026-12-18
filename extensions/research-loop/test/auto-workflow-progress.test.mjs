@@ -11,15 +11,17 @@ async function simulate(args = {}, options = {}) {
   const descriptor = Object.hasOwn(args, 'researchBudget') ? args.researchBudget : researchBudget;
   const run = async (key, params) => {
     calls.push({ key, params });
-    assert.equal(params.async, true, 'Controlled children must load their native adapter in a fresh runner');
+    assert.equal(params.async, undefined, 'Workflow children omit async so the host awaits each settled child result');
     if (descriptor) assert(params.extensions.includes(descriptor.extension), 'An explicitly scoped child keeps its accounting extension');
     else assert.equal(params.extensions, undefined, 'A routine child does not synthesize an accounting scope');
     let structuredOutput;
     if (key.startsWith('explorer-')) structuredOutput = options.noCards ? undefined : { cards: [{ hypothesisId: key, claim: '离线候选', angle: 'test', falsification: 'test', minimalTest: 'test', cost: 'none' }] };
     if (key === 'plan') structuredOutput = { chosen: 'offline candidate', reason: 'test only', milestones: [{ id: 'm1', task: 'No real execution', executor: 'numerics' }], killCriteria: ['test'] };
     if (key.startsWith('experiment-')) structuredOutput = { status: options.blocked ? 'blocked' : 'completed', commands: ['fixture command, never executed'], evidence: ['runs/fixture.json'], notes: 'offline' };
-    if (key.startsWith('review-')) structuredOutput = options.missingReview ? undefined : { score: options.noConvergence ? 0 : 7, verdict: options.noConvergence ? 'not_ready' : 'ready', weaknesses: 'offline', fixes: 'offline', memory: 'offline' };
-    return { ok: !options.noCards, state: options.noCards ? 'failed' : 'completed', runId: `fixture-${key}`, output: 'actual fixture return', structuredOutput, results: options.noModel ? [] : [{ model: 'fixture/observed-model' }] };
+    if (key.startsWith('review-')) structuredOutput = options.missingReview ? undefined : options.noConvergence
+      ? { score: 0, verdict: 'not_ready', weaknesses: `offline ${key}`, fixes: 'offline', memory: `offline ${key}` }
+      : { score: 7, verdict: 'ready', weaknesses: 'offline', fixes: 'offline', memory: 'offline' };
+    return { ok: !options.noCards, state: options.noCards ? 'failed' : 'completed', runId: `fixture-${key}`, output: 'actual fixture return', structuredOutput, results: options.noModel ? [] : [{ model: 'fixture/observed-model' }], ...(options.noModel ? {} : { executionObservation: { resolvedModel: { provider: 'fixture', model: 'observed-model' } } }) };
   };
   const runs = { run, all: specs => Promise.all(specs.map(({ key, ...params }) => run(key, params))) };
   const value = await new AsyncFunction('args', 'runs', 'emit', source)({ topic: 'Offline progress contract only', taskDir: 'fixture', maxExplorers: 2, researchBudget, ...args }, runs, v => emits.push(JSON.parse(JSON.stringify(v))));
@@ -28,7 +30,7 @@ async function simulate(args = {}, options = {}) {
 
 test('every actual scripted step carries a phase and reports its actual result', async () => {
   const { calls, emits, value } = await simulate();
-  assert.equal(value.status, 'converged');
+  assert.equal(value.status, 'candidate_pending_host_verification');
   for (const { key, params } of calls) {
     assert.equal(params.phase, key.startsWith('experiment-') ? '2-experiment' : key.startsWith('review-') ? '3-review' : '1-idea');
     assert.equal(typeof params.label, 'string');
@@ -37,8 +39,10 @@ test('every actual scripted step carries a phase and reports its actual result',
     assert.equal(observed.executionStatus, 'completed');
     assert.equal(observed.observedModel, 'fixture/observed-model');
   }
-  assert.deepEqual(emits.at(-1), { type: 'workflow-result', outcome: 'converged' });
-  assert.equal(value.accepted, undefined);
+  assert.deepEqual(emits.at(-1), { type: 'workflow-result', outcome: 'candidate_pending_host_verification' });
+  assert.equal(value.accepted, false);
+  assert.equal(value.hostTerminationVerified, false);
+  assert.deepEqual(value.verificationGaps, ['host_termination_receipt_required', 'immutable_input_bundle_missing', 'host_run_id_missing']);
   assert.equal(value.publicationAuthorized, undefined);
 });
 
@@ -71,10 +75,10 @@ test('missing cards and missing reviews are explicitly blocked, not successful p
 
 test('no convergence records the actual review limit without accepting any claim', async () => {
   const { calls, emits, value } = await simulate({ maxRounds: 2 }, { noConvergence: true });
-  assert.equal(value.status, 'max_rounds_reached');
+  assert.equal(value.status, 'max_rounds_reached_pending_host_verification');
   assert.equal(calls.filter(c => c.params.phase === '3-review').length, 2);
-  assert.equal(emits.at(-1).outcome, 'max_rounds_reached');
-  assert.equal(value.accepted, undefined);
+  assert.equal(emits.at(-1).outcome, 'max_rounds_reached_pending_host_verification');
+  assert.equal(value.accepted, false);
 });
 
 test('an absent topic reports blocked without invoking a child', async () => {
@@ -86,7 +90,7 @@ test('an absent topic reports blocked without invoking a child', async () => {
 
 test('a routine workflow runs through the native host without a saved budget descriptor', async () => {
   const { calls, value } = await simulate({ researchBudget: undefined });
-  assert.equal(value.status, 'converged');
+  assert.equal(value.status, 'candidate_pending_host_verification');
   assert.ok(calls.length > 0);
   assert.ok(calls.every(call => call.params.extensions === undefined));
 });

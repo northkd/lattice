@@ -1,3 +1,28 @@
+/**
+ * Extract the actual runtime assistant provider/model strictly from a trusted
+ * `message_end` assistant event. Never accepts `model_select`, `get_state`,
+ * `turn_end`, arbitrary `event.data`, non-assistant roles, or zero-usage
+ * pre-dispatch error stops.
+ */
+export function extractTrustedAssistantModel(event) {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
+  if (event.type !== 'message_end') return null;
+  const msg = event.message;
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return null;
+  if (msg.role !== 'assistant') return null;
+  if (msg.stopReason === 'error') {
+    const usage = msg.usage;
+    const input = Number(usage?.input ?? usage?.inputTokens ?? 0);
+    const output = Number(usage?.output ?? usage?.outputTokens ?? 0);
+    if (!Number.isFinite(input) || !Number.isFinite(output) || (input <= 0 && output <= 0)) return null;
+  }
+  const provider = typeof msg.provider === 'string' && msg.provider.trim() ? msg.provider.trim() : null;
+  const rawModel = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : null;
+  if (!provider || !rawModel) return null;
+  const observedModel = rawModel.includes('/') ? rawModel : `${provider}/${rawModel}`;
+  return { observedProvider: provider, observedModel, rawModelId: rawModel };
+}
+
 /** Derive session state from an explicit native event or a forwarded event. */
 export function extractSessionUpdates(event, hasPendingPrompt = false) {
   const type = event.eventType ?? event.type;

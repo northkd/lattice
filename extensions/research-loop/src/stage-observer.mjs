@@ -152,6 +152,9 @@ export function recordObservedStage(cwd, input = {}) {
  * Hook-facing entry: verify the caller handed us a joined-session context,
  * classify only bounded prompt/tool evidence, then write under the same charter
  * CAS and record lock. An unverified context writes nothing.
+ * @param {string} cwd
+ * @param {object & {charterHash?: string, sessionId?: string}} context
+ * @param {{userText?: string, tools?: Array<{name: string, input: Record<string, string>, ok?: boolean}>, at?: string}} [observations]
  */
 export function observeStageTurn(cwd, context, { userText = '', tools = [], at } = {}) {
   if (!context || typeof context.charterHash !== 'string' || !HASH.test(context.charterHash)) return null;

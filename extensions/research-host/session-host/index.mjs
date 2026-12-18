@@ -11,6 +11,7 @@ import { createSessionJournal, readSessionJournal } from './journal.mjs';
 import { updateActiveToolCalls, observedToolName } from './event-status.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const clone = value => structuredClone(value);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const promptHash = message => hash(message.images?.length || message.delivery && message.delivery !== 'steer'
@@ -178,6 +179,14 @@ export function createSessionHost(options) {
     const external = row.external ? maybeJson(externalPath(sessionId), 8 * 1024 * 1024) : undefined;
     const externalProcessAlive = external?.process ? sameLocalProcess(external.process) : undefined;
     const externalLive = external && externalProcessAlive !== false && now() - external.lastSeenAt <= externalTtlMs;
+    // A disconnected keeper is not a worker exit. Only the current launch's
+    // child_process exit record can confirm native termination.
+    const workerExit = !row.external && row.launchId && status?.launchId === row.launchId
+      && status.sessionId === sessionId && status.cwd === row.cwd && status.sessionFile === row.sessionFile
+      && status.phase === 'ended' && status.status === 'ended' && !liveWorker
+      && Number.isSafeInteger(status.worker?.pid) && status.worker.pid > 0 && /^\d+$/.test(status.worker.startTime ?? '')
+      && Number.isFinite(Date.parse(status.endedAt)) && (Number.isInteger(status.exitCode) || /^SIG[A-Z0-9]+$/.test(status.signal ?? ''))
+      ? { launchId: row.launchId, pid: status.worker.pid, startTime: status.worker.startTime, endedAt: status.endedAt } : null;
     const state = liveKeeper && liveWorker ? status.status
       : liveWorker ? 'unknown'
         : externalProcessAlive === false ? 'ended'
@@ -188,7 +197,7 @@ export function createSessionHost(options) {
     return clone({ ...row, ...meta, id: sessionId, cwd: row.cwd, sessionFile: row.sessionFile,
       cwdMissing, ...(cwdMissing ? { resumeAvailable: false, resumeBlockedReason: 'session-cwd-missing' } : {}),
       legacySessionIds, legacyAliasConflicts: candidates.filter(alias => !legacySessionIds.includes(alias)),
-      status: state, live: !!(liveKeeper && liveWorker || externalLive),
+      status: state, live: !!(liveKeeper && liveWorker || externalLive), launchId: row.launchId, workerExit,
       ...(status ? { keeperPid: liveKeeper ? status.keeper.pid : undefined, pid: liveWorker ? status.worker.pid : undefined,
         pendingUIRequests: liveKeeper ? status.pendingUIRequests ?? [] : [], eventCursor: status.lastSequence ?? 0,
         initialPromptStatus: status.initialPromptStatus, hostError: status.error, currentTool: status.currentTool ?? null,
@@ -246,8 +255,10 @@ export function createSessionHost(options) {
     });
   }
 
-  async function createSession(input) {
+  async function createSession(input, reservedLaunchId) {
     if (closed) fail('session-host-closed');
+    if (input.thinkingLevel !== undefined && !THINKING_LEVELS.has(input.thinkingLevel)) fail('session-thinking-level-invalid');
+    if (input.name !== undefined && (typeof input.name !== 'string' || input.name.length > 4096 || input.name.includes('\0'))) fail('session-name-invalid');
     if (input.sessionId) input = { ...input, sessionId: resolveSessionId(input.sessionId) };
     if (input.sessionId && rows.get(input.sessionId)?.cwd === input.cwd && historicalCwd(input.cwd).cwdMissing) fail('session-cwd-missing');
     const cwd = canonicalCwd(input.cwd), sessionId = id(input.sessionId ?? randomUUID());
@@ -269,12 +280,14 @@ export function createSessionHost(options) {
     if (!sessionFile) {
       const projectDir = privateDir(path.join(sessionsDir, '--' + cwd.replace(/[/\\:]/g, '-') + '--'));
       sessionFile = path.join(projectDir, new Date(now()).toISOString().replace(/[:.]/g, '-') + '_' + sessionId + '.jsonl');
-      writeExclusiveJson(sessionFile, { type: 'session', version: 3, id: sessionId, cwd, timestamp: new Date(now()).toISOString() });
+      writeExclusiveJson(sessionFile, { type: 'session', version: 3, id: sessionId, cwd, timestamp: new Date(now()).toISOString(),
+        ...(input.rawRef?.researchSession ? { researchAssignmentRequired: true } : {}) });
     }
     const meta = maybeJson(metaPath(sessionFile), 128 * 1024) ?? {};
     const rawRef = input.rawRef;
     if (rawRef?.researchSession?.readOnly === true && input.readOnly === false) fail('session-readonly-inheritance-invalid');
     const nextMeta = { ...meta, ...(input.metadata ?? {}), id: sessionId, cwd, sessionFile,
+      ...(input.name ? { name: input.name, ...(rawRef?.researchSession ? {} : { nameSource: 'user' }) } : {}),
       ...(input.principalOwner ? { principalOwner: clone(input.principalOwner) } : {}),
       ...(rawRef?.researchSession ? { researchSession: clone(rawRef.researchSession) } : {}),
       ...(rawRef ? { pluginRefs: { ...meta.pluginRefs, 'res-workflow': clone(rawRef) } } : {}) };
@@ -292,11 +305,12 @@ export function createSessionHost(options) {
     const socketPath = path.join(os.tmpdir(), 'pi-rs-' + process.getuid() + '-' + hash(stateDir + '\0' + sessionId).slice(0, 24) + '.sock');
     if (fs.existsSync(socketPath)) fail('session-keeper-socket-outcome-unknown');
     const configFile = path.join(directory, 'config.json');
-    const launchId = randomUUID();
+    // Only the internal resume adapter supplies this second argument, never the request body.
+    const launchId = reservedLaunchId ?? randomUUID();
     const config = { schema: 'pi-research-session-launch.v1', sessionId, cwd, sessionFile, directory, socketPath, launchId,
       key: randomBytes(32).toString('hex'), piCommand: options.piCommand,
       piArgs: options.piArgs ?? [], env: options.env ?? {}, extensionPath: options.extensionPath,
-      model: input.model, name: input.name, initialPrompt: input.prompt, startupTimeoutMs: options.startupTimeoutMs ?? 30_000 };
+      model: input.model, thinkingLevel: input.thinkingLevel, name: input.name, initialPrompt: input.prompt, startupTimeoutMs: options.startupTimeoutMs ?? 30_000 };
     atomicJson(configFile, config);
     saveRow({ ...rows.get(sessionId), phase: 'launching', launchId });
     const stderr = fs.openSync(path.join(directory, 'keeper.stderr.log'), 'a', 0o600);
@@ -341,14 +355,14 @@ export function createSessionHost(options) {
     remove(cwd, value) { const record = pending(value); if (record.cwd === canonicalCwd(cwd)) { delete record.prompt; savePending(record); } },
   };
 
-  async function spawn(cwd, { spawnToken }) {
+  async function spawn(cwd, { spawnToken, model }) {
     const record = pending(token(spawnToken));
     if (record.cwd !== canonicalCwd(cwd) || !record.ref?.researchSession || typeof record.prompt !== 'string') fail('session-spawn-preparation-missing');
     if (record.phase && !record.sessionId) fail('session-spawn-outcome-unknown');
     const sessionId = record.sessionId ?? randomUUID();
     if (!record.sessionId) savePending({ ...record, sessionId, phase: 'reserved' });
     const result = await createSession({ cwd, sessionId, rawRef: record.ref, principalOwner: record.owner,
-      prompt: record.prompt, spawnToken, name: record.ref.researchSession.role });
+      prompt: record.prompt, spawnToken, model, name: record.ref.researchSession.role });
     savePending({ ...record, sessionId, phase: 'spawned' });
     return result;
   }
@@ -381,13 +395,36 @@ export function createSessionHost(options) {
     const row = getSession(id(sessionId)); if (!row?.external) fail('session-external-not-found');
     return clone(maybeJson(externalPath(sessionId), 8 * 1024 * 1024)?.inbox ?? []);
   }
-  function acknowledgeExternal(sessionId, promptId) {
+  const pendingAcks = new Map();
+  const dispatchAck = async (sessionId, promptId) => {
+    await Promise.all([...acknowledgements].map(async handler => handler(sessionId, promptId)));
+  };
+  // A duplicate may be reported from inside the dispatcher serial queue. Do not
+  // wait there for an ACK that needs the same queue to complete.
+  function scheduleAck(sessionId, promptId) {
+    const key = `${sessionId}:${promptId}`;
+    if (pendingAcks.has(key)) return;
+    pendingAcks.set(key, null);
+    const attempt = () => {
+      if (closed) return;
+      dispatchAck(sessionId, promptId).then(() => pendingAcks.delete(key), () => {
+        if (closed) return;
+        const retry = setTimeout(attempt, 5000);
+        retry.unref(); pendingAcks.set(key, retry);
+        options.onDiagnostic?.('session-receipt-ack-retrying');
+      });
+    };
+    attempt();
+  }
+  async function acknowledgeExternal(sessionId, promptId) {
     const record = readJson(externalPath(id(sessionId)), 8 * 1024 * 1024), message = record.inbox.find(item => item.promptId === promptId);
-    if (!message) fail('session-external-prompt-not-found');
-    record.inbox = record.inbox.filter(item => item.promptId !== promptId);
-    record.acceptedHashes ??= {}; record.acceptedHashes[promptId] = promptHash(message);
-    atomicJson(externalPath(sessionId), record);
-    for (const handler of acknowledgements) handler(sessionId, promptId);
+    if (!message && !Object.hasOwn(record.acceptedHashes ?? {}, promptId)) fail('session-external-prompt-not-found');
+    if (message) {
+      record.inbox = record.inbox.filter(item => item.promptId !== promptId);
+      record.acceptedHashes = { ...record.acceptedHashes, [promptId]: promptHash(message) };
+      atomicJson(externalPath(sessionId), record);
+    }
+    await dispatchAck(sessionId, promptId);
     return { accepted: true };
   }
   function queueExternalPrompt(sessionId, message) {
@@ -395,9 +432,9 @@ export function createSessionHost(options) {
     if (!['steer', 'followUp'].includes(message.delivery ?? 'steer')) fail('session-prompt-delivery-invalid');
     if (message.images !== undefined && (!Array.isArray(message.images) || message.images.some(image => image?.type !== 'image' || typeof image.data !== 'string' || typeof image.mimeType !== 'string'))) fail('session-prompt-images-invalid');
     const record = readJson(externalPath(sessionId), 8 * 1024 * 1024), signature = promptHash(message);
-    if (record.acceptedHashes?.[message.promptId]) {
+    if (Object.hasOwn(record.acceptedHashes ?? {}, message.promptId)) {
       if (record.acceptedHashes[message.promptId] !== signature) fail('session-prompt-idempotency-conflict');
-      for (const handler of acknowledgements) handler(sessionId, message.promptId);
+      scheduleAck(sessionId, message.promptId);
       return { accepted: true, duplicate: true };
     }
     const previous = record.inbox.find(item => item.promptId === message.promptId);
@@ -416,6 +453,10 @@ export function createSessionHost(options) {
     if (row.external) {
       queueExternalPrompt(sessionId, { promptId, text, delivery: 'steer' });
       return true;
+    }
+    if (!rows.get(sessionId)?.launchId) {
+      options.onDiagnostic?.('session-legacy-keeper-ack-unavailable');
+      return false;
     }
     try { const response = await keeperRequest(sessionId, 'deliver', { text, promptId }); return response.accepted === true; }
     catch (error) { options.onDiagnostic?.(error.code ?? error.message); return false; }
@@ -457,7 +498,7 @@ export function createSessionHost(options) {
       external.currentTool = observedToolName(calls);
     }
     external.eventCursor = entry.sequence; atomicJson(externalPath(sessionId), external);
-    for (const listener of events) listener(sessionId, clone(event));
+    for (const listener of events) listener(sessionId, clone(event), { source: 'external-http', trustedHostRuntime: false });
   }
   function eventInbox(sessionId) {
     if (!getSession(id(sessionId))) fail('session-not-found');
@@ -524,8 +565,10 @@ export function createSessionHost(options) {
       try {
         const result = readEvents(sessionId, { after: cursors.get(sessionId) ?? 0, limit: 2000 });
         for (const entry of result.events) {
-          if (entry.event.type === 'prompt_received') for (const handler of acknowledgements) handler(sessionId, entry.event.promptId);
-          for (const listener of events) listener(sessionId, clone(entry.event));
+          // External and pre-upgrade records remain readable, never replayed as live observations or ACKs.
+          if (!row.launchId || row.phase === 'prepared' || entry.keeperLaunchId !== row.launchId) continue;
+          if (entry.event.type === 'prompt_received') scheduleAck(sessionId, entry.event.promptId);
+          for (const listener of events) listener(sessionId, clone(entry.event), { source: 'keeper-journal', trustedHostRuntime: true, launchId: row.launchId, sequence: entry.sequence });
         }
         cursors.set(sessionId, result.nextCursor);
       } catch (error) { options.onDiagnostic?.(error.code ?? 'session-events-unavailable'); }
@@ -599,6 +642,6 @@ export function createSessionHost(options) {
     acknowledgeEvent: resolved(acknowledgeEvent), rejectEvent: resolved(rejectEvent),
     subscribeReceiptAcks(handler) { acknowledgements.add(handler); return () => acknowledgements.delete(handler); },
     subscribeEvents(handler) { events.add(handler); return () => events.delete(handler); },
-    close() { closed = true; clearInterval(timer); events.clear(); acknowledgements.clear(); for (const journal of externalJournals.values()) journal.close(); externalJournals.clear(); },
+    close() { closed = true; clearInterval(timer); for (const retry of pendingAcks.values()) clearTimeout(retry); pendingAcks.clear(); events.clear(); acknowledgements.clear(); for (const journal of externalJournals.values()) journal.close(); externalJournals.clear(); },
   };
 }

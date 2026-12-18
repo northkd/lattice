@@ -1,58 +1,81 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import registerResearchLoop from '../src/index.ts';
 import { configureResearch, charterHash, withScientificRecordLock } from '../src/adoption.mjs';
 import { loadState, readLedger, readJSONL } from '../src/ledger.mjs';
+import { createReceiptStore, recordClaimProvenance } from '../../../tests/fixtures/claim-receipts.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 function fixture(t) {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'research-record-transaction-'));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const store = createReceiptStore(t, 'research-record-transaction-');
+  const cwd = path.join(store.root, 'project');
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'synthetic.csv'), 'metric,value\naccuracy,0.9\n');
   configureResearch(cwd, { objective: 'Synthetic transaction verification', successCriteria: ['No duplicate evidence or lost claims'] });
   let tool;
   registerResearchLoop({ on() {}, registerTool(value) { tool = value; }, registerCommand() {}, events: { emit() { throw new Error('No model or native RPC in these tests'); } } });
   const ctx = { cwd, hasUI: false };
-  return { cwd, tool, ctx, call: (params, id = 'synthetic-tool-call') => tool.execute(id, params, undefined, undefined, ctx) };
+  return {
+    cwd,
+    receipts: store.receipts,
+    tool,
+    ctx,
+    call: (params, id = 'synthetic-tool-call') => tool.execute(id, params, undefined, undefined, ctx),
+  };
 }
 const attempt = { action: 'log', attemptId: 'synthetic-attempt-one', actionText: 'Compute a synthetic sum', kind: 'analysis', signal: 'positive', expected: 'Sum six', observed: 'Sum six', lesson: 'Synthetic check passes', evidence: ['synthetic.csv'] };
 const claim = id => ({ action: 'claim', id, statement: 'A synthetic claim', status: 'partially_supported', evidence: ['synthetic.csv'] });
+const publishScope = { purpose: 'Synthetic local publication review', target: 'Synthetic internal report' };
 
 async function acceptedClaim(f, id = 'publish-claim', statement = 'The synthetic claim shown to the user') {
-  await f.call({ ...claim(id), statement });
-  const gate = await f.call({ action: 'claim-gate', claimId: id, jury: [{ modelId: 'synthetic-a', family: 'one' }, { modelId: 'synthetic-b', family: 'two' }], counterexample: { status: 'completed', evidence: ['counter.csv'] }, unresolvedObligations: [] });
-  assert.equal(gate.details.acceptance.verdict, 'accepted');
+  const recorded = await f.call({ ...claim(id), statement, status: 'supported' });
+  const recordedClaim = recorded.details.claim;
+  const provenance = recordClaimProvenance(f.receipts, {
+    cwd: f.cwd,
+    charterHash: charterHash(f.cwd),
+    claimId: id,
+    claimRevision: recordedClaim.revision,
+    manifestDigest: recordedClaim.evidenceManifest.manifestDigest,
+  });
+  const gate = await f.call({
+    action: 'claim-gate', claimId: id, ...provenance, unresolvedObligations: [],
+  });
+  assert.equal(gate.details.acceptance.verdict, 'accepted', gate.details.acceptance?.diagnostics?.join(' '));
 }
 
 test('publication confirmation cannot authorize a replacement claim written while the dialog is open', async t => {
   const f = fixture(t);
   await acceptedClaim(f);
-  const result = await f.tool.execute('publish-cas-claim', { action: 'publish', claimId: 'publish-claim' }, undefined, undefined, {
+  const result = await f.tool.execute('publish-cas-claim', { action: 'publish', claimId: 'publish-claim', ...publishScope }, undefined, undefined, {
     cwd: f.cwd, hasUI: true, ui: { confirm: async () => {
       await acceptedClaim(f, 'publish-claim', 'A replacement claim not shown for confirmation');
       return true;
     } },
   });
-  assert.equal(result.isError, true);
-  assert.match(result.details.error, /changed.*confirm|confirm.*again/i);
+  assert.equal(result.isError, undefined);
+  assert.equal(result.details.status, 'blocked');
+  assert.equal(result.details.reason, 'claim_or_charter_changed_during_confirmation');
+  assert.match(result.details.diagnostics.join(' '), /changed during confirmation|confirm again/i);
   assert.equal(loadState(f.cwd).claims[0].publication, undefined);
 });
 
 test('publication confirmation is invalidated by charter replacement during the dialog', async t => {
   const f = fixture(t);
   await acceptedClaim(f);
-  const result = await f.tool.execute('publish-cas-charter', { action: 'publish', claimId: 'publish-claim' }, undefined, undefined, {
+  const result = await f.tool.execute('publish-cas-charter', { action: 'publish', claimId: 'publish-claim', ...publishScope }, undefined, undefined, {
     cwd: f.cwd, hasUI: true, ui: { confirm: async () => {
       configureResearch(f.cwd, { objective: 'A different synthetic charter', successCriteria: ['Needs its own publication confirmation'] });
       return true;
     } },
   });
-  assert.equal(result.isError, true);
-  assert.match(result.details.error, /changed.*confirm|confirm.*again/i);
+  assert.equal(result.isError, undefined);
+  assert.equal(result.details.status, 'blocked');
+  assert.equal(result.details.reason, 'claim_or_charter_changed_during_confirmation');
+  assert.match(result.details.diagnostics.join(' '), /changed during confirmation|confirm again/i);
   assert.equal(loadState(f.cwd).claims[0].publication, undefined);
 });
 
@@ -60,7 +83,7 @@ test('unrelated claim updates do not invalidate confirmation of an unchanged cla
   const f = fixture(t);
   await acceptedClaim(f);
   let shown = '';
-  const result = await f.tool.execute('publish-cas-unrelated', { action: 'publish', claimId: 'publish-claim' }, undefined, undefined, {
+  const result = await f.tool.execute('publish-cas-unrelated', { action: 'publish', claimId: 'publish-claim', ...publishScope }, undefined, undefined, {
     cwd: f.cwd, hasUI: true, ui: { confirm: async (_title, body) => {
       shown = body;
       await f.call(claim('unrelated-claim'));
@@ -68,6 +91,7 @@ test('unrelated claim updates do not invalidate confirmation of an unchanged cla
     } },
   });
   assert.equal(result.isError, undefined);
+  assert.equal(result.details.authorized, true);
   assert.match(shown, /publish-claim/);
   assert.match(shown, /The synthetic claim shown to the user/);
   assert.equal(loadState(f.cwd).claims.find(value => value.id === 'publish-claim').publication.authorized, true);

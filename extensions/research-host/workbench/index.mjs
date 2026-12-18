@@ -17,18 +17,37 @@ function rootDirectory(value) {
   return value;
 }
 
-function boundedRead(file, maximum = 256 * 1024) {
+function assertNoLinksWithin(root, target) {
+  const realRoot = fs.realpathSync(root);
+  const resolvedTarget = path.resolve(target);
+  const relative = path.relative(realRoot, resolvedTarget);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    throw new ResWorkflowError(409, 'research-file-unreadable-or-invalid');
+  }
+  let current = realRoot;
+  for (const part of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    const info = fs.lstatSync(current);
+    if (info.isSymbolicLink()) throw new ResWorkflowError(409, 'research-file-unreadable-or-invalid');
+  }
+  if (fs.realpathSync(resolvedTarget) !== resolvedTarget) {
+    throw new ResWorkflowError(409, 'research-file-unreadable-or-invalid');
+  }
+}
+
+function boundedRead(file, maximum = 256 * 1024, root = undefined) {
+  if (root !== undefined) assertNoLinksWithin(root, file);
   if (fs.realpathSync(file) !== file) throw new ResWorkflowError(503, 'research-workbench-proof-unavailable');
   const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const before = fs.fstatSync(descriptor);
-    if (!before.isFile() || before.nlink !== 1 || before.size > maximum) throw new ResWorkflowError(503, 'research-workbench-proof-unavailable');
+    if (!before.isFile() || before.nlink !== 1 || before.size > maximum) throw new ResWorkflowError(root !== undefined ? 409 : 503, root !== undefined ? 'research-file-unreadable-or-invalid' : 'research-workbench-proof-unavailable');
     const buffer = Buffer.alloc(before.size + 1);
     const bytes = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
     const after = fs.fstatSync(descriptor), named = fs.lstatSync(file);
-    if (bytes !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || named.isSymbolicLink() || named.ino !== before.ino || named.dev !== before.dev) throw new ResWorkflowError(503, 'research-workbench-proof-unavailable');
+    if (bytes !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || named.isSymbolicLink() || named.ino !== before.ino || named.dev !== before.dev) throw new ResWorkflowError(root !== undefined ? 409 : 503, root !== undefined ? 'research-file-unreadable-or-invalid' : 'research-workbench-proof-unavailable');
     const text = buffer.subarray(0, bytes).toString('utf8');
-    if (!Buffer.from(text).equals(buffer.subarray(0, bytes))) throw new ResWorkflowError(503, 'research-workbench-proof-unavailable');
+    if (!Buffer.from(text).equals(buffer.subarray(0, bytes))) throw new ResWorkflowError(root !== undefined ? 409 : 503, root !== undefined ? 'research-file-unreadable-or-invalid' : 'research-workbench-proof-unavailable');
     return text;
   } finally { fs.closeSync(descriptor); }
 }
@@ -46,7 +65,27 @@ export async function createWorkbench(options) {
   if (typeof updateSession !== 'function') throw new TypeError('workbench session update provider required');
   const contextModule = await import(pathToFileURL(path.join(researchLoopRoot, 'src/workbench-context.mjs')).href);
   const charterModule = await import(pathToFileURL(path.join(researchLoopRoot, 'src/charter-binding.mjs')).href);
+  const ledgerModule = await import(pathToFileURL(path.join(researchLoopRoot, 'src/ledger.mjs')).href);
   if (typeof contextModule.inspectWorkbenchRecordContext !== 'function' || typeof charterModule.readResearchCharterBinding !== 'function') throw new TypeError('workbench native proof verifier unavailable');
+  const receiptsDir = typeof options.receiptsDir === 'string' && path.isAbsolute(options.receiptsDir)
+    ? path.resolve(options.receiptsDir)
+    : (path.basename(privateDir) === 'res-workflow'
+        ? path.join(path.dirname(privateDir), 'research-receipts')
+        : path.join(privateDir, 'research-receipts'));
+  const projectStateSnapshot = (cwd, rawText) => {
+    if (typeof rawText !== 'string' || !rawText.trim()) return rawText;
+    if (typeof ledgerModule.projectControlledStateForUi !== 'function') {
+      throw new ResWorkflowError(503, 'research-claim-projection-unavailable');
+    }
+    try {
+      return ledgerModule.projectControlledStateForUi(cwd, rawText, {
+        hostReceiptsDir: receiptsDir,
+        readOnly: true,
+      }).text;
+    } catch {
+      throw new ResWorkflowError(409, 'research-file-unreadable-or-invalid');
+    }
+  };
   const registry = options.registry ?? createPendingPluginRefRegistry();
   registry.claimPersisted?.(listSessions());
   let connectionProvider = options.connection;
@@ -87,11 +126,26 @@ export async function createWorkbench(options) {
 
   async function snapshot(access) {
     await access.revalidate();
-    if (snapshotProvider) return snapshotProvider(access);
+    if (snapshotProvider) {
+      const provided = await snapshotProvider(access);
+      if (provided?.research && typeof provided.research['state.json'] === 'string') {
+        return {
+          ...provided,
+          research: {
+            ...provided.research,
+            'state.json': projectStateSnapshot(access.cwd, provided.research['state.json']),
+          },
+        };
+      }
+      return provided;
+    }
     const result = await connection(access);
     const binding = bindingFor(access.cwd, access.ownerKey);
     const research = {};
-    if (binding.adopted) research['state.json'] = boundedRead(path.join(access.cwd, '.pi/research-loop/state.json'));
+    if (binding.adopted) {
+      const rawState = boundedRead(path.join(access.cwd, '.pi/research-loop/state.json'), 256 * 1024, access.cwd);
+      research['state.json'] = projectStateSnapshot(access.cwd, rawState);
+    }
     const participants = [];
     for (const row of listSessions()) {
       const ref = row.pluginRefs?.['res-workflow']?.resWorkflow ?? row.resWorkflow;
@@ -196,8 +250,68 @@ export async function createWorkbench(options) {
     return charterModule.updateResearchCharterBinding({ ...request, cwd: access.cwd, ownerKey: access.ownerKey, privateDir, write: true });
   }
 
+  async function readResearchStateText(access) {
+    await access.revalidate();
+    const stateFile = path.join(access.cwd, '.pi', 'research-loop', 'state.json');
+    try {
+      return boundedRead(stateFile, 256 * 1024, access.cwd);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      if (error instanceof ResWorkflowError) throw error;
+      throw new ResWorkflowError(409, 'research-file-unreadable-or-invalid');
+    }
+  }
+
+  async function claimsProjection(access) {
+    const rawText = await readResearchStateText(access);
+    if (rawText === null) return { status: 'ok', state: null, claims: [] };
+    if (typeof ledgerModule.projectControlledStateForUi !== 'function') {
+      throw new ResWorkflowError(503, 'research-claim-projection-unavailable');
+    }
+    let projected;
+    try {
+      projected = ledgerModule.projectControlledStateForUi(access.cwd, rawText, {
+        hostReceiptsDir: receiptsDir,
+        readOnly: true,
+      });
+    } catch {
+      throw new ResWorkflowError(409, 'research-file-unreadable-or-invalid');
+    }
+    await access.revalidate();
+    return { status: 'ok', ...projected };
+  }
+
+  async function evaluateClaimForPublication(access, claimId) {
+    if (typeof claimId !== 'string' || !claimId.trim()) throw new ResWorkflowError(400, 'research-claim-id-required');
+    const rawText = await readResearchStateText(access);
+    if (rawText === null) throw new ResWorkflowError(404, 'research-state-not-found');
+    let state;
+    try { state = JSON.parse(rawText); } catch { throw new ResWorkflowError(409, 'research-file-unreadable-or-invalid'); }
+    const claim = (state?.claims ?? []).find(entry => entry.id === claimId);
+    if (!claim) throw new ResWorkflowError(404, 'research-claim-not-found');
+    const effective = ledgerModule.evaluateClaimEffectiveState(access.cwd, state, claimId, {
+      hostReceiptsDir: receiptsDir,
+      verifyFiles: true,
+      readOnly: true,
+    });
+    if (!effective.internallyAccepted || !claim.acceptance?.acceptanceVersion || !claim.evidenceManifest?.manifestDigest) {
+      throw new ResWorkflowError(409, 'research-claim-not-internally-accepted');
+    }
+    const charterHash = state.charter ? ledgerModule.sha256(state.charter) : null;
+    if (!charterHash) throw new ResWorkflowError(409, 'research-charter-missing');
+    await access.revalidate();
+    return {
+      cwd: access.cwd,
+      charterHash,
+      claimId,
+      claimRevision: claim.revision ?? 1,
+      manifestDigest: claim.evidenceManifest.manifestDigest,
+      acceptanceVersion: claim.acceptance.acceptanceVersion,
+    };
+  }
+
   return {
-    accessFor, connection, snapshot, verifyParent, join, detach: participants.detach,
+    accessFor, connection, snapshot, claimsProjection, evaluateClaimForPublication, verifyParent, join, detach: participants.detach,
     prepareSpawn, registerSpawn, charterBinding, updateCharterBinding,
     setConnection(provider) { if (typeof provider !== 'function') throw new TypeError('connection provider required'); connectionProvider = provider; },
     setSnapshot(provider) { if (typeof provider !== 'function') throw new TypeError('snapshot provider required'); snapshotProvider = provider; },

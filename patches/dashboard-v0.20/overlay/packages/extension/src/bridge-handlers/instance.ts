@@ -204,6 +204,8 @@ export interface BridgeInstance {
   flushPendingSubagentFrames: () => void;
   /** Query the native subagents adapter now (session start / reconnect kick). */
   refreshNativeSubagents?: () => void;
+  /** Re-sync thinking-translator status once bridge readiness/connection are established. */
+  requestTranslationStatus?: (options?: { invalidate?: boolean }) => void;
   pluginForwardRegistry: PluginForwardRegistry;
 }
 

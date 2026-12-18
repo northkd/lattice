@@ -55,6 +55,9 @@ export async function createResearchHost(config, options = {}) {
   const rolloutPaused = () => fs.existsSync(pauseFile);
   const researchLoopRoot = config.researchLoopRoot ?? path.resolve(HERE, '../research-loop');
   const privateDir = privateDirectory(config.workbenchDir ?? path.join(config.stateDir, 'res-workflow'));
+  const receiptsDir = privateDirectory(config.receiptsDir ?? path.join(config.stateDir, 'research-receipts'));
+  const sessionRestrictionsDir = privateDirectory(config.sessionRestrictionsDir ?? path.join(config.stateDir, 'research-session-restrictions'));
+  const receiptPrivateKeyFile = config.receiptPrivateKeyFile ?? path.join(privateDirectory(path.join(config.stateDir, 'local')), 'receipt-signer.ed25519.pem');
   const accessModeStoreDir = config.accessModeStoreDir ?? path.join(config.stateDir, 'research-access-modes');
   const taskPermissionStoreDir = config.taskPermissionStoreDir ?? path.join(config.stateDir, 'research-task-permissions');
   const agentDir = config.agentDir ?? path.join(os.homedir(), '.pi/agent');
@@ -75,6 +78,8 @@ export async function createResearchHost(config, options = {}) {
       PI_RESEARCH_LOOP_ROOT: researchLoopRoot,
       PI_RESEARCH_HOST_DIR: config.stateDir,
       PI_RESEARCH_WORKBENCH_DIR: privateDir,
+      PI_RESEARCH_RECEIPTS_DIR: receiptsDir,
+      PI_RESEARCH_SESSION_RESTRICTIONS_DIR: sessionRestrictionsDir,
       PI_RESEARCH_ACCESS_MODE_STORE_DIR: accessModeStoreDir,
       PI_RESEARCH_TASK_PERMISSION_STORE_DIR: taskPermissionStoreDir,
       PI_RESEARCH_HOST_MANAGED: '1',
@@ -125,13 +130,13 @@ export async function createResearchHost(config, options = {}) {
     if (!(new MainlineStore(parent.cwd)).resourceGate().ok) throw new ResearchSessionError(409, 'research-session-resource-budget-unavailable');
   });
   workbench = await createWorkbench({
-    ...sessions, researchLoopRoot, privateDir, isLocalOperator, localOperatorPrincipal: LOCAL_OPERATOR,
+    ...sessions, researchLoopRoot, privateDir, receiptsDir, isLocalOperator, localOperatorPrincipal: LOCAL_OPERATOR,
     knownCwds: workspaceDirectories.known,
     sessionRoots: [config.sessionsDir],
   });
   const adoption = createResWorkflowService({
     ...options.adoption,
-    privateDir, researchLoopRoot, history: sessions.listSessions, historyRoots: () => [config.sessionsDir],
+    privateDir, receiptsDir, researchLoopRoot, history: sessions.listSessions, historyRoots: () => [config.sessionsDir],
     joinParticipant: workbench.join,
   });
   workbench.setConnection(adoption.connection);
@@ -139,21 +144,26 @@ export async function createResearchHost(config, options = {}) {
   const principalForSession = session => session?.principalOwner ?? LOCAL_OPERATOR;
   const services = createResearchServices({
     ...sessions, ...workbench,
-    privateDir, isLocalOperator,
+    privateDir, researchLoopRoot, receiptsDir, sessionRestrictionsDir, receiptPrivateKeyFile, isLocalOperator,
     principalForSession,
     spawnStrategy: () => 'headless',
     beforeLaunch,
     joinParticipant: workbench.join,
     detachParticipant: workbench.detach,
-    resumeSession: async (session) => {
+    resumeSession: async (session, { launchId } = {}) => {
+      const prior = sessions.getSession(session.id);
+      if (!prior?.workerExit || prior.workerExit.launchId !== session.workerExit?.launchId || !launchId) {
+        return { success: false, message: 'session-resume-predecessor-unconfirmed' };
+      }
       try {
-        await sessions.createSession({ cwd: session.cwd, sessionId: session.id, sessionFile: session.sessionFile, resume: true });
-        return { success: true };
+        const result = await sessions.createSession({ cwd: session.cwd, sessionId: session.id, sessionFile: session.sessionFile, resume: true }, launchId);
+        return { success: !result.duplicate && result.success === true };
       } catch (error) {
+        // An exception can follow an actual spawn. Preserve the reservation.
         return { success: false, message: String(error?.message ?? error) };
       }
     },
-    isSessionProcessGone: id => !sessions.getSession(id)?.live,
+    isSessionProcessGone: id => Boolean(sessions.getSession(id)?.workerExit),
     terminateSession: async id => {
       try { await sessions.terminate(id); return { terminated: true, outcome: 'terminated' }; }
       catch { return { terminated: false, outcome: 'failed' }; }
@@ -329,7 +339,8 @@ export async function createResearchHost(config, options = {}) {
       return { requested: true, stopped: false, state: 'stopping' };
     },
   };
-  const unsubscribe = sessions.subscribeEvents((sessionId, event) => {
+  const unsubscribe = sessions.subscribeEvents((sessionId, event, meta) => {
+    services.onSessionEvent(sessionId, event, meta);
     retirement.onEvent(sessionId, event);
     supplemental.onPiEvent(sessionId, event);
     void questions.onNativeEvent(sessionId, event).catch(() => onDiagnostic('native-question-event-unavailable'));
@@ -385,7 +396,7 @@ export async function createResearchHost(config, options = {}) {
     ...maybeJson(modelDefaultsFile),
   });
   const nativeModelControls = createNativeControlClient({ sessions });
-  const managedInstallRoot = config.managedInstallRoot ?? process.env.PI_MANAGED_INSTALL_ROOT ?? path.join(os.homedir(), '.pi/agent/install');
+  const managedInstallRoot = config.managedInstallRoot ?? path.join(os.homedir(), '.pi/agent/install');
   let providerAuth, modelConfig;
   const invalidateModels = () => {
     modelConfig?.invalidateRuntime();
@@ -442,6 +453,7 @@ export async function createResearchHost(config, options = {}) {
     mintRealtimeTicket: (request, body) => realtime.mintTicket(request, body),
     mintMcpToken: config.enableMcp === true ? id => mcp.mintForSession(id) : undefined,
     validateCharterBinding: isResearchCharterBindingUpdate, localOperatorPrincipal: LOCAL_OPERATOR,
+    verifyHumanPublicationConfirmation: options.verifyHumanPublicationConfirmation,
   });
   const history = createHistoryCompatibility({ sessions, sessionsDir: config.sessionsDir, workbench, localOperatorPrincipal: LOCAL_OPERATOR,
     retentionDir: config.legacyRetentionDir,

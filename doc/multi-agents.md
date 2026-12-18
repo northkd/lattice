@@ -18,14 +18,14 @@
 **终端 1 —— 启动 Dashboard 主服务：**
 
 ```bash
-cd pi-research-harness
+cd lattice
 ./bin/pi-research-dashboard
 ```
 
 **终端 2 —— 等终端 1 起来后，启动工作台状态同步进程：**
 
 ```bash
-cd pi-research-harness
+cd lattice
 ./bin/pi-research-workbench-sync
 ```
 

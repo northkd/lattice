@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="460" viewBox="0 0 1600 460" role="img" aria-label="Lattice — 多 Agent 合作通信的科研 harness">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1600" y2="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1C1917"/>
+      <stop offset="0.55" stop-color="#201B18"/>
+      <stop offset="1" stop-color="#171413"/>
+    </linearGradient>
+    <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse">
+      <path d="M44 0H0V44" fill="none" stroke="#3A3633" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#D97757" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#D97757" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softGlow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <g id="lattice-mark">
+      <rect x="8" y="8" width="112" height="112" rx="26" fill="#1C1917" stroke="#36302B" stroke-width="2.5"/>
+      <path d="M32 33 H96" stroke="#3A3633" stroke-width="4" stroke-linecap="round"/>
+      <path d="M32 33 L48 47 L64 33 L80 47 L96 33" stroke="#F3EFE6" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="miter"/>
+      <circle cx="32" cy="33" r="4.5" fill="#78716C"/>
+      <circle cx="64" cy="33" r="4.5" fill="#78716C"/>
+      <circle cx="96" cy="33" r="4.5" fill="#78716C"/>
+      <circle cx="48" cy="47" r="5.5" fill="#F3EFE6"/>
+      <circle cx="80" cy="47" r="5.5" fill="#F3EFE6"/>
+      <path d="M26 64 H45 M83 64 H102" stroke="#3A3633" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="5 5"/>
+      <circle cx="64" cy="64" r="9.5" fill="#D97757"/>
+      <path d="M32 95 H96" stroke="#3A3633" stroke-width="4" stroke-linecap="round"/>
+      <path d="M32 95 L48 81 L64 95 L80 81 L96 95" stroke="#F3EFE6" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="miter"/>
+      <circle cx="48" cy="81" r="5.5" fill="#F3EFE6"/>
+      <circle cx="80" cy="81" r="5.5" fill="#F3EFE6"/>
+      <circle cx="32" cy="95" r="4.5" fill="#78716C"/>
+      <circle cx="64" cy="95" r="4.5" fill="#78716C"/>
+      <circle cx="96" cy="95" r="4.5" fill="#78716C"/>
+    </g>
+  </defs>
+
+  <rect width="1600" height="460" fill="url(#bg)"/>
+  <rect width="1600" height="460" fill="url(#grid)" opacity="0.5"/>
+  <circle cx="1370" cy="230" r="260" fill="url(#glow)"/>
+  <rect x="44" y="44" width="1512" height="372" rx="28" fill="none" stroke="#36302B" stroke-width="1.5"/>
+
+  <g transform="translate(96 128) scale(1.55)">
+    <use href="#lattice-mark"/>
+  </g>
+
+  <g font-family="Inter, 'Helvetica Neue', Arial, 'Noto Sans CJK SC', 'Noto Sans SC', 'WenQuanYi Zen Hei', sans-serif">
+    <text x="322" y="147" fill="#D97757" font-size="16" font-weight="700" letter-spacing="4">OPEN RESEARCH INFRASTRUCTURE</text>
+    <text x="318" y="252" fill="#F3EFE6" font-size="118" font-weight="750" letter-spacing="1">Lattice</text>
+    <text x="324" y="312" fill="#F3EFE6" font-size="31" font-weight="600" letter-spacing="0.5">多 Agent 合作通信的科研 harness</text>
+    <text x="324" y="353" fill="#A8A29E" font-size="19">Plan-first DAG · 独立 Teammates · 持久 peer mailbox · 共享研究黑板 · 可核验证据链</text>
+  </g>
+
+  <g font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" letter-spacing="1.4">
+    <rect x="322" y="382" width="170" height="30" rx="15" fill="#2A2421" stroke="#3A3633"/>
+    <text x="407" y="402" fill="#F3EFE6" text-anchor="middle">PLAN-FIRST DAG</text>
+    <rect x="504" y="382" width="182" height="30" rx="15" fill="#2A2421" stroke="#3A3633"/>
+    <text x="595" y="402" fill="#F3EFE6" text-anchor="middle">DURABLE MAILBOX</text>
+    <rect x="698" y="382" width="183" height="30" rx="15" fill="#2A2421" stroke="#3A3633"/>
+    <text x="789" y="402" fill="#F3EFE6" text-anchor="middle">SHARED BLACKBOARD</text>
+    <rect x="893" y="382" width="183" height="30" rx="15" fill="#2A2421" stroke="#3A3633"/>
+    <text x="984" y="402" fill="#F3EFE6" text-anchor="middle">EVIDENCE &amp; RECEIPTS</text>
+  </g>
+
+  <g fill="none" stroke-linecap="round">
+    <path d="M1362 230 L1230 144 M1362 230 L1258 330 M1362 230 L1462 124 M1362 230 L1508 300 M1362 230 L1372 378 M1362 230 L1310 86" stroke="#78716C" stroke-width="1.6" opacity="0.7"/>
+    <path d="M1230 144 L1462 124 M1258 330 L1508 300 M1310 86 L1230 144 M1372 378 L1508 300" stroke="#3A3633" stroke-width="1.4" opacity="0.9"/>
+    <circle cx="1362" cy="230" r="17" fill="#D97757" stroke="#F3EFE6" stroke-width="3" filter="url(#softGlow)"/>
+    <circle cx="1362" cy="230" r="34" stroke="#D97757" stroke-width="1.4" opacity="0.55"/>
+    <circle cx="1230" cy="144" r="8" fill="#F3EFE6"/>
+    <circle cx="1258" cy="330" r="8" fill="#F3EFE6"/>
+    <circle cx="1462" cy="124" r="8" fill="#F3EFE6"/>
+    <circle cx="1508" cy="300" r="7" fill="#78716C"/>
+    <circle cx="1372" cy="378" r="7" fill="#78716C"/>
+    <circle cx="1310" cy="86" r="6" fill="#78716C"/>
+    <circle cx="1230" cy="144" r="17" stroke="#D97757" stroke-width="1.2" opacity="0.7"/>
+    <circle cx="1462" cy="124" r="17" stroke="#D97757" stroke-width="1.2" opacity="0.7"/>
+    <circle cx="1258" cy="330" r="17" stroke="#78716C" stroke-width="1.2" opacity="0.7"/>
+  </g>
+
+  <g font-family="Inter, 'Helvetica Neue', Arial, sans-serif" fill="#78716C">
+    <text x="1534" y="420" text-anchor="end" font-size="15" letter-spacing="2">LATTICE · RESEARCH HARNESS</text>
+  </g>
+</svg>

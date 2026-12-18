@@ -34,3 +34,29 @@ test('only one concurrent reservation can break a saturated tree deadlock before
   await service.releaseSchedulingReservation('spawn-from-left');
   await reserve(right);
 });
+
+test('snapshot compacts terminal nativeQueue task prompts while preserving active ones', async () => {
+  const verified = { cwd: '/project', ownerKey: '["host","inert-operator"]', adoptionId: 'adoption', charterHash: 'charter' };
+  const longTask = 'x'.repeat(400);
+  const state = {
+    ...verified, revision: 1, currentTenureId: 't1', limits: { maxMultiAgents: 2, maxSubagents: 2 },
+    tenures: [{ id: 't1', status: 'current', mainSessionId: 'main', startedAt: '2026-12-01T00:00:00Z', sessionIds: ['main'], snapshots: {} }],
+    detached: {}, sessionReservations: [],
+    nativeQueue: [
+      { id: 'n-released', requestId: 'r1', parentSessionId: 'main', tenureId: 't1', role: 'scout', task: longTask, status: 'released', rank: 1 },
+      { id: 'n-queued', requestId: 'r2', parentSessionId: 'main', tenureId: 't1', role: 'scout', task: longTask, status: 'queued', rank: 2 },
+    ],
+  };
+  const service = createResearchCollaborationService({
+    store: { readAll: () => [state], write() {} },
+    listSessions: () => [{ id: 'main', cwd: '/project', status: 'idle' }],
+    connection: async () => ({ cwd: '/project', adopted: true }),
+  });
+  const snap = await service.snapshot({ cwd: '/project', ownerKey: verified.ownerKey, revalidate: async () => {} });
+  const released = snap.nativeQueue.find(r => r.id === 'n-released');
+  const queued = snap.nativeQueue.find(r => r.id === 'n-queued');
+  assert.equal(released.task.length, 240);
+  assert.equal(released.taskTruncated, true);
+  assert.equal(queued.task.length, 400);
+  assert.equal(queued.taskTruncated, undefined);
+});

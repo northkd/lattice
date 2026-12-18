@@ -4,7 +4,7 @@
  * Key invariants:
  * - Default-on for adopted workspaces with an active tenure; one persistent
  *   `research-mainline-supervisor` session per tenure across Plan 1..Plan N.
- * - Replaced ONLY when the Main Agent changes (`tenureId` changes) or detaches.
+ * - Retire on tenure change or detach; rotate in place on confirmed charter change.
  * - Exempt from Multi-Agent concurrency slots and child auto-retirement.
  * - Hot-resident during active work, idle cold-hibernation (`--session` resume)
  *   to protect host RAM, plus periodic re-check timers for external waits (HPC).
@@ -114,9 +114,13 @@ export function createResearchSupervisorStore(directory) {
   };
 }
 
-function buildInitialSupervisorTask(tenureId, mainSessionId) {
+function buildInitialSupervisorTask(tenureId, mainSessionId, previous) {
   return [
     `Maintain continuous cross-plan mainline & progress supervision for Main Agent ${mainSessionId} (tenure ${tenureId}).`,
+    ...(previous ? [
+      `A new charter was confirmed. Review the gap since ${previous.lastCheckAt ?? 'the prior assignment'} once at startup. Compare decisions, evidence and ongoing work (including external jobs) with the current charter. Prior assessments are historical, not current approval.`,
+      'After this review, call mainline_supervision action="report_state" with evidence paths and begin summary with [charter_rebind_catchup]. If evidence is missing, report the gap without this prefix.',
+    ] : []),
     'Monitor state.json 《目标与约束》, stage rules, active Plans/dispatchers, user prompts, and Objective Action Diffs.',
     'Prioritize communication with the Main Agent and Plan dispatchers; inquire directly with suspicious leaf agents first and escalate ONLY to the Main Agent for final decisions.',
     'Diagnose stalls via dialogue BEFORE ever suggesting ask_user; enforce commitment-receipt checks on zero-progress/lip-service turns; audit constraints under full-access (Policy A for stale charter clauses); apply 4-step Assumption Audit & Reframing for tunnel vision; trigger Deep Re-Plan on ultra-hard bottlenecks.',
@@ -171,14 +175,21 @@ function formatEventBundle(record, events) {
   }
   if (record.history?.length) {
     const recent = record.history.slice(-4).map(h => `- [${h.at}] ${h.category}: ${h.summary}`);
-    lines.push('Recent cross-plan supervision memory:', ...recent);
+    lines.push('Recent cross-plan supervision memory (historical; recheck against current charter):', ...recent);
   }
-  lines.push(`Events (${events.length}):`);
+  const header = lines.join('\n');
+  const ids = new Set();
+  let text = header;
+  let body = '';
   for (const ev of events) {
-    lines.push(`--- EVENT ${ev.kind} (${ev.at}) ---`);
-    lines.push(JSON.stringify(ev.data).slice(0, 1800));
+    const entry = `\n--- EVENT ${ev.kind} (${ev.at}) ---\n${JSON.stringify(ev.data).slice(0, 1800)}`;
+    const candidate = `${header}\nEvents (${ids.size + 1}):${body}${entry}`;
+    if (candidate.length > 7500) break;
+    ids.add(ev.id);
+    body += entry;
+    text = candidate;
   }
-  return lines.join('\n').slice(0, 7500);
+  return { text, ids };
 }
 
 export function createResearchSupervisorService(deps) {
@@ -192,6 +203,10 @@ export function createResearchSupervisorService(deps) {
   const states = new Map((deps.store?.readAll() ?? []).map(row => [scopeKey(row), copy(row)]));
   const inFlightProvision = new Map();
   const inFlightWake = new Map();
+  // Only the actual no-start response may clear a durable intent after a failed store write.
+  const refusedWakes = new WeakMap();
+  const delivering = new WeakSet();
+  const nextBindingCheck = new WeakMap();
   const inFlightHibernate = new Set();
   const lastProvisionFailureAt = new Map();
   let disposed = false;
@@ -218,11 +233,34 @@ export function createResearchSupervisorService(deps) {
     return state;
   };
   const saveState = state => {
-    const next = copy({ ...state, revision: (state.revision ?? 0) + 1, updatedAt: at() });
-    deps.store?.write(next);
-    states.set(scopeKey(next), next);
-    return next;
+    // Keep one live object per scope. Async handlers fence writes by record identity;
+    // the store still receives an isolated snapshot.
+    const revision = (state.revision ?? 0) + 1, updatedAt = at();
+    deps.store?.write(copy({ ...state, revision, updatedAt }));
+    Object.assign(state, { revision, updatedAt });
+    return state;
   };
+
+  function saveWake(state, record, launchId) {
+    const next = { ...record };
+    if (launchId) next.wakeLaunchId = launchId;
+    else { delete next.wakeLaunchId; delete next.refusedWakeId; }
+    const draft = saveState({ ...state, tenures:{ ...state.tenures, [record.tenureId]:next } });
+    if (launchId) record.wakeLaunchId = launchId;
+    else { delete record.wakeLaunchId; delete record.refusedWakeId; }
+    Object.assign(state,{revision:draft.revision,updatedAt:draft.updatedAt});
+  }
+
+  function isCurrent(state, record) {
+    return autoProvision && belongsToCurrentTenure(state, record);
+  }
+
+  function belongsToCurrentTenure(state, record) {
+    if (disposed || !record || state.enabled === false || state.tenures[record.tenureId] !== record
+        || ['retired', 'disabled'].includes(record.status)) return false;
+    const tenure = findCurrentTenureForScope(state);
+    return tenure?.tenureId === record.tenureId && tenure.mainSessionId === record.mainSessionId && tenure.adopted !== false;
+  }
 
   function allKnownSessions() {
     const live = deps.listSessions?.() ?? [];
@@ -237,23 +275,19 @@ export function createResearchSupervisorService(deps) {
     return out;
   }
 
+  function matchesSupervisor(row, record, cwd, exitOnly = false) {
+    const p = researchProvenanceOf(row);
+    return (exitOnly || row?.nativeRegistrationConfirmed !== false) && isPersistentSupervisorProvenance(p)
+      && p.readOnly === true && !p.tasks && p.workflowCwd === cwd && row.cwd === cwd
+      && p.parentSessionId === record.mainSessionId && p.tenureId === record.tenureId
+      && p.requestId === record.requestId && (!record.spawnToken || p.spawnToken === record.spawnToken)
+      && (!record.adoptionId || p.adoptionId === record.adoptionId)
+      && (!record.charterHash || p.charterHash === record.charterHash);
+  }
+
   function findSupervisorSession(record, cwd) {
-    const rows = allKnownSessions();
-    if (record.supervisorSessionId) {
-      const direct = rows.find(row => row.id === record.supervisorSessionId);
-      if (direct) return direct;
-    }
-    if (record.spawnToken) {
-      const byToken = rows.find(row => researchProvenanceOf(row)?.spawnToken === record.spawnToken);
-      if (byToken) return byToken;
-    }
-    return rows.find(row => {
-      const p = researchProvenanceOf(row);
-      return isPersistentSupervisorProvenance(p)
-        && p.workflowCwd === cwd
-        && p.parentSessionId === record.mainSessionId
-        && p.tenureId === record.tenureId;
-    }) ?? null;
+    const rows = allKnownSessions().filter(row => matchesSupervisor(row, record, cwd));
+    return rows.find(row => row.id === record.supervisorSessionId) ?? rows[0] ?? null;
   }
 
   function syncSessionIdentity(state, record) {
@@ -310,20 +344,15 @@ export function createResearchSupervisorService(deps) {
 
   function isActivePersistentSupervisor(sessionId) {
     const hit = locateRecordBySessionId(sessionId);
-    if (hit && hit.record.status !== 'retired' && hit.record.status !== 'disabled') return true;
-    const row = deps.getSession?.(sessionId) ?? deps.history?.().find(item => item.id === sessionId);
-    const p = researchProvenanceOf(row);
-    if (!isPersistentSupervisorProvenance(p)) return false;
-    const activeTenures = deps.listActiveTenures?.() ?? [];
-    if (!activeTenures.length) return true;
-    return activeTenures.some(t => t.tenureId === p.tenureId && t.mainSessionId === p.parentSessionId);
+    return !!hit && isCurrent(hit.state, hit.record) && !hit.record.bindingPending && !!hit.record.charterHash
+      && findSupervisorSession(hit.record, hit.state.cwd)?.id === sessionId;
   }
 
   function isHibernatedSupervisor(sessionId) {
     const hit = locateRecordBySessionId(sessionId);
     if (!hit) return false;
     const { record } = hit;
-    if (record.status === 'retired' || record.status === 'disabled') return false;
+    if (!isCurrent(hit.state, record) || record.bindingPending) return false;
     if (record.status === 'hibernated') return true;
     const row = deps.getSession?.(sessionId);
     if (!row || ENDED_STATUSES.has(row.status) || deps.isSessionProcessGone?.(sessionId)) {
@@ -335,7 +364,12 @@ export function createResearchSupervisorService(deps) {
   function enqueueEvent(state, record, kind, data, { wake = true } = {}) {
     if (record.status === 'retired' || state.enabled === false) return false;
     const event = { id: `sup-ev-${mint().slice(0, 12)}`, kind, at: at(), data };
-    record.pendingEvents = [...(record.pendingEvents ?? []), event].slice(-MAX_PENDING_EVENTS);
+    const inFlight = new Set(record.delivery?.ids ?? []);
+    const queued = record.pendingEvents ?? [];
+    record.pendingEvents = [
+      ...queued.filter(item => inFlight.has(item.id)),
+      ...[...queued.filter(item => !inFlight.has(item.id)), event].slice(-MAX_PENDING_EVENTS),
+    ];
     record.lastEventAt = event.at;
     record.updatedAt = event.at;
     if (wake && record.status !== 'hibernated' && record.status !== 'provisioning' && record.status !== 'stalled') {
@@ -360,59 +394,111 @@ export function createResearchSupervisorService(deps) {
     }
   }
 
-  async function ensureForTenure({ cwd, ownerKey, tenureId, mainSessionId }) {
+  async function ensureForTenure(scope, { force = true } = {}) {
+    const { cwd, ownerKey, tenureId, mainSessionId } = scope;
     if (disposed || !autoProvision || !cwd || !ownerKey || !tenureId || !mainSessionId) return null;
-    const state = ensureState({ cwd, ownerKey });
+    const state = ensureState(scope);
     if (state.enabled === false) return null;
-    let record = state.tenures[tenureId];
-    if (!record) {
-      record = defaultTenureRecord(tenureId, mainSessionId, at());
-      state.tenures[tenureId] = record;
+    const record = state.tenures[tenureId] ??= defaultTenureRecord(tenureId, mainSessionId, at());
+    if (!isCurrent(state, record)) return null;
+    const key = `${scopeKey(state)}:${tenureId}`;
+    if (inFlightProvision.has(key)) return inFlightProvision.get(key);
+    if ((record.bindingPending || !force) && nowMs() < nextBindingCheck.get(record)) {
+      if (record.bindingPending) return null;
+      if (record.status === 'provisioning') syncSessionIdentity(state, record);
+      return record;
+    }
+    const promise = reconcileBinding(state, record, key).finally(() => inFlightProvision.delete(key));
+    inFlightProvision.set(key, promise);
+    return promise;
+  }
+
+  async function authorizeMain(state, mainSessionId, principal) {
+    if (!LIVE_STATUSES.has(deps.getSession?.(mainSessionId)?.status)) return null;
+    try {
+      const verified = await deps.authorize({ sessionId: mainSessionId, principal, expiresAt: null });
+      if (scopeKey(verified) === scopeKey(state) && LIVE_STATUSES.has(deps.getSession?.(mainSessionId)?.status)) return verified;
+    } catch { /* An unconfirmed charter is not authority to rotate or resume. */ }
+    return null;
+  }
+
+  async function reconcileBinding(state, record, key) {
+    const { tenureId, mainSessionId } = record;
+    const main = deps.getSession?.(mainSessionId);
+    const principal = main ? deps.principalForSession?.(main) ?? main.principalOwner ?? null : null;
+    const verified = await authorizeMain(state, mainSessionId, principal);
+    if (!isCurrent(state, record)) return null;
+    const tenure = findCurrentTenureForScope(state);
+    const existing = findSupervisorSession(record, state.cwd);
+    const prior = researchProvenanceOf(existing);
+    const adoptionId = record.adoptionId ?? prior?.adoptionId ?? tenure.adoptionId;
+    const oldHash = record.charterHash ?? prior?.charterHash;
+    if (!verified || verified.adoptionId !== adoptionId
+        || (tenure.adoptionId && tenure.adoptionId !== adoptionId) || (prior && prior.adoptionId !== adoptionId)
+        || (!oldHash && (record.supervisorSessionId || record.spawnToken || record.supervisorSessionFile))) {
+      nextBindingCheck.set(record, nowMs() + SPAWN_RETRY_COOLDOWN_MS);
+      if (!record.bindingPending) { record.bindingPending = true; saveState(state); }
+      return null;
+    }
+
+    const { charterHash } = verified;
+    if (oldHash && oldHash !== charterHash) {
+      // Fence the old generation before any await. The stable request survives a
+      // restart, even if a later charter reverts to an earlier hash.
+      const next = defaultTenureRecord(tenureId, mainSessionId, at());
+      next.requestId = `supervisor-${mint()}`;
+      next.previous = { charterHash: oldHash, sessionId: existing?.id ?? record.supervisorSessionId, lastCheckAt: record.lastCheckAt };
+      next.catchupPending = true;
+      next.history = record.history;
+      next.pendingEvents = record.pendingEvents;
+      next.activeGoalHermes = record.activeGoalHermes;
+      next.adoptionId = adoptionId;
+      next.charterHash = charterHash;
+      state.tenures[tenureId] = record = next;
+      saveState(state);
+      lastProvisionFailureAt.delete(key);
+      if (existing) await retireSupervisorProcess(existing.id);
+      if (!isCurrent(state, record)) return null;
+    } else if (!record.charterHash || !record.adoptionId || record.bindingPending) {
+      Object.assign(record, { adoptionId, charterHash, bindingPending: false });
       saveState(state);
     }
-    if (record.status === 'retired' || record.status === 'disabled') return record;
-    const existing = syncSessionIdentity(state, record);
-    if (existing) return record;
-
-    const mainSession = deps.getSession?.(mainSessionId);
-    if (!mainSession || !LIVE_STATUSES.has(mainSession.status)) return record;
-
-    const provisionKey = `${scopeKey(state)}:${tenureId}`;
-    if (inFlightProvision.has(provisionKey)) return record;
-    const lastFail = lastProvisionFailureAt.get(provisionKey);
-    if (lastFail && nowMs() - lastFail < SPAWN_RETRY_COOLDOWN_MS) return record;
-
-    const principal = deps.principalForSession?.(mainSession) ?? mainSession.principalOwner ?? null;
-    const task = buildInitialSupervisorTask(tenureId, mainSessionId);
-    const promise = (async () => {
-      try {
-        const receipt = await deps.createSession({
-          body: {
-            parentSessionId: mainSessionId,
-            role: SUPERVISOR_ROLE,
-            stage: '2-experiment',
-            readOnly: true,
-            requestId: record.requestId,
-            task,
-          },
-          principal,
-          expiresAt: null,
-        });
-        if (receipt?.spawnToken) record.spawnToken = receipt.spawnToken;
-        if (receipt?.sessionId) record.supervisorSessionId = receipt.sessionId;
-        record.status = receipt?.registration === 'registered' ? 'standby' : 'provisioning';
-        record.updatedAt = at();
-        saveState(state);
-        syncSessionIdentity(state, record);
-      } catch {
-        lastProvisionFailureAt.set(provisionKey, nowMs());
-      } finally {
-        inFlightProvision.delete(provisionKey);
+    nextBindingCheck.set(record, nowMs() + SPAWN_RETRY_COOLDOWN_MS);
+    if (syncSessionIdentity(state, record)) return record;
+    if (record.spawnToken || record.supervisorSessionId) return record; // registration pending
+    if (nowMs() - lastProvisionFailureAt.get(key) < SPAWN_RETRY_COOLDOWN_MS) return null;
+    try {
+      const receipt = await deps.createSession({
+        body: {
+          parentSessionId: mainSessionId, role: SUPERVISOR_ROLE, stage: '2-experiment', readOnly: true,
+          requestId: record.requestId, task: buildInitialSupervisorTask(tenureId, mainSessionId, record.previous),
+        },
+        expectedSupervisorScope: { cwd: state.cwd, ownerKey: verified.ownerKey, tenureId, adoptionId, charterHash },
+        principal, expiresAt: null,
+      });
+      // A launch can outlast the proof used for admission. Don't let callers
+      // waiting on this promise deliver under an intermediate charter.
+      const fresh = isCurrent(state, record) ? await authorizeMain(state, mainSessionId, principal) : null;
+      if (!isCurrent(state, record)) {
+        if (!disposed && receipt?.sessionId) await retireSupervisorProcess(receipt.sessionId);
+        return null;
       }
-    })();
-    inFlightProvision.set(provisionKey, promise);
-    await promise;
-    return state.tenures[tenureId];
+      if (receipt?.spawnToken) record.spawnToken = receipt.spawnToken;
+      record.updatedAt = at();
+      record.bindingPending = fresh?.adoptionId !== adoptionId || fresh?.charterHash !== charterHash;
+      saveState(state);
+      lastProvisionFailureAt.delete(key);
+      if (record.bindingPending) {
+        if (fresh?.adoptionId === adoptionId) nextBindingCheck.delete(record);
+        else nextBindingCheck.set(record, nowMs() + SPAWN_RETRY_COOLDOWN_MS);
+        return null;
+      }
+      syncSessionIdentity(state, record);
+      return record;
+    } catch {
+      lastProvisionFailureAt.set(key, nowMs());
+      return null;
+    }
   }
 
   async function retireSupervisorProcess(sessionId) {
@@ -432,7 +518,7 @@ export function createResearchSupervisorService(deps) {
     const state = ensureState({ cwd, ownerKey });
     if (previousTenureId && state.tenures[previousTenureId]) {
       const prev = state.tenures[previousTenureId];
-      const supId = prev.supervisorSessionId ?? findSupervisorSession(prev, cwd)?.id ?? null;
+      const supId = findSupervisorSession(prev, cwd)?.id ?? null;
       prev.status = 'retired';
       prev.pendingEvents = [];
       prev.nextExternalCheckAt = null;
@@ -445,23 +531,67 @@ export function createResearchSupervisorService(deps) {
     }
   }
 
-  async function wakeSupervisor(sessionId, reason = 'event') {
+  async function wakeSupervisor(sessionId, _reason = 'event') {
     if (disposed || !sessionId) return false;
     const hit = locateRecordBySessionId(sessionId);
     if (!hit) return false;
     const { state, record } = hit;
-    if (record.status === 'retired' || state.enabled === false) return false;
-    const session = syncSessionIdentity(state, record);
-    if (isSupervisorLive(session)) return true;
+    if (!isCurrent(state, record)) return false;
+    const current = await ensureForTenure(findCurrentTenureForScope(state));
+    if (current !== record || !isCurrent(state, record)) return false;
+    const raw = deps.getSession?.(sessionId);
+    const exitOnly = raw?.id === sessionId && raw.nativeRegistrationConfirmed === false && raw.launchId
+      && raw.workerExit?.launchId === raw.launchId && !raw.pid && !raw.live && !raw.dataUnavailable
+      && matchesSupervisor(raw,record,state.cwd,true);
+    const session = exitOnly ? raw : syncSessionIdentity(state, record);
+    if (session?.id !== sessionId || session.sessionFile !== record.supervisorSessionFile) return false;
+    if (record.wakeLaunchId && (record.refusedWakeId === record.wakeLaunchId || refusedWakes.get(record) === record.wakeLaunchId)) {
+      try { saveWake(state,record); } catch { return false; }
+      refusedWakes.delete(record);
+    }
+    if (record.wakeLaunchId) {
+      if (session.launchId !== record.wakeLaunchId) return false;
+      if (session.workerExit?.launchId === record.wakeLaunchId && !session.live && !session.pid) {
+        saveWake(state, record); return false;
+      }
+      if (!session.live || !session.nativeRegistrationConfirmed) return false;
+      saveWake(state, record);
+    }
+    if (!exitOnly && isSupervisorLive(session)) return true;
     if (!deps.resumeSession || !record.supervisorSessionFile) return false;
     if (inFlightWake.has(sessionId)) return inFlightWake.get(sessionId);
     const promise = (async () => {
+      // Install the map entry before even a synchronous refusal runs finally.
+      await Promise.resolve();
       try {
-        const resumed = await deps.resumeSession(
-          { id: sessionId, cwd: state.cwd, sessionFile: record.supervisorSessionFile },
-          ...(record.spawnToken ? [{ spawnToken: record.spawnToken }] : []),
-        );
+        if (!isCurrent(state, record) || disposed) return false;
+        const launchId = randomUUID();
+        if (session.launchId) {
+          if (session.workerExit?.launchId !== session.launchId || session.live || session.pid) return false;
+          saveWake(state, record, launchId);
+        }
+        const resumed = await deps.resumeSession(session, { spawnToken: record.spawnToken, launchId });
+        if (record.wakeLaunchId === launchId && resumed?.success === false && resumed.notStarted === true) {
+          refusedWakes.set(record,launchId);
+          // Journal the definite refusal before clearing its launch reservation.
+          const refused = { ...record, refusedWakeId:launchId };
+          const journal = saveState({ ...state, tenures:{ ...state.tenures, [record.tenureId]:refused } });
+          record.refusedWakeId = launchId;
+          Object.assign(state,{revision:journal.revision,updatedAt:journal.updatedAt});
+          saveWake(state, record);
+          refusedWakes.delete(record);
+          return false;
+        }
+        if (record.wakeLaunchId && resumed?.success === true) {
+          const current = findSupervisorSession(record, state.cwd);
+          if (current?.launchId !== launchId || !current.live || !current.nativeRegistrationConfirmed) return false;
+          saveWake(state, record);
+        }
         if (resumed?.success === true) {
+          if (!isCurrent(state, record) || record.supervisorSessionId !== sessionId) {
+            if (!disposed) await retireSupervisorProcess(sessionId);
+            return false;
+          }
           record.status = 'monitoring';
           record.lastWakeAt = at();
           record.updatedAt = record.lastWakeAt;
@@ -479,44 +609,55 @@ export function createResearchSupervisorService(deps) {
     return promise;
   }
 
+  // Call immediately after ensureForTenure. A stalled transport for a retired
+  // generation must not block delivery to its replacement.
   async function deliverPendingForRecord(state, record) {
-    if (disposed || state.enabled === false || record.status === 'retired' || !record.pendingEvents?.length) return;
-    const session = syncSessionIdentity(state, record);
-    if (!session) {
-      await ensureForTenure({ cwd: state.cwd, ownerKey: state.ownerKey, tenureId: record.tenureId, mainSessionId: record.mainSessionId });
-      return;
-    }
-    if (!isSupervisorLive(session)) {
-      await wakeSupervisor(session.id, 'pending-events');
-      return;
-    }
-    if (!deps.notifyParent) return;
-    if (record.lastDeliverySentAt && nowMs() - Date.parse(record.lastDeliverySentAt) < DELIVERY_RETRY_MS) return;
-
-    const events = [...record.pendingEvents];
-    const promptId = `research-supervisor-ev-${sha(events.map(e => e.id).join(',')).slice(0, 32)}`;
-    const text = formatEventBundle(record, events);
-    const sent = await deps.notifyParent(session.id, text, promptId);
-    if (sent) {
-      record.lastDeliveryPromptId = promptId;
-      record.lastDeliverySentAt = at();
-      record.lastWakeAt = record.lastDeliverySentAt;
-      record.pendingEvents = [];
-      if (record.status === 'standby' || record.status === 'hibernated' || record.status === 'waiting_external') {
-        record.status = 'monitoring';
+    if (!isCurrent(state, record) || record.bindingPending || !record.pendingEvents?.length || !deps.notifyParent) return;
+    if (delivering.has(record)) return;
+    delivering.add(record);
+    try {
+      const session = syncSessionIdentity(state, record);
+      if (!session) {
+        if (record.supervisorSessionId) await wakeSupervisor(record.supervisorSessionId, 'pending-exit');
+        return;
       }
-      record.updatedAt = at();
-      saveState(state);
+      if (record.wakeLaunchId || !isSupervisorLive(session)) {
+        await wakeSupervisor(session.id, 'pending-events');
+        return;
+      }
+      if (record.lastDeliverySentAt && nowMs() - Date.parse(record.lastDeliverySentAt) < DELIVERY_RETRY_MS) return;
+      // Persist the exact payload before send: a synchronous ACK or a restart
+      // must not lose events or change the body associated with this prompt ID.
+      let delivery = record.delivery;
+      if (delivery?.sessionId !== session.id) {
+        const { text, ids } = formatEventBundle(record, record.pendingEvents);
+        if (!ids.size) return;
+        const promptId = `research-supervisor-ev-${sha(JSON.stringify([record.requestId, session.id, ...ids])).slice(0, 32)}`;
+        delivery = { sessionId: session.id, ids: [...ids], promptId, text: `[mainline-supervisor-wakeup ${promptId}]\n${text}` };
+      }
+      const { text, promptId } = delivery;
+      const timestamp = at();
+      const next = { ...record, delivery, lastDeliveryPromptId: promptId, lastDeliverySentAt: timestamp, updatedAt: timestamp };
+      const draft = { ...state, tenures: { ...state.tenures, [record.tenureId]: next } };
+      saveState(draft);
+      Object.assign(state, { revision: draft.revision, updatedAt: draft.updatedAt });
+      Object.assign(record, next);
+      await deps.notifyParent(session.id, text, promptId);
+    } finally {
+      delivering.delete(record);
     }
   }
 
   async function maybeHibernateRecord(state, record) {
     if (disposed || !record.supervisorSessionId || inFlightHibernate.has(record.supervisorSessionId)) return;
     if (['provisioning', 'hibernated', 'retired', 'disabled'].includes(record.status)) return;
-    if (record.pendingEvents?.length > 0) return;
+    // Wait for the first assessment, but allow sleep after a missing-evidence
+    // report. The outstanding review persists across resume.
+    if (autoProvision && (record.pendingEvents?.length > 0 || record.bindingPending || (record.catchupPending && !record.lastCheckAt))) return;
 
-    const session = syncSessionIdentity(state, record);
-    if (!isSupervisorIdleForHibernation(session)) return;
+    const session = deps.getSession?.(record.supervisorSessionId);
+    if (!isSupervisorIdleForHibernation(session) || !matchesSupervisor(session, record, state.cwd)) return;
+    if (!record.supervisorSessionFile || session.sessionFile !== record.supervisorSessionFile) return;
 
     const lastActivityMs = Math.max(
       Date.parse(record.lastEventAt ?? 0) || 0,
@@ -539,6 +680,7 @@ export function createResearchSupervisorService(deps) {
     inFlightHibernate.add(supId);
     try {
       await retireSupervisorProcess(supId);
+      if (!belongsToCurrentTenure(state, record) || record.supervisorSessionId !== supId) return;
       record.status = 'hibernated';
       record.lastHibernatedAt = at();
       record.updatedAt = record.lastHibernatedAt;
@@ -555,11 +697,12 @@ export function createResearchSupervisorService(deps) {
   }
 
   function onPlanDispatched({ scope, plan, parentSessionId, parentRole }) {
-    if (disposed || !scope?.cwd || !scope?.ownerKey || !plan?.tenureId) return;
+    if (disposed || !autoProvision || !scope?.cwd || !scope?.ownerKey || !plan?.tenureId) return;
     const state = ensureState(scope);
     if (state.enabled === false) return;
     const tenure = findCurrentTenureForScope(scope);
-    const mainSessionId = tenure?.mainSessionId ?? plan.rootSessionId ?? parentSessionId;
+    if (tenure?.tenureId !== plan.tenureId) return;
+    const mainSessionId = tenure.mainSessionId;
     const record = state.tenures[plan.tenureId] ?? (state.tenures[plan.tenureId] = defaultTenureRecord(plan.tenureId, mainSessionId, at()));
     resetStallTracker(record, { clearCompletedDiagnosis: true });
     record.lastSubstantiveProgressAt = at();
@@ -576,7 +719,7 @@ export function createResearchSupervisorService(deps) {
   }
 
   function onTaskReceipt({ scope, plan, task, status, summary }) {
-    if (disposed || !scope?.cwd || !scope?.ownerKey || !plan?.tenureId) return;
+    if (disposed || !autoProvision || !scope?.cwd || !scope?.ownerKey || !plan?.tenureId) return;
     const state = getState(scope);
     const record = state?.tenures?.[plan.tenureId];
     if (!state || !record || state.enabled === false || record.status === 'retired') return;
@@ -594,7 +737,7 @@ export function createResearchSupervisorService(deps) {
   }
 
   function onFindingPublished({ scope, finding }) {
-    if (disposed || !scope?.cwd || !scope?.ownerKey || !finding) return;
+    if (disposed || !autoProvision || !scope?.cwd || !scope?.ownerKey || !finding) return;
     const tenure = findCurrentTenureForScope(scope);
     if (!tenure) return;
     const state = getState(scope);
@@ -627,19 +770,26 @@ export function createResearchSupervisorService(deps) {
     }
     const callerProv = researchProvenanceOf(verified.parent);
     if (isPersistentSupervisorProvenance(callerProv)) {
-      return { status: 'ok', persistentSupervisorActive: true, isSupervisorSelf: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+      const active = isActivePersistentSupervisor(body.sessionId) && callerProv.charterHash === verified.charterHash && callerProv.adoptionId === verified.adoptionId;
+      return { status: 'ok', persistentSupervisorActive: active, isSupervisorSelf: true, supervision: snapshotForScope(scope, tenure.tenureId) };
     }
 
     const state = ensureState(scope);
-    if (state.enabled === false) {
+    const existing = state.tenures[tenure.tenureId];
+    if (!autoProvision || state.enabled === false || (tenure.adoptionId && tenure.adoptionId !== verified.adoptionId)
+        || (existing?.adoptionId && existing.adoptionId !== verified.adoptionId)) {
       return { status: 'ok', persistentSupervisorActive: false, supervision: snapshotForScope(scope, tenure.tenureId) };
     }
-    let record = state.tenures[tenure.tenureId];
-    if (!record) {
-      record = await ensureForTenure({ cwd: scope.cwd, ownerKey: scope.ownerKey, tenureId: tenure.tenureId, mainSessionId: tenure.mainSessionId });
-    }
-    if (!record) return { status: 'ok', persistentSupervisorActive: false, supervision: null };
-    syncSessionIdentity(state, record);
+    // Persist the caller's authorized event before returning. Retirement and
+    // launch may be slow; only the verified successor may drain this queue.
+    const record = state.tenures[tenure.tenureId] ??= defaultTenureRecord(tenure.tenureId, tenure.mainSessionId, at());
+    const response = () => ({
+      status: 'ok',
+      persistentSupervisorActive: isCurrent(state, record) && !record.bindingPending && record.charterHash === verified.charterHash && !!record.supervisorSessionId,
+      supervision: snapshotForScope(scope, tenure.tenureId),
+    });
+    if (!isCurrent(state, record)) return response();
+    void ensureForTenure(tenure).then(current => deliverPendingForRecord(state, current)).catch(() => {});
 
     const payload = object(body.payload) ? body.payload : {};
     const isMainCaller = verified.parent.id === tenure.mainSessionId;
@@ -650,8 +800,7 @@ export function createResearchSupervisorService(deps) {
     if (body.eventType === 'session_start') {
       record.updatedAt = at();
       saveState(state);
-      void ensureForTenure({ cwd: scope.cwd, ownerKey: scope.ownerKey, tenureId: tenure.tenureId, mainSessionId: tenure.mainSessionId }).catch(() => {});
-      return { status: 'ok', persistentSupervisorActive: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+      return response();
     }
 
     if (body.eventType === 'checkpoint') {
@@ -660,14 +809,13 @@ export function createResearchSupervisorService(deps) {
         stageId: safeStr(payload.stageId, 128),
         kind: safeStr(payload.kind, 64),
       });
-      void deliverPendingForRecord(state, record).catch(() => {});
-      return { status: 'ok', persistentSupervisorActive: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+      return response();
     }
 
     if (body.eventType === 'user_prompt' && isMainCaller) {
       const excerpt = safeStr(payload.promptExcerpt, 800).trim();
       if (/^\[(?:research_communication|research_dispatch|mainline-supervision|mainline-supervisor-wakeup)\b/.test(excerpt)) {
-        return { status: 'ok', persistentSupervisorActive: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+        return response();
       }
       const hadStop = payload.hadUserStopIntent === true;
       record.lastUserPromptAt = at();
@@ -680,11 +828,10 @@ export function createResearchSupervisorService(deps) {
           promptExcerpt: excerpt,
           goalHermesActive: record.activeGoalHermes,
         });
-        void deliverPendingForRecord(state, record).catch(() => {});
       } else {
         saveState(state);
       }
-      return { status: 'ok', persistentSupervisorActive: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+      return response();
     }
 
     if (body.eventType === 'turn_settled' && isMainCaller) {
@@ -717,14 +864,13 @@ export function createResearchSupervisorService(deps) {
           actionDiff: record.stallTracker.lastActionDiff,
           guidance: 'Detected repeated error loop / local assumption trap. Apply 4-step Assumption Audit & Reframing (surface hidden premise -> minimal falsification check -> reframe from mainline -> audit next Plan).',
         });
-        void deliverPendingForRecord(state, record).catch(() => {});
       }
 
       if (substantive > 0) {
         resetStallTracker(record, { clearCompletedDiagnosis: false });
         record.lastSubstantiveProgressAt = at();
         saveState(state);
-        return { status: 'ok', persistentSupervisorActive: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+        return response();
       }
 
       // Substantive actions === 0 on turn_settled: check exemptions before stall diagnosis.
@@ -734,7 +880,7 @@ export function createResearchSupervisorService(deps) {
       if (record.activeGoalHermes || pendingChildren || askedUser || hadStop || settledDiagnosisQuiet || record.stallTracker.fused) {
         record.updatedAt = at();
         saveState(state);
-        return { status: 'ok', persistentSupervisorActive: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+        return response();
       }
 
       const stallKey = `${record.lastUserPromptAt ?? 'init'}:${record.lastSubstantiveProgressAt ?? 'none'}`;
@@ -762,7 +908,7 @@ export function createResearchSupervisorService(deps) {
         };
         record.history = [...(record.history ?? []), { at: at(), category: 'LIP_SERVICE_STALL', summary: record.stallTracker.fusedReason }].slice(-MAX_HISTORY_ITEMS);
         saveState(state);
-        return { status: 'ok', persistentSupervisorActive: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+        return response();
       }
 
       const eventKind = round === 1 ? 'stall_check' : round === 2 ? 'lip_service_alert' : 'final_escalation';
@@ -777,10 +923,9 @@ export function createResearchSupervisorService(deps) {
           ? 'LIP-SERVICE RECEIPT: Main Agent again completed a turn with substantiveActions=0 (no code/data edit, no real execution command, no research_dispatch). Confront Main Agent with this exact Action Diff receipt, uncover any hidden hesitation/stale constraint, and demand an immediate minimal verifiable step or research_dispatch delegation.'
           : 'FINAL ESCALATION ROUND (3/3): Last attempt before auto-fuse. Push a concrete minimal ice-breaker or Deep Re-Plan if ultra-hard, or confirm legitimate completion/external-wait via report_state.',
       });
-      void deliverPendingForRecord(state, record).catch(() => {});
     }
 
-    return { status: 'ok', persistentSupervisorActive: true, supervision: snapshotForScope(scope, tenure.tenureId) };
+    return response();
   }
 
   async function handleSupervisorReport({ body, principal, expiresAt }) {
@@ -795,10 +940,12 @@ export function createResearchSupervisorService(deps) {
     if (!isPersistentSupervisorProvenance(prov)) fail(403, 'research-supervisor-only');
 
     const scope = { cwd: verified.cwd, ownerKey: verified.ownerKey };
-    const state = ensureState(scope);
+    const state = getState(scope);
     const tenureId = prov.tenureId;
-    const record = state.tenures[tenureId] ?? (state.tenures[tenureId] = defaultTenureRecord(tenureId, prov.parentSessionId, at()));
-    syncSessionIdentity(state, record);
+    const record = state?.tenures[tenureId];
+    if (!isCurrent(state, record) || record.bindingPending || record.charterHash !== verified.charterHash
+        || record.adoptionId !== verified.adoptionId || !matchesSupervisor(verified.parent, record, state.cwd)
+        || syncSessionIdentity(state, record)?.id !== body.sessionId) fail(409, 'research-supervisor-stale');
 
     const evidence = Array.isArray(body.evidence)
       ? body.evidence.filter(e => typeof e === 'string' && e.trim()).map(e => safeStr(e, 512)).slice(0, 16)
@@ -817,6 +964,7 @@ export function createResearchSupervisorService(deps) {
       nextAction,
       targetSessionIds,
     };
+    if (record.catchupPending && evidence.length && /^\[charter_rebind_catchup\]\s+\S/.test(summary)) record.catchupPending = false;
     record.lastCheckAt = timestamp;
     record.updatedAt = timestamp;
     record.history = [...(record.history ?? []), { at: timestamp, category: body.category, summary: summary.slice(0, 280) }].slice(-MAX_HISTORY_ITEMS);
@@ -856,13 +1004,16 @@ export function createResearchSupervisorService(deps) {
     if (!state) return null;
     const tenureId = currentTenureId ?? Object.keys(state.tenures).find(id => state.tenures[id]?.status !== 'retired') ?? null;
     const record = tenureId ? state.tenures[tenureId] : null;
+    const enabled = autoProvision && state.enabled !== false;
     if (!record) {
       return {
-        enabled: state.enabled !== false,
+        enabled,
+        bindingPending: false,
+        catchupPending: false,
         tenureId: null,
         mainSessionId: null,
         supervisorSessionId: null,
-        status: state.enabled === false ? 'disabled' : 'standby',
+        status: enabled ? 'standby' : 'disabled',
         activeGoalHermes: false,
         lastEventAt: null,
         lastCheckAt: null,
@@ -876,13 +1027,14 @@ export function createResearchSupervisorService(deps) {
         historyCount: 0,
       };
     }
-    syncSessionIdentity(state, record);
     return {
-      enabled: state.enabled !== false,
+      enabled,
+      bindingPending: record.bindingPending === true,
+      catchupPending: record.catchupPending === true,
       tenureId: record.tenureId,
       mainSessionId: record.mainSessionId,
       supervisorSessionId: record.supervisorSessionId,
-      status: state.enabled === false ? 'disabled' : record.status,
+      status: !enabled ? 'disabled' : record.bindingPending ? 'provisioning' : record.status,
       activeGoalHermes: record.activeGoalHermes === true,
       lastEventAt: record.lastEventAt ?? null,
       lastCheckAt: record.lastCheckAt ?? null,
@@ -901,22 +1053,29 @@ export function createResearchSupervisorService(deps) {
     if (disposed) return;
     const hasTenureSource = typeof deps.listActiveTenures === 'function';
     const activeTenures = hasTenureSource ? (deps.listActiveTenures() ?? []) : [];
-    const activeKeys = new Set(activeTenures.map(t => `${scopeKey(t)}:${t.tenureId}`));
+    if (!autoProvision) {
+      // A host restarted with supervision off may still own an idle process.
+      for (const tenure of activeTenures) {
+        const state = getState(tenure);
+        const record = state?.tenures[tenure.tenureId];
+        if (belongsToCurrentTenure(state, record)) await maybeHibernateRecord(state, record);
+      }
+      return;
+    }
 
     // 1. Default-on auto-provisioning for all active tenures in adopted workspaces.
     for (const tenure of activeTenures) {
       if (tenure.adopted === false) continue;
-      try { await ensureForTenure(tenure); } catch { /* best-effort */ }
+      try { await ensureForTenure(tenure, { force: false }); } catch { /* best-effort */ }
     }
 
     // 2. Reconcile timers, deliveries, retirements, and cold hibernation.
     for (const state of [...states.values()]) {
       for (const record of Object.values(state.tenures)) {
         if (record.status === 'retired' || state.enabled === false) continue;
-        const key = `${scopeKey(state)}:${record.tenureId}`;
-        if (hasTenureSource && !activeKeys.has(key)) {
+        if (hasTenureSource && findCurrentTenureForScope(state)?.tenureId !== record.tenureId) {
           // Tenure is no longer current (switched or detached): retire old supervisor.
-          const supId = record.supervisorSessionId ?? findSupervisorSession(record, state.cwd)?.id ?? null;
+          const supId = findSupervisorSession(record, state.cwd)?.id ?? null;
           record.status = 'retired';
           record.pendingEvents = [];
           record.nextExternalCheckAt = null;
@@ -925,6 +1084,8 @@ export function createResearchSupervisorService(deps) {
           if (supId) await retireSupervisorProcess(supId);
           continue;
         }
+
+        if (!isCurrent(state, record) || record.bindingPending) continue;
 
         // External wait scheduled re-check (e.g., HPC compute queue check).
         if (record.nextExternalCheckAt && nowMs() >= Date.parse(record.nextExternalCheckAt)) {
@@ -950,7 +1111,8 @@ export function createResearchSupervisorService(deps) {
 
         // Deliver any queued events (auto-waking hibernated supervisor if needed).
         if (record.pendingEvents.length > 0) {
-          await deliverPendingForRecord(state, record);
+          const current = await ensureForTenure(findCurrentTenureForScope(state));
+          await deliverPendingForRecord(state, current);
         } else {
           await maybeHibernateRecord(state, record);
         }
@@ -962,10 +1124,20 @@ export function createResearchSupervisorService(deps) {
     const hit = locateRecordBySessionId(sessionId);
     if (!hit) return;
     const { state, record } = hit;
-    if (record.lastDeliveryPromptId === promptId) {
-      record.lastDeliverySentAt = null;
-      record.updatedAt = at();
-      saveState(state);
+    if (isCurrent(state, record) && record.delivery?.sessionId === sessionId
+        && record.delivery.promptId === promptId && record.supervisorSessionId === sessionId) {
+      const ids = new Set(record.delivery.ids);
+      const next = { ...record, pendingEvents: record.pendingEvents.filter(event => !ids.has(event.id)),
+        lastDeliverySentAt: null, lastWakeAt: at() };
+      next.updatedAt = next.lastWakeAt;
+      delete next.delivery;
+      // Keep live references intact. A failed durable commit leaves the exact
+      // in-flight envelope retryable both here and after restart.
+      const draft = { ...state, tenures: { ...state.tenures, [record.tenureId]: next } };
+      saveState(draft);
+      Object.assign(state, { revision: draft.revision, updatedAt: draft.updatedAt });
+      Object.assign(record, next);
+      delete record.delivery;
     }
   }
 

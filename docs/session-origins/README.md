@@ -168,7 +168,7 @@ UI 启动器使用新的合成项目与临时用户目录。
 浏览器使用预置合成来源记录、真实已认证 API 与正常侧车保存。
 主 Agent 投递与阶段创建继续使用明确标注的模拟。
 检查未运行真实多 Agent 科研作业。
-GitHub CI 以[当前分支 Actions](https://github.com/northkd/pi-research-harness/actions?query=branch%3Afeat%2Fautonomous-collaboration-20261106)实际结果为准。
+GitHub CI 以[当前分支 Actions](https://github.com/northkd/lattice/actions?query=branch%3Afeat%2Fautonomous-collaboration-20261106)实际结果为准。
 
 | File | Purpose |
 |---|---|

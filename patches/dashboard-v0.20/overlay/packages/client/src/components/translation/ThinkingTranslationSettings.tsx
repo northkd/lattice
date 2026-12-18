@@ -1,5 +1,5 @@
 import { Dialog } from "@blackbelt-technology/pi-dashboard-client-utils/Dialog";
-import type { TranslationModelRef } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation.js";
+import { DEFAULT_TRANSLATION_MODEL, type TranslationModelRef } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation.js";
 import type { ModelInfo } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { useEffect, useRef, useState } from "react";
 import { useApiBase } from "../../lib/api/api-context.js";
@@ -66,7 +66,7 @@ export function ThinkingTranslationSettings({ sessionId, cwd }: { sessionId?: st
   return (
     <section data-testid="thinking-translation-settings" className="min-w-0 space-y-3 rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-primary)] p-4">
       <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text("思考译文 · Pi + Dashboard", "Thinking translation · Pi + Dashboard")}</h3>
-      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{text("默认关闭，仅翻译本会话模型已经提供的可见思考。不改写原文，不保存译文，也不改变主模型的思考语言。接入分析的授权不能代替翻译授权。", "Off by default. Translates only visible thinking supplied by this session's model. Does not rewrite the original, save translations, or change the main model's thinking language. Import-analysis consent does not authorize translation.")}</p>
+      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{text("默认开启（cliproxy/OC-deepseek-v4.1-flash[1m]，非推理模式），仅翻译本会话模型已经提供的可见思考。不改写原文，不保存译文，也不改变主模型的思考语言。接入分析的授权不能代替翻译授权。", "Enabled by default (cliproxy/OC-deepseek-v4.1-flash[1m], reasoning disabled). Translates only visible thinking supplied by this session's model. Does not rewrite the original, save translations, or change the main model's thinking language. Import-analysis consent does not authorize translation.")}</p>
       {!sessionId || !cwd ? <p className="text-xs text-[var(--text-secondary)]">{text("请先选择一个 Pi 会话，再为该会话授权翻译。", "Select a Pi session before authorizing translation for it.")}</p> : <>
         <p className="break-words text-xs text-[var(--text-secondary)]" role="status">
           {state?.enabled ? text("本会话已授权", "Authorized for this session") : text("本会话未启用", "Off for this session")}
@@ -75,7 +75,7 @@ export function ThinkingTranslationSettings({ sessionId, cwd }: { sessionId?: st
           {state?.runtime === "blocked" ? text(" · 翻译受阻，原回答不受影响", " · Translation blocked; the original response is unaffected") : ""}
         </p>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={buttonClass} disabled={pending || !state} onClick={() => { setSelected(state?.model ? `${state.model.provider}/${state.model.id}` : ""); setConsent(false); setError(null); setOpen(true); }}>{text("选择模型并授权", "Choose model and authorize")}</button>
+          <button type="button" className={buttonClass} disabled={pending || !state} onClick={() => { setSelected(state?.model ? `${state.model.provider}/${state.model.id}` : `${DEFAULT_TRANSLATION_MODEL.provider}/${DEFAULT_TRANSLATION_MODEL.id}`); setConsent(false); setError(null); setOpen(true); }}>{text("选择模型并授权", "Choose model and authorize")}</button>
           {state?.enabled && <button type="button" className={buttonClass} disabled={pending} onClick={() => void save(false)}>{text("停用翻译", "Disable translation")}</button>}
         </div>
       </>}
@@ -85,7 +85,7 @@ export function ThinkingTranslationSettings({ sessionId, cwd }: { sessionId?: st
           <p className="text-sm leading-relaxed text-[var(--text-secondary)]">{text("仅发送本会话模型已经提供的可见思考，可能含未公开研究信息。接收方是下方明确选择的 provider/model，仅用于生成临时简体中文译文。", "Only visible thinking supplied by this session's model is sent; it may contain unpublished research. The recipient is the explicitly selected provider/model below, solely to produce temporary Simplified Chinese translation.")}</p>
           <ModelSelector models={models} current={selected || undefined} onSelect={(value) => { setSelected(value); setConsent(false); }} allowRoles={false} placeholder={text("选择明确的翻译模型", "Choose an explicit translation model")} />
           {selected && <p className="break-words text-xs text-[var(--text-primary)]">{text("接收方：", "Recipient: ")}{selected}</p>}
-          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{text("不发送用户输入、最终回答、工具参数或全量历史。模型无工具执行能力；不可用时只报错，不切换 provider、默认模型或 @fast。译文约 30 秒后清除，不写入聊天、Pi session、未来上下文或 compaction。", "User input, final answers, tool arguments and full history are excluded. The translator has no tools. An unavailable model causes an error, never fallback to another provider, default model or @fast. Translations expire after about 30 seconds and are excluded from chat, Pi sessions, future context and compaction.")}</p>
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{text("不发送用户输入、最终回答、工具参数或全量历史。模型无工具执行能力；不可用时只报错，不切换 provider、默认模型或 @fast。译文仅在当前会话页面展示层直接替换推理块，不写入聊天、Pi session、未来上下文或 compaction。", "User input, final answers, tool arguments and full history are excluded. The translator has no tools. An unavailable model causes an error, never fallback to another provider, default model or @fast. Translations replace reasoning blocks in memory for the current session view and are excluded from chat, Pi sessions, future context and compaction.")}</p>
           <label className="flex items-start gap-2 text-sm text-[var(--text-primary)]"><input type="checkbox" className="mt-1 shrink-0" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={!selected || pending} /><span>{text("我同意将上述范围的可见思考发送给所选模型，仅用于本会话的临时中文翻译。", "I authorize sending visible thinking within the stated scope to the selected model, only for temporary Chinese translation in this session.")}</span></label>
           {error && <p role="alert" className="text-xs text-[var(--severity-warning-fg)]">{error}</p>}
           <div className="flex flex-wrap justify-end gap-2"><button type="button" className={buttonClass} disabled={pending} onClick={() => { setOpen(false); setConsent(false); }}>{text("取消", "Cancel")}</button><button type="button" className={buttonClass} disabled={!consent || !models.some((m) => `${m.provider}/${m.id}` === selected) || pending} onClick={() => void save(true)}>{pending ? text("保存中…", "Saving…") : text("确认授权", "Confirm authorization")}</button></div>

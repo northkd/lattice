@@ -54,7 +54,7 @@ function adoptionInput(body, fields) {
 }
 
 export function createResearchApi(options) {
-  const { workbench, services, sessions, adoption, policy, observation, supplemental, transcript, transcriptEntry, validateCharterBinding, localOperatorPrincipal, sessionCompatibility, mintRealtimeTicket, mintMcpToken, science, files, accessRoutes, modelConfig, questions, respondToUi, hostInstanceId } = options;
+  const { workbench, services, sessions, adoption, policy, observation, supplemental, transcript, transcriptEntry, validateCharterBinding, localOperatorPrincipal, sessionCompatibility, mintRealtimeTicket, mintMcpToken, science, files, accessRoutes, modelConfig, questions, respondToUi, hostInstanceId, verifyHumanPublicationConfirmation } = options;
   const operator = { principal: localOperatorPrincipal };
   const accessFor = (cwd, write = false) => workbench.accessFor(cwd, { ...operator, write });
   const get = sessionId => {
@@ -112,6 +112,7 @@ export function createResearchApi(options) {
       }
       if (suffix === '/collaboration') return reply(await services.collaboration.snapshot(access));
       if (suffix === '/supervision') return reply({ status: 'ok', supervision: services.supervisor.snapshotForScope(access) });
+      if (suffix === '/claims-projection') return reply(await workbench.claimsProjection(access));
       if (suffix === '/history-candidates') return reply(await adoption.historyCandidates(access));
       if (suffix === '/models') return reply({ models: await adoption.models(access) });
       if (suffix === '/workbench-sync' && observation) return reply(await observation(access));
@@ -136,6 +137,97 @@ export function createResearchApi(options) {
     if (suffix === '/reconnect') {
       only(body, ['cwd']);
       return reply(await adoption.reconnect(await accessFor(body.cwd, true)));
+    }
+    if (suffix === '/publication-confirmations') {
+      // Never accept client-supplied confirmer identity or channel.
+      only(body, ['cwd', 'claimId', 'receiptId', 'purpose', 'target', 'expiresAt'], 'invalid-publication-confirmation-request');
+      if (typeof body.purpose !== 'string' || !body.purpose.trim() || typeof body.target !== 'string' || !body.target.trim()) {
+        fail(400, 'invalid-publication-confirmation-request');
+      }
+      const access = await accessFor(body.cwd, true);
+      const claimCtx = await workbench.evaluateClaimForPublication(access, body.claimId);
+      const purpose = body.purpose.trim();
+      const target = body.target.trim();
+      // Standalone research-host authenticates requests via loopback x-pi-local-token,
+      // which local agents also hold. Without a server-trusted human UI/operator
+      // confirmation verifier, return pending_user_confirmation and never mint a receipt.
+      if (typeof verifyHumanPublicationConfirmation !== 'function') {
+        return reply({
+          status: 'pending_user_confirmation',
+          authorized: false,
+          reason: 'trusted_human_confirmation_required',
+          claimId: claimCtx.claimId,
+          claimRevision: claimCtx.claimRevision,
+          manifestDigest: claimCtx.manifestDigest,
+          acceptanceVersion: claimCtx.acceptanceVersion,
+          purpose,
+          target,
+          diagnostics: [
+            'Local token and loopback origin are shared with local agents and cannot substitute for trusted human confirmation.',
+          ],
+        }, 202);
+      }
+      const verification = await verifyHumanPublicationConfirmation({
+        access,
+        claimId: claimCtx.claimId,
+        claimRevision: claimCtx.claimRevision,
+        manifestDigest: claimCtx.manifestDigest,
+        acceptanceVersion: claimCtx.acceptanceVersion,
+        purpose,
+        target,
+      });
+      const verifiedConfirmer = typeof verification?.confirmedBy === 'string' && verification.confirmedBy.trim()
+        ? verification.confirmedBy.trim()
+        : null;
+      if (!verification || verification.confirmed !== true || !verifiedConfirmer) {
+        return reply({
+          status: 'pending_user_confirmation',
+          authorized: false,
+          reason: typeof verification?.reason === 'string' && verification.reason.trim()
+            ? verification.reason.trim()
+            : 'trusted_human_confirmation_required',
+          claimId: claimCtx.claimId,
+          claimRevision: claimCtx.claimRevision,
+          manifestDigest: claimCtx.manifestDigest,
+          acceptanceVersion: claimCtx.acceptanceVersion,
+          purpose,
+          target,
+          diagnostics: [
+            'Trusted human UI/operator confirmation has not been completed for this claim and publication scope.',
+          ],
+        }, 202);
+      }
+      await access.revalidate();
+      const receipt = services.receipts.recordPublicationConfirmationReceipt({
+        cwd: claimCtx.cwd,
+        charterHash: claimCtx.charterHash,
+        receiptId: typeof body.receiptId === 'string' && body.receiptId.trim() ? body.receiptId.trim() : `pub-conf-${Date.now()}`,
+        claimId: claimCtx.claimId,
+        claimRevision: claimCtx.claimRevision,
+        manifestDigest: claimCtx.manifestDigest,
+        acceptanceVersion: claimCtx.acceptanceVersion,
+        purpose,
+        target,
+        confirmedBy: verifiedConfirmer,
+        channel: typeof verification.channel === 'string' && verification.channel.trim()
+          ? verification.channel.trim()
+          : 'trusted-human-ui',
+        expiresAt: typeof body.expiresAt === 'string' ? body.expiresAt : null,
+      });
+      return reply({ status: 'ok', receipt });
+    }
+    if (suffix === '/publication-revocations') {
+      only(body, ['cwd', 'authorizationId', 'acceptanceVersion', 'confirmationReceiptId', 'reason'], 'invalid-publication-revocation-request');
+      const access = await accessFor(body.cwd, true);
+      await access.revalidate();
+      const revocation = services.receipts.revokePublication({
+        cwd: access.cwd,
+        authorizationId: body.authorizationId ?? null,
+        acceptanceVersion: body.acceptanceVersion ?? null,
+        confirmationReceiptId: body.confirmationReceiptId ?? null,
+        reason: body.reason,
+      });
+      return reply({ status: 'ok', revocation });
     }
     if (policy?.has(suffix)) {
       const access = await accessFor(body.cwd, true);
@@ -209,6 +301,17 @@ export function createResearchApi(options) {
   }
 
   return async function handle({ method, pathname, url, body, request }) {
+    if (method === 'GET' && options.composer && pathname === '/api/host/composer') {
+      const cwd = query(url, ['cwd']).cwd;
+      if (!cwd) fail(400, 'composer-cwd-required');
+      const access = await accessFor(cwd);
+      await access.revalidate?.();
+      const data = await options.composer.catalog(access.cwd);
+      await access.revalidate?.();
+      return reply({ success: true, data });
+    }
+    if (method === 'GET' && options.webRuntime && pathname === '/api/host/resources') return reply({success: true, data: await options.webRuntime.resources()});
+    if (method === 'GET' && options.webRuntime && pathname === '/api/host/agent-models') return reply({success: true, data: await options.webRuntime.roles()});
     if (method === 'GET' && pathname === '/api/health') return reply({ success: true, service: 'pi-research-host', apiVersion: 1 });
     if (method === 'GET' && pathname === '/api/acp/agents') return reply({ success: true, data: sessions.acpAgents?.() ?? [] });
     if (method === 'POST' && pathname === '/api/ws-ticket' && mintRealtimeTicket) return reply(await mintRealtimeTicket(request, body));

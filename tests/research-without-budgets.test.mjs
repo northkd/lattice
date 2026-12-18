@@ -47,7 +47,7 @@ function host(t, cwd, { admitted = 1, accepted = true } = {}) {
   registerResearchLoop(pi);
   const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => 'synthetic-parent' } };
   t.after(async () => { for (const handler of hooks.get('session_shutdown') ?? []) await handler({}, ctx); });
-  return { requests, run: () => tools.get('research_loop').execute('call', { action: 'run', maxExplorers: 1 }, undefined, undefined, ctx) };
+  return { requests, run: () => tools.get('research_loop').execute('call', { action: 'run', maxExplorers: 1, stopAfter: 'plan' }, undefined, undefined, ctx) };
 }
 
 test('the actual research_loop launch dispatches without configured request or attempt budgets', async t => {
@@ -139,7 +139,7 @@ test('the shipped workflow reaches its plan without a budget adapter or hidden p
   const { calls, result } = await workflow({ topic: 'A synthetic topic', maxExplorers: 2, stopAfter: 'plan' });
   assert.equal(result.status, 'planned');
   assert.deepEqual(calls.map(call => call.key), ['explorer-1', 'explorer-2', 'screen', 'plan']);
-  assert.ok(calls.every(call => call.async === true));
+  assert.ok(calls.every(call => call.async === undefined));
   assert.ok(calls.every(call => call.extensions === undefined));
 });
 

@@ -6,7 +6,7 @@ import {
   mdiFileDocumentOutline,
   mdiBookOpenPageVariantOutline,
 } from "@mdi/js";
-import type { StageId, Claim, Attempt, LoopState, ResearchProjection } from "./research-projection.js";
+import { projectClaimDisplayState, type StageId, type Claim, type Attempt, type LoopState, type ResearchProjection } from "./research-projection.js";
 import { CollapsibleSection } from "./CollapsibleSection.js";
 import type { ResearchWorkbenchObservation } from "@blackbelt-technology/pi-dashboard-shared/research-workbench.js";
 
@@ -55,6 +55,11 @@ export function ResearchOverviewAndBudget({
     && [workbench.observedUsage.responses, workbench.observedUsage.inputTokens, workbench.observedUsage.outputTokens, workbench.observedUsage.inheritedExcluded]
       .every(value => Number.isSafeInteger(value) && value >= 0)
     ? workbench : null;
+
+  const claimViews = claims.map(projectClaimDisplayState);
+  const effectiveAcceptedCount = claimViews.filter(v => v.internallyAccepted).length;
+  const effectivePublicationCount = claimViews.filter(v => v.publicationAuthorized).length;
+  const pendingVerificationCount = claimViews.filter(v => v.needsVerification).length;
 
   return (
     <CollapsibleSection
@@ -139,12 +144,12 @@ export function ResearchOverviewAndBudget({
           <Stat
             label="主张"
             value={String(claims.length)}
-            note={`${claims.filter((c) => c.acceptance?.verdict === "accepted").length} 条内部验收`}
+            note={`${effectiveAcceptedCount} 条有效内部验收${pendingVerificationCount > 0 ? ` · ${pendingVerificationCount} 条待核` : ""}`}
           />
           <Stat
             label="发表授权"
-            value={String(claims.filter((c) => c.publication?.authorized).length)}
-            note="用户授权 ≠ 已实际发表"
+            value={String(effectivePublicationCount)}
+            note="仅计当前有效授权（非实际发表）"
           />
           <Stat
             label="循环阶段"

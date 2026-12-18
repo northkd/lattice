@@ -606,6 +606,9 @@ export function registerSessionStart(inst: BridgeInstance): void {
 
     // Allow event forwarding now that session_register is buffered
     inst.sessionReady = true;
+    // Emit initial thinking-translator status now that sessionReady + sessionId are settled
+    // (thinking-translator may load before the dashboard extension and have dropped session_start).
+    inst.requestTranslationStatus?.({ invalidate: true });
 
     // D3: mint-on-registration. Ask the mcp-server plugin for this session's
     // /mcp credential now that the socket is (re)registered — the reply

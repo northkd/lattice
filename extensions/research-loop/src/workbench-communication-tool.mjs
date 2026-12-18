@@ -1,11 +1,12 @@
 import { requireWorkbenchRecordContext } from './workbench-context.mjs';
-import { readBoundedJson, readDashboardLocalAuth } from './workbench-session-tool.mjs';
+import { nativeRequestHeaders, readBoundedJson, readDashboardLocalAuth } from './workbench-session-tool.mjs';
 import { checkResearchRetirement } from './retirement-check.mjs';
 import { createLocalRetirementProbe } from './retirement-probe.mjs';
 
 const ACTIONS = ['send', 'pending', 'ack', 'reply', 'report', 'status', 'blackboard', 'publish_finding'];
-const FIELDS = ['action', 'requestId', 'to', 'kind', 'summary', 'evidence', 'messageId', 'status', 'cursor',
-  'intent', 'title', 'category', 'tags', 'disputes', 'supersedes', 'crossPlan', 'limit'];
+const FIELDS = ['action', 'requestId', 'reportAttempt', 'to', 'kind', 'summary', 'evidence', 'messageId', 'status', 'cursor',
+  'intent', 'title', 'category', 'tags', 'disputes', 'supersedes', 'crossPlan', 'limit',
+  'evidenceManifestDigest', 'evidenceCheckedAt', 'missingEvidence', 'originKind', 'originScope', 'sinceVersion'];
 const PEER_ERRORS = {
   'research-communication-peer-queued': { nextAction: 'send-async-memo-or-contact-parent', message: 'Peer is queued. Send progress or decision to its taskId for deferred delivery, or ask parent for an urgent decision. Queue order remains in force.' },
   'research-communication-peer-ended': { nextAction: 'contact-parent', message: 'Peer has ended. Escalate to parent using the existing scope and a new requestId.' },
@@ -42,10 +43,11 @@ export function createResearchCommunicationClient(options = {}) {
     for (let attempt = 0; ; attempt += 1) {
       let response;
       try {
+        const body = JSON.stringify({ ...params, sessionId });
         response = await (options.fetchImpl ?? globalThis.fetch)(url, {
           method: 'POST', redirect: 'error',
-          headers: { 'content-type': 'application/json', 'x-pi-local-token': auth.token },
-          body: JSON.stringify({ ...params, sessionId }),
+          headers: { 'content-type': 'application/json', 'x-pi-local-token': auth.token, ...nativeRequestHeaders('communication',body) },
+          body,
           signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
         });
       } catch (error) {
@@ -108,8 +110,15 @@ export function registerWorkbenchCommunicationTool(pi, options = {}) {
       supersedes: { type: 'string', minLength: 1, maxLength: 256, description: 'For publish_finding: existing blackboard entry ID replaced by this verified entry. Marks target status as superseded and excludes it from future startup digests.' },
       crossPlan: { type: 'boolean', description: 'Include other plans in the verified workflow when addressing a peer directly.' },
       limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum number of findings to return from blackboard.' },
+      sinceVersion: { type: 'integer', minimum: 0, description: 'For blackboard: check incremental updates strictly newer than this board version without polling.' },
+      originKind: { type: 'string', enum: ['user_correction', 'review_feedback', 'model_inference', 'report', 'decision', 'explicit'], description: 'Source classification for publish_finding.' },
+      originScope: { type: 'object', description: 'Optional bounded scope metadata for publish_finding.' },
+      evidenceManifestDigest: { type: 'string', pattern: '^sha256:[a-f0-9]{64}$', description: 'Optional verified evidence manifest digest.' },
+      evidenceCheckedAt: { type: 'string', minLength: 1, maxLength: 64, description: 'ISO timestamp of live evidence check.' },
+      missingEvidence: { type: 'array', maxItems: 16, items: { type: 'string', minLength: 1, maxLength: 1024 } },
       messageId: { type: 'string', description: 'Exact received message for ack/reply.' },
       cursor: { type: 'string', description: 'For pending/status pagination, reuse nextCursor to see messages beyond a bounded page.' },
+      reportAttempt: { type: 'integer', minimum: 0, description: 'For a reopened assignment, supply the reportAttempt for the work performed and a new requestId.' },
       status: { type: 'string', enum: ['completed', 'partial', 'blocked', 'failed'] },
     } },
     async execute(_id, params, signal, _update, ctx) {

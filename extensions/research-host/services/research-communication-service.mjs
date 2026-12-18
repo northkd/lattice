@@ -93,6 +93,8 @@ export function createResearchCommunicationService(deps) {
     evidence: row.evidence, status: row.status, replyTo: row.replyTo, createdAt: row.createdAt,
     delivered: !!row.deliveredAt, processed: !!row.processedAt, resolved: !!row.resolvedBy,
     notificationId: row.notificationId, processExitVerified: false,
+    ...(row.reportAttempt !== undefined ? { reportAttempt: row.reportAttempt } : {}),
+    ...(row.resumedBy ? { resumedBy: row.resumedBy } : {}),
     ...(row.intent ? { intent: row.intent } : {}),
     ...(isPeer(row) ? { edgeKind: row.edgeKind, crossPlan: row.edgeKind === 'cross-plan-peer', sourceTaskId: row.sourceTaskId, sourceRole: row.sourceRole,
       sourcePlanId: sourceEndpoint(row).planId, targetRole: row.targetRole,
@@ -115,14 +117,17 @@ export function createResearchCommunicationService(deps) {
   const ownPeers = context => context.peers.map(peer => ({ planId: context.plan.id, parentSessionId: context.plan.parentSessionId, ...peer }));
   const workflowPeers = context => [...ownPeers(context), ...(context.crossPlanPeers ?? [])];
   function receivedBy(row, verified) {
-    return row.to === verified.parent.id && (!isPeer(row) || row.boundAt && targetMatches(row, researchProvenanceOf(verified.parent)));
+    return !settledAssignmentCommand(row) && row.to === verified.parent.id && (!isPeer(row) || row.boundAt && targetMatches(row, researchProvenanceOf(verified.parent)));
   }
   function peerSettled(row) {
     if (!isPeer(row) || row.kind !== 'request' || row.resolvedBy) return false;
     return row.peerSettled === true || [sourceEndpoint(row), targetEndpoint(row)].some(({ planId, taskId, sessionId }) => {
       if (sessionId && deps.isHibernatedSupervisor?.(sessionId) === true) return false;
-      if (planId && peerTask(planId, taskId)?.state === 'ended') return true;
+      const state = planId && peerTask(planId, taskId)?.state;
+      if (state === 'unconfirmed') return false;
+      if (state === 'ended') return true;
       const session = sessionId && (deps.getSession(sessionId) ?? deps.history?.().find(item => item.id === sessionId));
+      if (session?.nativeLivenessUnknown && !session.workerExit) return false;
       const token = researchProvenanceOf(session)?.spawnToken;
       return ENDED.has(session?.status) || Number.isFinite(session?.archivedAt) || (!planId && token && hasReport(token));
     });
@@ -165,6 +170,7 @@ export function createResearchCommunicationService(deps) {
   async function peerReceiver(input, verified, context, peer) {
     if (!peer || peer.sessionId === verified.parent.id) fail(403, 'relationship-invalid');
     if (context.state === 'ended' || peer.state === 'ended') fail(409, 'peer-ended');
+    if (context.state === 'unconfirmed' || peer.state === 'unconfirmed') fail(409, 'peer-unconfirmed');
     if (peer.sessionId) {
       let checked;
       const hibernated = deps.isHibernatedSupervisor?.(peer.sessionId) === true;
@@ -188,6 +194,7 @@ export function createResearchCommunicationService(deps) {
     }
     const fresh = peerContext(verified, context.main === true), current = workflowPeers(fresh).find(row => endpointKey(row) === endpointKey(peer));
     if (fresh.state === 'ended' || current?.state === 'ended') fail(409, 'peer-ended');
+    if (fresh.state === 'unconfirmed' || current?.state === 'unconfirmed') fail(409, 'peer-unconfirmed');
     if (!current || current.sessionId !== peer.sessionId) fail(403, 'relationship-invalid');
     return current;
   }
@@ -215,6 +222,7 @@ export function createResearchCommunicationService(deps) {
     saved ??= persist({ schema: SCHEMA, id, ...scopeOf(verified), from: verified.parent.id,
       to: peer.sessionId ?? peer.taskId, senderParentId: context.plan.parentSessionId, targetParentId: peer.parentSessionId,
       edgeKind: crossPlan ? 'cross-plan-peer' : 'peer',
+      ...(kind === 'request' && input.requireNativeSource && input.nativeSource ? {nativeSource:structuredClone(input.nativeSource)} : {}),
       sourceTaskId: context.task.taskId, sourceRole: context.task.role, sourcePlanId: context.plan.id,
       targetPlanId: peer.planId, targetTaskId: peer.taskId, targetRole: peer.role, tenureId: tenure(context.plan),
       ...(audience ? { broadcast: true, broadcastId: broadcastId(verified, audience, body.requestId) } : {}),
@@ -241,12 +249,16 @@ export function createResearchCommunicationService(deps) {
     // Validate the whole audience before writing any fanout. Retried partial disk
     // failures reuse each recipient's deterministic message identity.
     for (const peer of candidates) {
-      if (peer.state === 'ended' || peer.sessionId === verified.parent.id) continue;
+      if (peer.state === 'ended' || peer.state === 'unconfirmed' || peer.sessionId === verified.parent.id) continue;
       try { recipients.push(await peerReceiver(input, verified, context, peer)); }
-      catch (error) { if (audience !== 'all-peers' || !INELIGIBLE_PEERS.has(error?.code)) throw error; }
+      catch (error) {
+        if (error?.code === 'research-communication-peer-unconfirmed') continue;
+        if (audience !== 'all-peers' || !INELIGIBLE_PEERS.has(error?.code)) throw error;
+      }
     }
     const fresh = peerContext(verified, context.main === true);
     if (fresh.state === 'ended') fail(409, 'peer-ended');
+    if (fresh.state === 'unconfirmed') fail(409, 'peer-unconfirmed');
     if (fresh.plan.id !== context.plan.id || tenure(fresh.plan) !== tenure(context.plan)) fail(409, 'scope-mismatch');
     const createdAt = previous?.createdAt ?? now().toISOString();
     const sent = recipients.map(peer => savePeer(input, verified, context, peer, kind, evidence, undefined, audience, createdAt));
@@ -314,16 +326,29 @@ export function createResearchCommunicationService(deps) {
     if (from.id === other.id || !(parentEdge || childEdge)) fail(403, 'relationship-invalid');
     return checked;
   }
-  const hasReport = (token, status = 'completed') => [...messages.values()].some(row => row.kind === 'result' && row.spawnToken === token && row.status === status && !row.resumedBy);
-  function childrenPending(verified, reportingAssignment) {
+  function currentReport(row) {
+    if (row.kind !== 'result' || row.resumedBy) return false;
+    if (!row.sourcePlanId || !row.sourceTaskId) return true;
+    const task = peerTask(row.sourcePlanId, row.sourceTaskId);
+    return !!task && task.reportAttempt === (row.reportAttempt ?? 0) && task.sessionId === row.from;
+  }
+  const hasReport = (token, status = 'completed') => [...messages.values()].some(row => currentReport(row) && row.spawnToken === token && row.status === status);
+  function childrenPending(verified, reportingAssignment, resolved) {
+    // A failed preflight can leave an entire plan without a worker row.
+    if (resolved === false || (!reportingAssignment && researchProvenanceOf(verified.parent)?.tasks?.length && resolved !== true)) return true;
     return (deps.listSessions?.() ?? []).some(child => {
       const p = researchProvenanceOf(child);
       if (!p || isPersistentSupervisorProvenance(p)) return false;
       if (p.parentSessionId !== verified.parent.id || p.charterHash !== verified.charterHash || p.adoptionId !== verified.adoptionId) return false;
       // reportAssignment checks the durable plan, including failures and clean
       // cancellations. Direct children still need their own completion receipt.
-      if (reportingAssignment && p.dispatchId && p.taskId &&
-          deps.getPeerTask?.({ planId: p.dispatchId, taskId: p.taskId })?.sessionId === child.id) return false;
+      if (p.dispatchId && p.taskId) {
+        const task = peerTask(p.dispatchId, p.taskId);
+        if (task?.parentSessionId === verified.parent.id) {
+          if (reportingAssignment || resolved === true) return false;
+          return task.rawStatus !== 'completed';
+        }
+      }
       return !hasReport(p.spawnToken) && !deps.isAssignmentCompleted?.(p.spawnToken);
     }) || (!reportingAssignment && deps.childrenPending?.(verified.parent.id) === true);
   }
@@ -337,17 +362,60 @@ export function createResearchCommunicationService(deps) {
     }) || deps.childrenPending?.(verified.parent.id) === true;
   }
   async function settleResultRelease(saved) {
-    if (saved.kind !== 'result' || saved.capacityReleased !== true || saved.resumedBy || saved.capacityReleaseAppliedAt) return saved;
-    await deps.releaseSession?.(saved.spawnToken);
+    if (saved.capacityReleased !== true || saved.capacityReleaseAppliedAt || !currentReport(saved)) return saved;
+    // dispatch.handle already released the assignment in its own serialized lane.
+    if (!saved.assignmentReported) await deps.releaseSession?.(saved.spawnToken);
     assertOpen();
-    return persist({ ...saved, capacityReleasePending: false, capacityReleaseAppliedAt: now().toISOString() });
+    const latest = messages.get(saved.id);
+    if (!currentReport(latest) || latest.capacityReleaseAppliedAt) return latest;
+    return persist({ ...latest, capacityReleasePending: false, capacityReleaseAppliedAt: now().toISOString() });
   }
-  const settledAssignmentCommand = () => false;
+  // Only a committed command for this exact plan, task and attempt can follow
+  // a replacement. Never re-address a generic old message by task name alone.
+  function bindReplacements() {
+    for (const row of messages.values()) {
+      if (row.reopenFromAttempt === undefined || row.reopenEffectsAppliedAt) continue;
+      const task = peerTask(row.targetPlanId, row.targetTaskId);
+      if (!task?.sessionId || task.state !== 'in_progress' || task.parentSessionId !== row.from
+          || task.reportAttempt !== row.targetAttempt || task.reopenCommandId !== row.id) continue;
+      const target = scopedProvenance(row, task.sessionId);
+      if (target?.dispatchId !== row.targetPlanId || target.taskId !== row.targetTaskId || target.parentSessionId !== row.from) continue;
+      // The dispatcher already committed this exact command. Recover its local
+      // effects even when the response was lost and the session did not change.
+      for (const id of row.resumes ?? []) {
+        const report = messages.get(id);
+        if (report && !report.resumedBy && report.from === row.to && report.to === row.from && sameScope(report, row)) {
+          persist({ ...report, resumedBy: row.id });
+        }
+      }
+      const rebound = persist({ ...row, ...(task.sessionId === row.to ? {} : { replacedSessionId: row.to, to: task.sessionId }),
+        downwardPending: false, resumeAppliedAt: row.resumeAppliedAt ?? now().toISOString() });
+      const request = messages.get(rebound.replyTo);
+      if (request && !request.resolvedBy && request.to === row.from && request.from === (rebound.replacedSessionId ?? row.to)
+          && sameScope(request, row) && (request.sourceAttempt ?? 0) === row.reopenFromAttempt) {
+        persist({ ...request, resolvedBy: row.id, processedAt: now().toISOString() });
+      }
+      const finding = findingFromMessage(rebound);
+      if (finding) deps.harvestFinding?.(scopeOf(rebound), finding);
+      persist({ ...rebound, reopenEffectsAppliedAt: now().toISOString() });
+    }
+  }
+  function settledAssignmentCommand(row) {
+    if (row.downwardPending || (row.resumes?.length && !row.resumeAppliedAt)) return true;
+    if (!isPeer(row) && row.kind === 'request' && row.sourcePlanId && row.sourceTaskId && row.senderParentId === row.to) {
+      const source = peerTask(row.sourcePlanId, row.sourceTaskId);
+      if (!source || source.reportAttempt !== (row.sourceAttempt ?? 0) || source.sessionId !== row.from) return true;
+    }
+    if (row.targetAttempt === undefined) return false;
+    if (!row.resumeAppliedAt) return true;
+    const task = peerTask(row.targetPlanId, row.targetTaskId);
+    return !task || task.sessionId !== row.to || task.reportAttempt !== row.targetAttempt || task.state !== 'in_progress';
+  };
   function hasOpenParentRequest(sessionId) {
     const session = deps.getSession(sessionId);
     const parentId = researchProvenanceOf(session)?.parentSessionId;
     return [...messages.values()].some(row =>
-      !isPeer(row) && row.from === sessionId && row.kind === 'request' && !row.resolvedBy
+      !isPeer(row) && row.from === sessionId && row.kind === 'request' && !row.resolvedBy && !settledAssignmentCommand(row)
       && (!parentId || row.to === parentId),
     );
   }
@@ -359,7 +427,7 @@ export function createResearchCommunicationService(deps) {
       }
     }
   }
-  async function allowDownwardMessage(verified, checked, kind, body = undefined, triggerReopen = false) {
+  async function allowDownwardMessage(verified, checked, kind, command) {
     const p = researchProvenanceOf(checked.parent);
     if (['request', 'reply', 'decision'].includes(kind) && p?.parentSessionId === verified.parent.id) {
       const childEnded = ENDED.has(checked.parent.status);
@@ -370,28 +438,90 @@ export function createResearchCommunicationService(deps) {
       const resuming = childEnded || assignmentNonActive || resultReleased;
       await deps.beforeResume?.({ parent: verified.parent, verified, child: checked.parent, childVerified: checked, kind, resuming });
       assertOpen();
-      if (triggerReopen && p.spawnToken) {
-        if (assignmentNonActive || (p.dispatchId && p.taskId && childEnded)) {
-          await deps.reopenAssignment?.({
-            spawnToken: p.spawnToken,
-            childSessionId: checked.parent.id,
-            reason: body?.summary,
-            verified,
-            fromCommunication: true,
+      if (command && p.spawnToken) {
+        if (command.reopenFromAttempt !== undefined) {
+          if (!deps.reopenAssignment) fail(503, 'dispatcher-unavailable');
+          const result = await deps.reopenAssignment({
+            spawnToken: p.spawnToken, childSessionId: checked.parent.id, commandId: command.id,
+            planId: command.targetPlanId, taskId: command.targetTaskId, expectedAttempt: command.reopenFromAttempt,
+            reason: command.summary, verified, fromCommunication: true,
           });
+          if (!result?.reopened) fail(409, 'reopen-not-applied');
           assertOpen();
-        } else if (childEnded && checked.parent.sessionFile && deps.resumeSession) {
-          await deps.activateSession?.(p.spawnToken, { allowExited: true, session: checked.parent });
-          assertOpen();
-          const resumed = await deps.resumeSession(checked.parent, { spawnToken: p.spawnToken });
-          if (!resumed || resumed.success === false) fail(502, 'resume-failed');
+        } else if (!p.dispatchId && childEnded && checked.parent.sessionFile && deps.resumeSession) {
+          const prior = deps.getSession(checked.parent.id);
+          if (!prior?.workerExit?.launchId || prior.workerExit.launchId !== prior.launchId || prior.live || prior.pid
+              || prior.sessionFile !== checked.parent.sessionFile || researchProvenanceOf(prior)?.spawnToken !== p.spawnToken) fail(409, 'resume-predecessor-unconfirmed');
+          if ([...messages.values()].some(m => m.to === prior.id && (m.directReleasePending || m.directLaunchId && !m.resumeAppliedAt && !m.directRefusedAt && !m.directConflictAt))) fail(409,'resume-outcome-unknown');
+          const launchId = randomUUID();
+          await deps.activateSession?.(p.spawnToken, { allowExited: true, session: prior });
+          try {
+            assertOpen();
+            persist({ ...command, directLaunchId: launchId, priorLaunchId: prior.launchId, directToken: p.spawnToken });
+          } catch (error) { await deps.releaseSession?.(p.spawnToken); throw error; }
+          const resumed = await deps.resumeSession(prior, { spawnToken: p.spawnToken, launchId });
+          if (resumed?.notStarted === true && resumed.success === false) {
+            const refused = persist({ ...messages.get(command.id), directRefusedAt: now().toISOString(), directNotStarted:true, directReleasePending:true });
+            await settleDirectRefusal(refused);
+            fail(502,'resume-failed');
+          }
+          if (resumed?.success !== true || !directRegistered(messages.get(command.id))) fail(409,'resume-outcome-unknown');
           assertOpen();
         }
       }
     }
   }
+  async function settleDirectRefusal(row) {
+    if (!row.directReleasePending) return row;
+    await deps.releaseSession?.(row.directToken);
+    return persist({...row,directReleasePending:false});
+  }
+  function directRegistered(row) {
+    const current = deps.getSession(row.to);
+    return !!row.directLaunchId && current?.launchId === row.directLaunchId && current.live === true
+      && current.nativeRegistrationConfirmed === true && !current.workerExit && researchProvenanceOf(current)?.spawnToken === row.directToken;
+  }
+  function finishDirectResume(row) {
+    if (row.directConflictAt) fail(409,'reply-conflict');
+    if (!row.directRegisteredAt && !directRegistered(row)) fail(409,'resume-outcome-unknown');
+    const request = row.replyTo && messages.get(row.replyTo);
+    if (row.replyTo && (!request || request.kind !== 'request' || !sameScope(row,request)
+        || request.to !== row.from || request.from !== row.to || (request.resolvedBy && request.resolvedBy !== row.id))) {
+      persist({...row,directConflictAt:now().toISOString()});
+      fail(409,'reply-conflict');
+    }
+    // Preserve registration before resolving anything. The worker may exit
+    // between the request write and the final reply write.
+    if (!row.directRegisteredAt) row = persist({...row,directRegisteredAt:now().toISOString()});
+    for (const id of row.resumes ?? []) {
+      const result = messages.get(id);
+      if (result && !result.resumedBy && result.spawnToken === row.directToken && sameScope(result,row)) persist({...result,resumedBy:row.id});
+    }
+    if (request && !request.resolvedBy) persist({...request,resolvedBy:row.id,processedAt:now().toISOString()});
+    const applied = persist({...row,downwardPending:false,resumeAppliedAt:now().toISOString()});
+    deps.harvestFinding?.(scopeOf(applied),findingFromMessage(applied));
+    return applied;
+  }
   async function deliver() {
     if (disposed) return;
+    for (const row of messages.values()) {
+      if (row.directReleasePending) {
+        try { await settleDirectRefusal(row); } catch { /* retry the same release, not a new launch */ }
+        continue;
+      }
+      if (!row.directLaunchId || !row.downwardPending || row.directRefusedAt || row.directConflictAt) continue;
+      try {
+        const current = deps.getSession(row.to);
+        if (row.directRegisteredAt || directRegistered(row)) {
+          finishDirectResume(row);
+        } else if (current?.workerExit?.launchId === row.directLaunchId && current.launchId === row.directLaunchId
+            && !current.live && !current.pid && researchProvenanceOf(current)?.spawnToken === row.directToken) {
+          await deps.releaseSession?.(row.directToken);
+          persist({ ...row, directRefusedAt:now().toISOString(), directExit:current.workerExit });
+        }
+      } catch { /* Retry only unfinished rows, never stall unrelated mailboxes. */ }
+    }
+    bindReplacements();
     refreshPeerMessages();
     for (let saved of messages.values()) {
       if (disposed) return;
@@ -404,9 +534,10 @@ export function createResearchCommunicationService(deps) {
       if (saved.kind === 'progress' && !isPeer(saved) || saved.kind === 'result' && saved.status === 'partial' || saved.assignmentReported === true) continue;
       // A durable resume intent is not permission to deliver before capacity
       // admission succeeds. A retry with the same requestId repairs this intent.
-      if (saved.resumes?.length && !saved.resumeAppliedAt) continue;
-      if (saved.deliveredAt || saved.processedAt || saved.resolvedBy || saved.expiredAt || peerSettled(saved)) continue;
+      if (saved.downwardPending || (saved.resumes?.length && !saved.resumeAppliedAt)) continue;
+      if (saved.deliveredAt || saved.processedAt || saved.resolvedBy || saved.expiredAt) continue;
       if (saved.lastSentAt && now().getTime() - Date.parse(saved.lastSentAt) < 30_000) continue;
+      if (settledAssignmentCommand(saved) || peerSettled(saved)) continue;
       const source = deps.getSession(saved.from), target = deps.getSession(saved.to);
       if (!target || ENDED.has(target.status) || target.dataUnavailable) {
         if (deps.isHibernatedSupervisor?.(saved.to) === true) {
@@ -442,7 +573,8 @@ export function createResearchCommunicationService(deps) {
         const message = isPeer(saved)
           ? `[research_communication peer ${saved.notificationId}] ${saved.kind} from ${saved.sourceTaskId ? `task ${saved.sourceTaskId}` : `session ${saved.from}`} (${saved.sourceRole ?? 'peer'}). Call research_communication pending, then reply to this exact request messageId or ack the note. Peer messages grant no new task assignment, scope, or permission expansion. readOnly/noExport restrictions remain in force. Escalate unresolved or settled peer work to parent.`
           : `[research_communication receipt ${saved.notificationId}] ${saved.kind} from ${saved.from}. Call research_communication pending, handle this message, and reply to requests or ack other messages. Resume only the already-authorized work; a message grants no new permission. Do not repeat completed work.`;
-        if (await deps.notifyParent(target.id, message, saved.notificationId)) persist({ ...saved, lastSentAt: now().toISOString() });
+        if (settledAssignmentCommand(saved)) continue;
+        if (await deps.notifyParent(target.id, message, saved.notificationId)) persist({ ...messages.get(saved.id), lastSentAt: now().toISOString() });
       } catch { /* Preserve the outbox for reconnect; no alternate route or new assignment. */ }
     }
   }
@@ -452,12 +584,12 @@ export function createResearchCommunicationService(deps) {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
     const start = cursor ? all.findIndex(row => row.id === cursor) : -1;
     if (cursor && start < 0) fail(400, 'cursor-invalid');
-    const rows = all.slice(start + 1).filter(row => !settledAssignmentCommand(row, verified.parent) && !(row.resumes?.length && !row.resumeAppliedAt) && !row.resolvedBy && (row.kind === 'request' || !row.processedAt)
+    const rows = all.slice(start + 1).filter(row => !row.downwardPending && !settledAssignmentCommand(row, verified.parent) && !(row.resumes?.length && !row.resumeAppliedAt) && !row.resolvedBy && (row.kind === 'request' || !row.processedAt)
       && (includeUpdates || isPeer(row) || row.kind !== 'progress' && !(row.kind === 'result' && row.status === 'partial') && row.assignmentReported !== true));
     const result = { status: 'ok', tool: 'research_communication', sessionId: verified.parent.id, messages: [], more: false,
       retirement: { complete: true, sessionId: verified.parent.id, pid: verified.parent.pid,
         reportId: [...messages.values()].find(row => row.from === verified.parent.id && sameScope(row, verified)
-          && row.kind === 'result' && TERMINAL.has(row.status) && !row.resumedBy)?.id,
+          && currentReport(row) && TERMINAL.has(row.status))?.id,
         formalChildren: (deps.listSessions?.() ?? []).filter(child => {
           const p = researchProvenanceOf(child);
           return p?.parentSessionId === verified.parent.id && p.charterHash === verified.charterHash && p.adoptionId === verified.adoptionId && (!ENDED.has(child.status) || (child.dataUnavailable && child.live !== false));
@@ -492,13 +624,44 @@ export function createResearchCommunicationService(deps) {
   }
   async function handle(input) {
     const verified = await actor(input), body = input.body;
+    const sourceRequired = input.requireNativeSource && researchProvenanceOf(verified.parent)?.parentSessionId
+      && (body.action === 'report' || body.action === 'ack' || body.kind === 'request');
+    const checkSource = () => {
+      if (!sourceRequired) return;
+      const source = input.nativeSource, current = deps.getSession(verified.parent.id);
+      if (!source?.launchId || source.sessionId !== verified.parent.id || source.launchId !== verified.parent.launchId
+          || current?.launchId !== source.launchId || current.pid !== source.pid || !current.live
+          || current.nativeRegistrationConfirmed !== true) fail(409,'source-mismatch');
+    };
+    checkSource();
     const allowed = new Set(['sessionId', 'action', 'requestId', 'to', 'kind', 'summary', 'evidence', 'messageId', 'status', 'cursor',
-      'intent', 'crossPlan', 'limit', 'title', 'category', 'tags', 'disputes', 'supersedes']);
+      'intent', 'crossPlan', 'limit', 'title', 'category', 'tags', 'disputes', 'supersedes', 'evidenceManifestDigest', 'evidenceCheckedAt', 'missingEvidence', 'reportAttempt', 'originKind', 'originScope', 'sinceVersion']);
     if (Object.keys(body).some(key => !allowed.has(key))) fail(400, 'unknown-field');
     if (body.action === 'blackboard') {
       if (body.limit !== undefined && (!Number.isSafeInteger(body.limit) || body.limit < 1 || body.limit > 50)) fail(400, 'limit-invalid');
+      if (body.sinceVersion !== undefined && (!Number.isSafeInteger(body.sinceVersion) || body.sinceVersion < 0)) fail(400, 'limit-invalid');
       if (!deps.blackboard) fail(503, 'blackboard-unavailable');
-      return { status: 'ok', ...deps.blackboard.snapshot(verified, body.limit, INBOX_BYTES - 128) };
+      if (body.sinceVersion !== undefined && typeof deps.blackboard.checkChanges === 'function') {
+        const delta = deps.blackboard.checkChanges(verified, body.sinceVersion, { limit: body.limit });
+        if (delta.status === 'read_failed') {
+          return { status: 'ok', blackboardStatus: 'read_failed', ...delta };
+        }
+        return { status: 'ok', blackboardStatus: delta.empty ? 'empty' : 'ok', ...delta };
+      }
+      try {
+        const snap = deps.blackboard.snapshot(verified, body.limit, INBOX_BYTES - 128);
+        return { status: 'ok', blackboardStatus: snap.counts.total === 0 ? 'empty' : 'ok', ...snap };
+      } catch (err) {
+        return {
+          status: 'ok',
+          blackboardStatus: 'read_failed',
+          error: err?.code ?? err?.message ?? 'research-blackboard-read-failed',
+          entries: [],
+          version: null,
+          versionHash: null,
+          hint: 'Blackboard read failed; do not assume no entries exist.',
+        };
+      }
     }
     const p = researchProvenanceOf(verified.parent);
     if (body.action === 'publish_finding') {
@@ -507,12 +670,14 @@ export function createResearchCommunicationService(deps) {
       const result = { status: 'ok', entry };
       return Buffer.byteLength(JSON.stringify(result)) < INBOX_BYTES - 128 ? result : { status: 'ok', entry: { ...entry, evidence: [] } };
     }
+    bindReplacements();
     refreshPeerMessages();
     if (['pending', 'status'].includes(body.action)) return inbox(verified, body.cursor, body.action === 'status');
     if (body.action === 'ack') {
       const saved = messages.get(body.messageId);
       if (!saved || !receivedBy(saved, verified) || !sameScope(saved, verified)) fail(404, 'message-not-found');
-      persist({ ...saved, processedAt: saved.processedAt ?? now().toISOString() });
+      if (!saved.processedAt) persist({ ...saved, processedAt: now().toISOString(),
+        ...(sourceRequired ? {ackSource:structuredClone(input.nativeSource)} : {}) });
       return { status: 'ok', tool: 'research_communication', acknowledged: saved.id, replyRequired: saved.kind === 'request' && !saved.resolvedBy && !peerSettled(saved) };
     }
     if (!['send', 'reply', 'report'].includes(body.action) || !ID.test(body.requestId ?? '') || !text(body.summary, 16000)) fail(400, 'message-invalid');
@@ -521,10 +686,13 @@ export function createResearchCommunicationService(deps) {
     const evidence = body.evidence ?? [];
     if (!Array.isArray(evidence) || evidence.length > 16 || evidence.some(file => !text(file, 1024)
         || path.isAbsolute(file) || file.startsWith('\\') || file.split(/[\\/]/).includes('..'))) fail(400, 'evidence-invalid');
+    const id = 'message-' + hash(JSON.stringify([scopeOf(verified), verified.parent.id, body.requestId])).slice(0, 48);
+    let existing = messages.get(id);
     let original;
     if (body.action === 'reply') {
       original = messages.get(body.messageId);
-      if (!original || original.kind !== 'request' || !receivedBy(original, verified) || !sameScope(original, verified)) fail(404, 'request-not-found');
+      const replay = existing?.replyTo === body.messageId && existing?.reopenFromAttempt !== undefined && original?.to === verified.parent.id;
+      if (!original || original.kind !== 'request' || (!replay && !receivedBy(original, verified)) || !sameScope(original, verified)) fail(404, 'request-not-found');
     }
     if (['peers', 'all-peers'].includes(body.to) && body.action === 'reply') fail(403, 'relationship-invalid');
     if (body.action === 'report' && (!p?.parentSessionId || !ID.test(p.spawnToken ?? ''))) fail(400, 'parent-required');
@@ -536,6 +704,16 @@ export function createResearchCommunicationService(deps) {
     const target = original?.from ?? (body.to && body.to !== 'parent' ? body.to : p?.parentSessionId);
     if (!target) fail(400, 'parent-required');
     if (typeof target !== 'string' || !/^[A-Za-z0-9_-]{1,128}(?::[A-Za-z0-9_-]{1,128})?$/.test(target)) fail(400, 'recipient-invalid');
+    const fingerprint = hash(JSON.stringify([scopeOf(verified), verified.parent.id, target, kind, body.summary, evidence, body.status ?? null, original?.id ?? null,
+      ...(body.reportAttempt ? [body.reportAttempt] : []), ...(body.intent ? [body.intent] : [])]));
+    const committed = existing?.reopenFromAttempt !== undefined && peerTask(existing.targetPlanId, existing.targetTaskId);
+    if (existing?.replacedSessionId || (committed && committed.reopenCommandId === id && committed.reportAttempt === existing.targetAttempt
+        && committed.parentSessionId === verified.parent.id && (!committed.sessionId || committed.sessionId !== target))) {
+      if (existing.fingerprint !== fingerprint || (existing.replacedSessionId ?? existing.to) !== target) fail(409, 'request-conflict');
+      if (original?.resolvedBy && original.resolvedBy !== id) fail(409, 'reply-conflict');
+      await deliver();
+      return { status: 'ok', tool: 'research_communication', message: projection(messages.get(id)), persisted: true };
+    }
     const targetSession = deps.getSession(target) ?? (deps.history?.() ?? []).find(row => row.id === target), targetProvenance = researchProvenanceOf(targetSession);
     const parentAddressed = !original && (body.to === undefined || body.to === 'parent');
     const sender = body.action === 'report' ? null : deps.getPeerContext?.(verified.parent.id, verified);
@@ -547,6 +725,7 @@ export function createResearchCommunicationService(deps) {
       if (peer || isPeer(original) || !directEdge) {
         if (!peer && original && peerSettled(original)) fail(409, 'peer-settled');
         const recipient = await peerReceiver(input, verified, context, peer);
+        checkSource();
         const saved = savePeer(input, verified, context, recipient, kind, evidence, original);
         deps.harvestFinding?.(verified, findingFromMessage(saved));
         await deliver();
@@ -560,55 +739,111 @@ export function createResearchCommunicationService(deps) {
     if (body.action === 'report' && body.status === 'blocked' && hasOpenParentRequest(verified.parent.id)) fail(409, 'awaiting-parent-reply');
     const resumes = ['request', 'reply', 'decision'].includes(kind) && researchProvenanceOf(checked.parent)?.parentSessionId === verified.parent.id
       ? [...messages.values()].filter(row => row.from === target && row.kind === 'result' && !row.resumedBy).map(row => row.id) : [];
-    await allowDownwardMessage(verified, checked, kind, body, true);
-    const fingerprint = hash(JSON.stringify([scopeOf(verified), verified.parent.id, target, kind, body.summary, evidence, body.status ?? null, original?.id ?? null,
-      ...(body.intent ? [body.intent] : [])]));
-    const id = 'message-' + hash(JSON.stringify([scopeOf(verified), verified.parent.id, body.requestId])).slice(0, 48);
-    let existing = messages.get(id);
     if (existing && existing.fingerprint !== fingerprint) fail(409, 'request-conflict');
     if (original?.resolvedBy && original.resolvedBy !== id) fail(409, 'reply-conflict');
+    if (original && [...messages.values()].some(m => m.id !== id && m.replyTo === original.id && m.directLaunchId
+        && m.downwardPending && !m.directRefusedAt && !m.directConflictAt)) fail(409,'reply-conflict');
+    const targetRef = researchProvenanceOf(checked.parent);
+    const downward = ['request', 'reply', 'decision'].includes(kind) && targetRef?.parentSessionId === verified.parent.id;
+    let fence = {};
+    if (kind === 'request' && target === p?.parentSessionId && p.dispatchId && p.taskId) {
+      const source = peerTask(p.dispatchId, p.taskId);
+      if (source?.state !== 'in_progress' || source.sessionId !== verified.parent.id || !Number.isSafeInteger(source.reportAttempt)
+          || (body.reportAttempt === undefined ? 0 : body.reportAttempt) !== source.reportAttempt
+          || (existing && (existing.sourceAttempt ?? 0) !== source.reportAttempt)) fail(409, 'request-attempt-mismatch');
+      fence.sourceAttempt = source.reportAttempt;
+    }
+    if (downward && !existing && targetRef.dispatchId && targetRef.taskId) {
+      const task = peerTask(targetRef.dispatchId, targetRef.taskId);
+      if (!task || !Number.isSafeInteger(task.reportAttempt) || (task.sessionId && task.sessionId !== target)) fail(409, 'reopen-target-unavailable');
+      if (original && original.sourcePlanId && (original.sourceAttempt ?? 0) !== task.reportAttempt) fail(409, 'request-attempt-mismatch');
+      const inactive = TERMINAL.has(task.rawStatus) || task.rawStatus === 'recovery-required';
+      fence = inactive ? { reopenFromAttempt: task.reportAttempt, targetAttempt: task.reportAttempt + 1 } : { targetAttempt: task.reportAttempt };
+    }
     if (kind === 'result' && !existing) {
-      const terminal = [...messages.values()].find(row => row.kind === 'result' && row.spawnToken === p.spawnToken && TERMINAL.has(row.status) && !row.resumedBy);
+      const terminal = [...messages.values()].find(row => currentReport(row) && row.spawnToken === p.spawnToken && TERMINAL.has(row.status));
       if (terminal && terminal.fingerprint !== fingerprint) fail(409, 'terminal-report-conflict');
       existing ??= terminal;
     }
-    const assignmentReported = body.action === 'report' && p?.dispatchId && p?.taskId && TERMINAL.has(body.status);
-    if (!existing && body.action === 'report' && body.status === 'completed' && childrenPending(verified, assignmentReported)) fail(409, 'children-pending');
+    const assignmentReport = body.action === 'report' && p?.dispatchId && p?.taskId;
+    const reportAttempt = body.reportAttempt === undefined ? 0 : body.reportAttempt;
+    if (assignmentReport && body.status === 'partial') {
+      const targetTask = deps.getPeerTask?.({ planId: p.dispatchId, taskId: p.taskId });
+      if (!targetTask || targetTask.state !== 'in_progress' || targetTask.sessionId !== verified.parent.id || targetTask.reportAttempt !== reportAttempt) {
+        fail(409, 'research-dispatch-report-attempt-mismatch');
+      }
+    }
+    const assignmentReported = assignmentReport && TERMINAL.has(body.status);
+    const completing = !existing && body.action === 'report' && body.status === 'completed';
+    if (completing && assignmentReported && childrenPending(verified, true)) fail(409, 'children-pending');
     if (assignmentReported) {
       if (!deps.reportAssignment) fail(503, 'dispatcher-unavailable');
-      await deps.reportAssignment({ ...input, body: { sessionId: verified.parent.id, action: 'report', status: body.status, summary: body.summary, evidence } });
+      await deps.reportAssignment({ ...input, body: {
+        sessionId: verified.parent.id, action: 'report', status: body.status, summary: body.summary, evidence,
+        ...(body.reportAttempt !== undefined ? { reportAttempt: body.reportAttempt } : {}),
+        ...(body.evidenceManifestDigest !== undefined ? { evidenceManifestDigest: body.evidenceManifestDigest } : {}),
+        ...(body.evidenceCheckedAt !== undefined ? { evidenceCheckedAt: body.evidenceCheckedAt } : {}),
+        ...(body.missingEvidence !== undefined ? { missingEvidence: body.missingEvidence } : {}),
+      } });
       assertOpen();
     }
-    const releasesCapacity = kind === 'result' && TERMINAL.has(body.status) && !childrenRunning(verified);
-    let saved = existing ?? persist({ schema: SCHEMA, id, ...scopeOf(verified), from: verified.parent.id, to: target, senderParentId: p?.parentSessionId,
+    const saveMessage = resolved => {
+      assertOpen(); checkSource();
+      if (completing && !assignmentReported && childrenPending(verified, false, resolved)) fail(409, 'children-pending');
+      const releasesCapacity = kind === 'result' && TERMINAL.has(body.status) && !childrenRunning(verified);
+      return persist({ schema: SCHEMA, id, ...scopeOf(verified), from: verified.parent.id, to: target, senderParentId: p?.parentSessionId,
       kind, summary: body.summary, evidence, ...(body.status ? { status: body.status } : {}),
       ...(body.intent ? { intent: body.intent } : {}),
       sourceRole: p?.role ?? 'main', targetRole: researchProvenanceOf(checked.parent)?.role ?? 'main',
       sourcePlanId: p?.dispatchId, sourceTaskId: p?.taskId,
       targetPlanId: researchProvenanceOf(checked.parent)?.dispatchId, targetTaskId: researchProvenanceOf(checked.parent)?.taskId,
+      ...(sourceRequired ? {nativeSource:structuredClone(input.nativeSource)} : {}),
       ...(assignmentReported ? { assignmentReported: true } : {}),
+      ...(assignmentReport ? { reportAttempt } : {}),
       ...(original ? { replyTo: original.id } : {}), ...(kind === 'result' ? { spawnToken: p.spawnToken, capacityReleased: releasesCapacity, ...(releasesCapacity ? { capacityReleasePending: true } : {}) } : {}),
+      ...fence, ...(downward ? { downwardPending: true } : {}),
       ...(resumes.length ? { resumes } : {}),
       fingerprint, notificationId: 'research-message-' + id, createdAt: now().toISOString() });
+    };
+    let saved = existing ?? (completing && !assignmentReported
+      ? (deps.commitWithChildren ? await deps.commitWithChildren(verified, saveMessage) : saveMessage(await deps.childrenResolved?.(verified)))
+      : saveMessage());
     if (assignmentReported && saved.assignmentReported !== true) saved = persist({ ...saved, assignmentReported: true });
-    deps.harvestFinding?.(verified, findingFromMessage(saved));
-    if (saved.resumes?.length && !saved.resumeAppliedAt) {
-      const token = researchProvenanceOf(checked.parent)?.spawnToken;
-      if (token && saved.resumes.some(reportId => messages.get(reportId)?.capacityReleased === true)) {
+    if (saved.downwardPending && saved.directNotStarted) {
+      // Only a positively refused launch may be retried under the same command.
+      saved = await settleDirectRefusal(saved);
+      const prior = deps.getSession(saved.to);
+      if (prior?.workerExit?.launchId !== saved.priorLaunchId || prior.launchId !== saved.priorLaunchId
+          || prior.live || prior.pid || researchProvenanceOf(prior)?.spawnToken !== saved.directToken) fail(409,'resume-predecessor-unconfirmed');
+      saved = persist({...saved, refusedLaunchId:saved.directLaunchId, directLaunchId:undefined, directRefusedAt:undefined, directNotStarted:undefined});
+    }
+    if (saved.downwardPending && !saved.directLaunchId) {
+      await allowDownwardMessage(verified, checked, kind, saved);
+      saved = messages.get(saved.id);
+      assertOpen();
+    }
+    if (saved.downwardPending && saved.directLaunchId) saved = finishDirectResume(saved);
+    if ((saved.downwardPending || saved.resumes?.length) && !saved.resumeAppliedAt) {
+      const token = targetRef?.spawnToken;
+      if (token && !saved.directLaunchId && saved.targetAttempt === undefined && saved.resumes?.some(reportId => messages.get(reportId)?.capacityReleased === true)) {
         await deps.activateSession?.(token, { allowExited: ENDED.has(checked.parent.status), session: checked.parent });
       }
       assertOpen();
-      for (const reportId of saved.resumes) {
+      for (const reportId of saved.resumes ?? []) {
         const record = messages.get(reportId);
         if (record && !record.resumedBy) persist({ ...record, resumedBy: saved.id });
       }
-      saved = persist({ ...messages.get(saved.id), resumeAppliedAt: now().toISOString() });
+      saved = persist({ ...messages.get(saved.id), downwardPending: false, resumeAppliedAt: now().toISOString() });
     }
-    if (original && !original.resolvedBy) persist({ ...original, resolvedBy: id, processedAt: now().toISOString() });
+    bindReplacements();
+    saved = messages.get(saved.id);
+    if (!saved.directLaunchId && saved.reopenFromAttempt === undefined && !settledAssignmentCommand(saved)) deps.harvestFinding?.(verified, findingFromMessage(saved));
+    if (original && !messages.get(original.id)?.resolvedBy && !settledAssignmentCommand(saved)) persist({ ...original, resolvedBy: id, processedAt: now().toISOString() });
     saved = await settleResultRelease(saved);
     await deliver();
     return { status: 'ok', tool: 'research_communication', message: projection(messages.get(saved.id)), persisted: true,
       ...(kind === 'result' ? { reportReceipt: { id: saved.id, sessionId: saved.from, parentSessionId: saved.to,
+        ...(saved.reportAttempt !== undefined ? { reportAttempt: saved.reportAttempt } : {}),
         adoptionId: saved.adoptionId, charterHash: saved.charterHash, status: saved.status, persisted: true } } : {}) };
   }
   return {
@@ -624,13 +859,13 @@ export function createResearchCommunicationService(deps) {
     }),
     acknowledgeReceipt: (sessionId, promptId) => serial(async () => {
       const saved = [...messages.values()].find(row => row.to === sessionId && (!isPeer(row) || row.boundAt) && row.notificationId === promptId);
-      if (saved && !saved.deliveredAt) persist({ ...saved, deliveredAt: now().toISOString() });
+      if (saved && !settledAssignmentCommand(saved) && !saved.deliveredAt) persist({ ...saved, deliveredAt: now().toISOString() });
     }),
-    isCompleted: token => [...messages.values()].some(row => row.kind === 'result' && row.spawnToken === token && row.capacityReleased === true && row.capacityReleasePending !== true && !row.resumedBy),
+    isCompleted: token => [...messages.values()].some(row => currentReport(row) && row.spawnToken === token && row.capacityReleased === true && row.capacityReleasePending !== true),
     completedAt: token => {
       let latest = null;
       for (const row of messages.values()) {
-        if (row.kind !== 'result' || row.spawnToken !== token || row.capacityReleased !== true || row.capacityReleasePending === true || row.resumedBy) continue;
+        if (!currentReport(row) || row.spawnToken !== token || row.capacityReleased !== true || row.capacityReleasePending === true) continue;
         const ts = Date.parse(row.capacityReleaseAppliedAt ?? row.createdAt ?? '');
         if (Number.isFinite(ts) && (latest === null || ts > latest)) latest = ts;
       }
@@ -639,7 +874,12 @@ export function createResearchCommunicationService(deps) {
     hasOpenRequests: sessionId => [...messages.values()].some(row => row.kind === 'request' && !row.resolvedBy && !row.expiredAt && !peerSettled(row) && (row.from === sessionId || row.to === sessionId) && !settledAssignmentCommand(row, deps.getSession(row.to))),
     hasOpenParentRequest,
     clearTerminalReport: (spawnToken, reopenedById) => clearTerminalReport(spawnToken, reopenedById),
-    listFindings: scope => [...messages.values()].filter(row => sameScope(row, scope)).map(row => {
+    listFindings: scope => [...messages.values()].filter(row => {
+      if (!sameScope(row, scope) || typeof row.summary !== 'string' || !row.summary.trim() || !row.createdAt) return false;
+      const report = row.kind === 'result' && TERMINAL.has(row.status) && !row.assignmentReported;
+      if (!report && row.kind !== 'decision' && row.intent !== 'conclusion') return false;
+      return !settledAssignmentCommand(row);
+    }).map(row => {
       const p = scopedProvenance(row, row.from);
       return findingFromMessage({ ...row, sourceRole: row.sourceRole ?? p?.role, sourcePlanId: isPeer(row) ? sourceEndpoint(row).planId : row.sourcePlanId ?? p?.dispatchId,
         sourceTaskId: row.sourceTaskId ?? p?.taskId });

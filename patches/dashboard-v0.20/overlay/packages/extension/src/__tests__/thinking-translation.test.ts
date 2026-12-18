@@ -29,7 +29,7 @@ function busFixture() {
   };
 }
 
-function nativeFixture(options: { stream?: (model: unknown, context: unknown, options: { signal: AbortSignal }) => AsyncIterable<unknown>; authBaseUrl?: string } = {}) {
+function nativeFixture(options: { stream?: (model: unknown, context: unknown, options: { signal: AbortSignal; sessionId?: string; onPayload?: (payload: unknown) => unknown }) => AsyncIterable<unknown>; authBaseUrl?: string; extraModels?: any[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "native-translation-test-")); roots.push(dir);
   vi.stubEnv("PI_CODING_AGENT_DIR", dir);
   const code = transformSync(readFileSync(nativePath, "utf8"), { loader: "ts", format: "cjs", target: "node20" }).code;
@@ -57,8 +57,8 @@ function nativeFixture(options: { stream?: (model: unknown, context: unknown, op
     cwd: dir,
     sessionManager: { getSessionId: () => "session-one" },
     modelRegistry: {
-      find: vi.fn((provider: string, id: string) => provider === model.provider && id === model.id ? model : undefined),
-      getAvailable: () => [model],
+      find: vi.fn((provider: string, id: string) => [model, ...(options.extraModels ?? [])].find((item) => item.provider === provider && item.id === id)),
+      getAvailable: () => [model, ...(options.extraModels ?? [])],
       getApiKeyAndHeaders: vi.fn(async () => ({ ok: true, baseUrl: options.authBaseUrl })),
       stream: vi.fn(options.stream ?? (async function* () { yield { type: "text_delta", delta: "我会保留不确定性，不编造研究结论。" }; yield { type: "done" }; })),
     },
@@ -73,18 +73,47 @@ function nativeFixture(options: { stream?: (model: unknown, context: unknown, op
 }
 
 describe("pinned native translator compatibility", () => {
-  it("uses current registry.stream and exports nothing before separate user authorization", async () => {
+  it("uses current registry.stream, defaults to DeepSeek OC model, and ignores project config overrides", async () => {
     const f = nativeFixture();
     writeFileSync(join(f.dir, "thinking-translator.json"), JSON.stringify({ enabled: true, consent: true, translatorModel: model, contentTypes: ["thinking", "text"] }));
     await f.emit("session_start"); await f.thinking();
     expect(f.ctx.modelRegistry.getApiKeyAndHeaders).not.toHaveBeenCalled();
     expect(f.ctx.modelRegistry.stream).not.toHaveBeenCalled();
     expect(f.published.some((frame) => frame.kind === "snapshot")).toBe(false);
-    expect(f.testing.DEFAULT_CONFIG.enabled).toBe(false);
+    expect(f.testing.DEFAULT_CONFIG.enabled).toBe(true);
+    expect(f.testing.DEFAULT_CONFIG.translatorModel).toEqual(frames.DEFAULT_TRANSLATION_MODEL);
     expect(f.testing.getProjectConfigPath(f.dir)).toBeUndefined();
     await f.command.handler("enable", f.ctx);
     expect(f.ctx.ui.confirm).toHaveBeenCalled();
     expect(auth.readTranslationAuthorization("session-one", f.dir)).toBeNull();
+  });
+  it("translates by default using worker DeepSeek without reasoning mode, passes sessionId, and persists disable revocation", async () => {
+    const deepseek = {
+      provider: frames.DEFAULT_TRANSLATION_MODEL.provider,
+      id: frames.DEFAULT_TRANSLATION_MODEL.id,
+      api: "openai-completions",
+      baseUrl: "https://cliproxy.invalid/v1",
+      reasoning: true,
+      compat: { thinkingFormat: "deepseek", thinkingLevelMap: { off: null, low: "low" } },
+    };
+    const f = nativeFixture({ extraModels: [deepseek] });
+    await f.emit("session_start");
+    expect(f.published.some((frame) => frame.kind === "status" && frame.state === "ready")).toBe(true);
+    await f.thinking();
+    await vi.waitFor(() => expect(f.published.some((frame) => frame.kind === "snapshot")).toBe(true));
+    expect(f.ctx.modelRegistry.stream).toHaveBeenCalledTimes(1);
+    const [actualModel, context, streamOptions] = f.ctx.modelRegistry.stream.mock.calls[0];
+    expect(actualModel).toEqual(deepseek);
+    expect(context).not.toHaveProperty("tools");
+    expect(streamOptions.sessionId).toBe("session-one");
+    expect(typeof streamOptions.onPayload).toBe("function");
+    expect(streamOptions.onPayload({ model: deepseek.id, messages: [] })).toMatchObject({ thinking: { type: "disabled" } });
+
+    await f.command.handler("disable", f.ctx);
+    expect(auth.readTranslationPolicy("session-one", f.dir).kind).toBe("revoked");
+    await f.thinking();
+    await new Promise((done) => setTimeout(done, 50));
+    expect(f.ctx.modelRegistry.stream).toHaveBeenCalledTimes(1);
   });
   it("hides native anthropic and role aliases while preserving proxied physical choices without implicit authorization", async () => {
     const f = nativeFixture();
@@ -190,10 +219,27 @@ describe("pinned native translator compatibility", () => {
     expect(f.published.slice(before).some((event) => event.kind === "snapshot")).toBe(false);
     expect(f.published.at(-1)?.kind).toBe("clear");
   });
-  it("reconnect/status requests clear rather than replaying an old translation", async () => {
+  it("translates short completed intermediate paragraphs during thinking_delta without dropping them before thinking_end", async () => {
+    const f = nativeFixture(); f.authorize(); await f.emit("session_start"); await f.emit("turn_start", { turnIndex: 3 });
+    await f.emit("message_update", {
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        contentIndex: 0,
+        delta: "Check config.\n\nFirst inspect the auth file in detail.\n\nNext ",
+      },
+    });
+    await vi.waitFor(() => expect(f.ctx.modelRegistry.stream).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(f.published.some((frame) => frame.kind === "snapshot")).toBe(true));
+    const snapshot = f.published.find((frame) => frame.kind === "snapshot") as Extract<frames.ThinkingTranslationFrame, { kind: "snapshot" }>;
+    expect(snapshot.blocks[0]?.original).toBe("Check config.\n\nFirst inspect the auth file in detail.");
+  });
+  it("reconnect/status requests re-emit status without replaying old snapshots and clear when invalidating", async () => {
     const f = nativeFixture(); f.authorize(); await f.emit("session_start"); await f.thinking();
     await vi.waitFor(() => expect(f.published.some((frame) => frame.kind === "snapshot")).toBe(true));
     const calls = f.ctx.modelRegistry.stream.mock.calls.length;
+    const beforeNonInvalidating = f.published.length;
+    f.events.emit("thinking-translator:status-request", { sessionId: "session-one", invalidate: false });
+    expect(f.published.slice(beforeNonInvalidating)).toEqual([expect.objectContaining({ kind: "status", state: "ready" })]);
     f.events.emit("thinking-translator:status-request", { sessionId: "session-one" });
     expect(f.published.at(-1)?.kind).toBe("status");
     expect(f.published.at(-2)?.kind).toBe("clear");

@@ -2,8 +2,8 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sym
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { authorizationPath, readTranslationAuthorization, readTranslationRevision, translationModelFingerprint, writeTranslationAuthorization, writeTranslationRevocation } from "../thinking-translation-auth.js";
-import { isThinkingTranslationFrame } from "../thinking-translation.js";
+import { authorizationPath, readTranslationAuthorization, readTranslationPolicy, readTranslationRevision, translationModelFingerprint, writeTranslationAuthorization, writeTranslationRevocation } from "../thinking-translation-auth.js";
+import { isThinkingTranslationFrame, replaceThinkingWithTranslations, splitThinkingSections } from "../thinking-translation.js";
 
 const roots: string[] = [];
 const root = () => { const p = mkdtempSync(join(tmpdir(), "thinking-auth-test-")); roots.push(p); return p; };
@@ -60,6 +60,19 @@ describe("trusted translation authorization", () => {
     writeTranslationRevocation("session-one", owner, agentDir);
     expect(() => writeTranslationAuthorization(grant, agentDir, enabled)).toThrow("authorization changed");
     expect(readTranslationAuthorization("session-one", agentDir)?.enabled).toBe(false);
+    expect(readTranslationPolicy("session-one", agentDir).kind).toBe("revoked");
+  });
+  it("distinguishes absent default, bare revocation tombstones, explicit grants and invalid files", () => {
+    const agentDir = root();
+    expect(readTranslationPolicy("session-one", agentDir)).toEqual({ kind: "absent" });
+    writeTranslationRevocation("session-one", owner, agentDir);
+    expect(readTranslationAuthorization("session-one", agentDir)).toBeNull();
+    expect(readTranslationPolicy("session-one", agentDir)).toMatchObject({ kind: "revoked", revocation: { sessionId: "session-one", enabled: false, owner } });
+    writeTranslationAuthorization(grant, agentDir, readTranslationRevision("session-one", agentDir));
+    expect(readTranslationPolicy("session-one", agentDir)).toMatchObject({ kind: "grant", grant: { enabled: true, model: grant.model } });
+    const file = authorizationPath("session-one", agentDir);
+    chmodSync(file, 0o644);
+    expect(readTranslationPolicy("session-one", agentDir)).toEqual({ kind: "invalid" });
   });
   it("binds provider/id, endpoint, API and headers without exposing values", () => {
     const a = translationModelFingerprint(model);
@@ -80,5 +93,22 @@ describe("transient translation frame boundary", () => {
     for (const patch of [{ sequence: -1 }, { generation: Number.NaN }, { sessionId: "" }, { blocks: Array(65).fill(frame.blocks[0]) }, { blocks: [{ ...frame.blocks[0], translation: "x".repeat(25_000) }] }, { kind: "event_forward" }]) {
       expect(isThinkingTranslationFrame({ ...frame, ...patch })).toBe(false);
     }
+  });
+  it("splits thinking sections consistently and replaces full or partial blocks cleanly", () => {
+    const text = "Analyzing bug\r\n\r\nFirst check config files.\r\n\r\nThen inspect routes and still streaming";
+    const sections = splitThinkingSections(text);
+    expect(sections).toEqual([
+      "Analyzing bug\n\nFirst check config files.",
+      "Then inspect routes and still streaming",
+    ]);
+    const map = new Map([[sections[0]!, "分析问题\n\n先检查配置文件。"]]);
+    expect(replaceThinkingWithTranslations(text, map)).toBe(
+      "分析问题\n\n先检查配置文件。\n\nThen inspect routes and still streaming",
+    );
+    const fullMap = new Map([[text.replace(/\r\n/g, "\n"), "整块译文。"]]);
+    expect(replaceThinkingWithTranslations(text, fullMap)).toBe("整块译文。");
+    const longOriginal = "x".repeat(6500);
+    const longMap = new Map([[longOriginal.slice(0, 6000), "超长段落译文。"]]);
+    expect(replaceThinkingWithTranslations(longOriginal, longMap)).toBe("超长段落译文。");
   });
 });

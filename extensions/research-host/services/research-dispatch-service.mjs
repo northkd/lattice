@@ -2,7 +2,7 @@
  * executor owns process creation, dependencies, authenticated receipts and recovery. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ResearchSessionError, RESEARCH_SESSION_LIMITS, RESEARCH_SESSION_STAGES, researchProvenanceOf, isPersistentSupervisorProvenance, validateResearchTasks, readResearchSchedulingPolicy, researchParentConcurrency } from './research-session-service.mjs';
 import { findingFromReport } from './research-blackboard-service.mjs';
 
@@ -109,7 +109,8 @@ export function createResearchDispatchService(deps) {
   };
   const startedAt = now().getTime();
   const graceMs = deps.registrationGraceMs ?? RESEARCH_DISPATCH_LIMITS.registrationGraceMs;
-  const isRecoveringSession = session => session?.dataUnavailable === true && ENDED.has(session.status) && session?.live !== false;
+  const isRecoveringSession = session => !session?.workerExit && (session?.nativeLivenessUnknown === true
+    || (session?.dataUnavailable === true && ENDED.has(session.status) && session?.live !== false));
   let tail = Promise.resolve(), disposed = false;
   const assertOpen = () => { if (disposed) fail(503, 'research-dispatch-service-closed'); };
   const serial = fn => { const result = tail.then(fn); tail = result.catch(() => {}); return result; };
@@ -126,6 +127,27 @@ export function createResearchDispatchService(deps) {
     return saved;
   };
   const ownerPrincipal = session => deps.principalForSession ? deps.principalForSession(session) : session?.principalOwner ?? null;
+  function childrenResolved(verified, policy = null) {
+    const own = [...plans.values()].filter(plan => plan.kind === 'plan' && plan.parentSessionId === verified.parent.id && scopeMatches(plan, verified));
+    const p = researchProvenanceOf(verified.parent);
+    if (p?.tasks?.length) {
+      if (!p.spawnToken) return false;
+      const source = 'assignment-' + hash(p.spawnToken).slice(0, 40);
+      const imported = !p.tenureId && policy?.importLegacy === true && policy.tenureId && policy.mainSessionId
+        && (p.rootSessionId ?? p.parentSessionId) === policy.mainSessionId;
+      const root = p.rootSessionId ?? p.parentSessionId;
+      const declared = own.filter(plan => {
+        if (plan.source !== source || plan.clientPlanId !== source) return false;
+        if (p.tenureId) return plan.tenureId === p.tenureId;
+        if (plan.importedLegacy === true) return !!plan.tenureId && !!root && plan.legacyRootSessionId === root && plan.rootSessionId === root;
+        if (policy?.tenureId) return imported && plan.tenureId === policy.tenureId && plan.rootSessionId === root;
+        return !plan.tenureId;
+      });
+      if (declared.length !== 1 || declared[0].tasks.length !== p.tasks.length
+          || !p.tasks.every(item => declared[0].tasks.some(task => task.id === item.id))) return false;
+    }
+    return own.every(plan => plan.status === 'completed' ? plan.tasks.every(completedOrCancelled) : isCancelledPlan(plan));
+  }
   const activeFor = (sessionId, verified, tenureId) => [...plans.values()].filter(row => row.parentSessionId === sessionId && row.kind === 'plan' && !TERMINAL.has(row.status) && (!verified || scopeMatches(row, verified)) && (!tenureId || row.tenureId === tenureId));
   const publicPlan = (plan, compact = false) => ({ id: plan.id, clientPlanId: plan.clientPlanId, mode: plan.mode ?? 'tasks', parentSessionId: plan.parentSessionId, rootSessionId: plan.rootSessionId,
     ...(plan.tenureId ? { tenureId: plan.tenureId } : {}), revision: plan.revision ?? 1, status: plan.status,
@@ -144,13 +166,19 @@ export function createResearchDispatchService(deps) {
       && ((task.spawnToken && p.spawnToken === task.spawnToken) || (task.requestId && p.requestId === task.requestId))
       && p.parentSessionId === plan.parentSessionId && p.adoptionId === plan.adoptionId && p.charterHash === plan.charterHash && p.workflowCwd === plan.cwd && (!plan.tenureId || p.tenureId === plan.tenureId || plan.importedLegacy === true && !p.tenureId);
   };
-  const childFor = (plan, task) => sessions().find(child => child.nativeRegistrationConfirmed !== false && matchesTask(plan, task, child));
+  const sameLaunch = (task, row) => !task.resumeLaunchId || (row?.launchId === task.resumeLaunchId
+    && row.id === task.sessionId && researchProvenanceOf(row)?.spawnToken === task.spawnToken);
+  const liveAttempt = (task, row) => !task.resumeLaunchId || (sameLaunch(task, row) && !task.reopenResuming
+    && row.live === true && row.nativeRegistrationConfirmed === true && !row.dataUnavailable && !row.resuming
+    && !ENDED.has(row.status) && row.status !== 'unknown' && !row.workerExit);
+  const childFor = (plan, task) => sessions().find(child => child.nativeRegistrationConfirmed !== false
+    && sameLaunch(task, child) && matchesTask(plan, task, child));
 
   // Internal metadata lookup only. Formal dispatch identity is required even
   // when historical direct children share a parent and matching request tokens.
   function formalPeerSession(plan, task, session) {
     const p = researchProvenanceOf(session);
-    return session?.nativeRegistrationConfirmed !== false && !session?.originDeviceId && p?.dispatchId === plan.id && p?.taskId === task.id
+    return liveAttempt(task, session) && session?.nativeRegistrationConfirmed !== false && !session?.originDeviceId && p?.dispatchId === plan.id && p?.taskId === task.id
       && p.parentSessionId === plan.parentSessionId && p.workflowCwd === plan.cwd
       && p.charterHash === plan.charterHash && p.adoptionId === plan.adoptionId
       && (p.tenureId ?? null) === (plan.tenureId ?? null)
@@ -160,7 +188,9 @@ export function createResearchDispatchService(deps) {
   function peerTask(plan, task, availableSessions) {
     const storedSessionId = ID.test(task.sessionId ?? '') ? task.sessionId : null;
     let session = null;
-    if (task.status !== 'queued') {
+    // Terminal tasks already settle state='ended' and sessionId=storedSessionId;
+    // avoid scanning deps.history() on every historical task during ticks.
+    if (task.status !== 'queued' && !TERMINAL.has(task.status)) {
       const stored = storedSessionId ? deps.getSession(storedSessionId) : null;
       if (stored && formalPeerSession(plan, task, stored)) session = stored;
       if (!session && storedSessionId) {
@@ -173,9 +203,10 @@ export function createResearchDispatchService(deps) {
         session = (availableSessions ?? sessions()).find(row => formalPeerSession(plan, task, row));
       }
     }
-    const state = researchDispatchPeerState(task, session);
+    const state = ACTIVE.has(task.status) && (!session || isRecoveringSession(session) || session.resuming
+      || session.status === 'unknown' || (session.live === false && !ENDED.has(session.status))) ? 'unconfirmed' : researchDispatchPeerState(task, session);
     const sessionId = session?.id ?? (TERMINAL.has(task.status) ? storedSessionId : null);
-    return { planId: plan.id, parentSessionId: plan.parentSessionId, taskId: task.id, role: task.role, stage: task.stage, state, rawStatus: task.status,
+    return { planId: plan.id, parentSessionId: plan.parentSessionId, taskId: task.id, role: task.role, stage: task.stage, state, rawStatus: task.status, reportAttempt: task.reopenCount ?? 0,
       waitingReason: task.waitingReason ?? null,
       registration: sessionId ? 'registered' : task.launchedAt ? 'pending' : 'not-started',
       sessionId,
@@ -262,7 +293,11 @@ export function createResearchDispatchService(deps) {
   }
   function getPeerTask({ planId, taskId }) {
     const plan = plans.get(planId), task = plan?.tasks.find(row => row.id === taskId);
-    return plan?.kind === 'plan' && task ? peerTask(plan, task) : null;
+    if (plan?.kind !== 'plan' || !task) return null;
+    const view = peerTask(plan, task);
+    // Internal mailbox lookup only. Never add this binding to the peer roster.
+    if (task.reopenCommandId) view.reopenCommandId = task.reopenCommandId;
+    return view;
   }
   function synchronizePeerMailboxes(plan) {
     if (plan.kind !== 'plan') return;
@@ -367,6 +402,26 @@ export function createResearchDispatchService(deps) {
   // Both entry points use the same ledger and scheduler. Only this internal
   // objective builder may construct a one-task plan: the caller cannot choose
   // its role, task id, concurrency or dependency shape.
+  async function readHostSessionRestrictions(verified, requestKey = null, consumeFlag = null) {
+    if (typeof deps.readSessionRestrictions !== 'function') return null;
+    const res = await deps.readSessionRestrictions({
+      cwd: verified.cwd,
+      charterHash: verified.charterHash,
+      sessionId: verified.parent.id,
+      requestKey,
+      consumeFlag,
+    });
+    if (res?.fault) fail(503, 'research-session-restriction-store-fault');
+    return res?.restrictions ?? null;
+  }
+  async function assertSessionRestrictionsAllowed(verified, requestKey = null) {
+    const restrictions = await readHostSessionRestrictions(verified, requestKey, 'noDelegate');
+    if (restrictions?.noDelegate === true || restrictions?.exportLimited === true) {
+      fail(403, 'research-session-user-restricted');
+    }
+    return restrictions;
+  }
+
   function createDelegatedObjective(verified, body) {
     const allowed = new Set(['sessionId', 'action', 'planId', 'task', 'stage', 'readOnly']);
     if (Object.keys(body).some(key => !allowed.has(key))) fail(400, 'research-dispatch-unknown-field');
@@ -380,13 +435,14 @@ export function createResearchDispatchService(deps) {
   }
   async function createPlanFromTasks(verified, normalized, planId, concurrency, source, mode, requestedReadOnly) {
     await deps.assertDispatchAllowed?.({ parent: verified.parent, verified });
+    const persistedRestrictions = await assertSessionRestrictionsAllowed(verified, planId);
     const policy = await readResearchSchedulingPolicy(deps, verified.parent, verified);
     await importLegacyOwnPlans(verified, policy);
     if (upstreamStopped(verified.parent, policy?.mainSessionId)) fail(409, 'research-dispatch-upstream-terminal');
     if (!ID.test(planId ?? '')) fail(400, 'research-dispatch-plan-id-invalid');
     if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > RESEARCH_DISPATCH_LIMITS.maxConcurrency) fail(400, 'research-dispatch-concurrency-invalid');
     const provenance = researchProvenanceOf(verified.parent);
-    const readOnly = requestedReadOnly === true || provenance?.readOnly === true;
+    const readOnly = requestedReadOnly === true || provenance?.readOnly === true || persistedRestrictions?.readOnly === true;
     // Preserve replay of pre-mode ordinary plans. New delegation and narrowed
     // plans fingerprint their mode/constraint, so a retry cannot change either.
     const fingerprint = hash(JSON.stringify(mode === 'tasks' && !readOnly ? [normalized, concurrency] : [{ mode, readOnly }, normalized, concurrency]));
@@ -458,12 +514,76 @@ export function createResearchDispatchService(deps) {
     }
   }
 
+  const historicalRow = id => deps.getSession(id) ?? deps.history?.().find(row=>row.id===id);
+  function prepareReceipt(task) {
+    if (!deps.onTaskExecutionSettled) return;
+    task.reportReceiptPending = true;
+    task.settlementModel = deps.snapshotExecutionModel?.(task.sessionId) ?? null;
+  }
+
+  async function reconcileResumeExits() {
+    // Registration and cancellation are not exit evidence. Inspect the native
+    // record even for an unregistered worker or an already-notified plan.
+    for (const saved of plans.values()) {
+      if (saved.kind !== 'plan') continue;
+      for (const item of saved.tasks) {
+        if (!item.resumeLaunchId || item.reportedAt || item.resumeReleaseAppliedAt) continue;
+        const plan = clone(plans.get(saved.id));
+        const task = plan.tasks.find(t => t.id === item.id);
+        if (!task.resumeExit) {
+          const row = historicalRow(task.sessionId);
+          if (!row || !matchesTask(plan, task, row) || !sameLaunch(task, row) || row.live || row.pid || row.resuming
+              || row.workerExit?.launchId !== task.resumeLaunchId || deps.isSessionProcessGone?.(row.id) !== true) continue;
+          task.resumeExit = { ...row.workerExit, sessionId: row.id, attempt: task.reopenCount, spawnToken: task.spawnToken };
+          if (!TERMINAL.has(task.status)) {
+            terminalize(task, 'failed', 'research-dispatch-worker-ended-without-report');
+            // The signer uses finishedAt in its id. Persist that value before signing.
+            prepareReceipt(task);
+          }
+          delete task.processUnconfirmed;
+          persist(plan);
+        }
+        if (task.resumeExit.launchId !== task.resumeLaunchId || task.resumeExit.attempt !== task.reopenCount
+            || task.resumeExit.spawnToken !== task.spawnToken || task.resumeExit.sessionId !== task.sessionId) continue;
+        if (task.resumeExit.receiptPending) {
+          task.reportReceiptPending = true;
+          delete task.resumeExit.receiptPending;
+          persist(plan);
+        }
+        finishReportReceipt(plan,task);
+        await releaseReservation(task.spawnToken);
+        task.resumeReleaseAppliedAt = now().toISOString();
+        persist(plan);
+      }
+    }
+  }
+
+  function finishReportReceipt(plan, task) {
+    if (!task.reportReceiptPending || !task.finishedAt) return;
+    const row = historicalRow(task.sessionId);
+    try {
+      const receipt = deps.onTaskExecutionSettled?.({scope:plan,plan,task,
+        session:sameLaunch(task,row) ? row : undefined,source:task.reportedAt ? 'report' : 'worker_ended_without_report'});
+      if (!receipt?.receiptId) return;
+      task.hostExecutionReceiptId = receipt.receiptId;
+    } catch { return; } // retry from the committed settlement, including after restart
+    delete task.settlementModel;
+    delete task.reportReceiptPending;
+    persist(plan);
+  }
+
   async function advance() {
     if (disposed) return;
+    await reconcileResumeExits();
+    for (const saved of plans.values()) {
+      if (!saved.tasks?.some(task=>task.reportReceiptPending)) continue;
+      const plan = clone(saved);
+      for (const task of plan.tasks) finishReportReceipt(plan,task);
+    }
     // A report write and a shared-pool release are separate durable operations.
     // Retry the latter after a crash/error without inventing process termination
     // for cancelled or unregistered work.
-    for (const plan of plans.values()) for (const task of plan.tasks ?? []) if (task.reportedAt || task.error === 'research-dispatch-worker-ended-without-report') await releaseReservation(task.spawnToken);
+    for (const plan of plans.values()) for (const task of plan.tasks ?? []) if (task.reportedAt || (!task.resumeLaunchId && task.error === 'research-dispatch-worker-ended-without-report')) await releaseReservation(task.spawnToken);
     await discoverAssignments();
     if (disposed) return;
     // Give nested queues the first chance at a released slot or the single
@@ -477,7 +597,8 @@ export function createResearchDispatchService(deps) {
       let plan = clone(plans.get(saved.id));
       const parent = deps.getSession(plan.parentSessionId);
       if (!parent && now().getTime() - startedAt < graceMs) continue;
-      if (isRecoveringSession(parent)) {
+      const archivedParent = !parent && historicalRow(plan.parentSessionId);
+      if (isRecoveringSession(parent) || (archivedParent && !archivedParent.workerExit)) {
         // The server restores disconnected processes as ended/dataUnavailable.
         // A grace timer cannot convert that placeholder into witnessed exit.
         if (now().getTime() - startedAt >= graceMs && !TERMINAL.has(plan.status)) {
@@ -515,22 +636,49 @@ export function createResearchDispatchService(deps) {
         const release = [];
         for (const task of plan.tasks) {
           if (!ACTIVE.has(task.status)) continue;
-          const child = childFor(plan, task);
+          const archived = task.sessionId && historicalRow(task.sessionId);
+          const child = childFor(plan, task) ?? (archived?.workerExit && archived.launchId === archived.workerExit.launchId
+            && matchesTask(plan,task,archived) && sameLaunch(task,archived) && deps.isSessionProcessGone?.(archived.id) === true
+            ? {...archived,status:'ended'} : undefined);
           const pendingRegistration = sessions().find(row => row.nativeRegistrationConfirmed === false && matchesTask(plan, task, row));
-          const awaitingResume = task.reopenResuming && (!child || ENDED.has(child.status)
-            || child.resuming || deps.isSessionProcessGone?.(child.id));
-          if (awaitingResume && now().getTime() - Date.parse(task.reopenedAt) < graceMs) continue;
+          if (task.resumeLaunchId && !task.reopenResuming && !liveAttempt(task, child)) {
+            task.status = 'recovery-required'; task.processUnconfirmed = true; task.reopenResuming = true;
+            task.error = 'research-dispatch-resume-outcome-unknown';
+            continue;
+          }
+          if (task.reopenResuming) {
+            const registered = child && !child.resuming && !child.dataUnavailable && !ENDED.has(child.status)
+              && child.status !== 'unknown' && child.live !== false && !deps.isSessionProcessGone?.(child.id)
+              && (task.resumeLaunchId ? sameLaunch(task, child) && !child.workerExit && child.nativeRegistrationConfirmed === true && child.live === true
+                : !task.processUnconfirmed || (child.live === true && child.nativeRegistrationConfirmed === true));
+            if (!registered) {
+              if (now().getTime() - Date.parse(task.reopenedAt) >= graceMs) {
+                task.status = 'recovery-required'; task.processUnconfirmed = true;
+                task.error = 'research-dispatch-resume-outcome-unknown';
+              }
+              continue;
+            }
+            delete task.processUnconfirmed;
+            delete task.reopenResuming;
+          }
           if (child) {
             if (isRecoveringSession(child)) {
               if (now().getTime() - startedAt >= graceMs) { task.status = 'recovery-required'; task.error = 'research-dispatch-worker-recovery-required'; }
               continue;
             }
             const p = researchProvenanceOf(child);
+            const isNewSessionBinding = task.sessionId !== child.id;
             task.spawnToken = p.spawnToken; task.sessionId = child.id;
+            if (isNewSessionBinding) {
+              try { deps.onTaskAttemptStarted?.({ scope: plan, plan, task, sessionId: child.id, reason: 'registered', attempt: task.reopenCount ?? 0 }); } catch { /* ignore */ }
+            }
             if (p.requestedModel) Object.assign(task, { requestedModel: p.requestedModel, modelTier: p.modelTier });
             task.registeredAt ??= now().toISOString();
-            if (ENDED.has(child.status) || awaitingResume) {
+            if (ENDED.has(child.status) || (task.resumeLaunchId && child.workerExit?.launchId === task.resumeLaunchId && deps.isSessionProcessGone?.(child.id) === true)) {
               terminalize(task, 'failed', 'research-dispatch-worker-ended-without-report');
+              prepareReceipt(task);
+              persist(plan);
+              finishReportReceipt(plan, task);
               release.push(task.spawnToken);
             } else {
               task.status = 'running';
@@ -542,7 +690,7 @@ export function createResearchDispatchService(deps) {
                 if (await deps.notifyParent?.(child.id, prompt.text, prompt.promptId)) prompt.sentAt = now().toISOString();
               }
             }
-          } else if (pendingRegistration) {
+          } else if (pendingRegistration || isRecoveringSession(archived)) {
             task.status = 'recovery-required'; task.error = 'research-dispatch-native-registration-unconfirmed';
           } else {
             task.launchedAt ??= task.createdAt ?? plan.createdAt;
@@ -606,18 +754,28 @@ export function createResearchDispatchService(deps) {
               principal: ownerPrincipal(parent), expiresAt: null,
               taskContext: {
                 dispatchId: plan.id, taskId: task.id,
+                ...(task.reopenCount ? { reportAttempt: task.reopenCount, reopenCommandId: task.reopenCommandId,
+                  reopenReason: task.reopenReason } : {}),
                 prerequisiteResults: dependencies.map(row => ({ id: row.id, summary: row.summary, evidence: row.evidence ?? [] })),
                 ...(typeof task.commHint === 'string' && task.commHint ? { commHint: task.commHint } : {}),
               },
             });
             task.status = 'running'; task.spawnToken = result.spawnToken;
             if (result.requestedModel) Object.assign(task, { requestedModel: result.requestedModel, modelTier: result.modelTier });
-            const child = childFor(plan, task); if (child) { task.sessionId = child.id; task.registeredAt = now().toISOString(); }
+            const child = childFor(plan, task);
+            if (child) {
+              task.sessionId = child.id;
+              task.registeredAt = now().toISOString();
+              try { deps.onTaskAttemptStarted?.({ scope: plan, plan, task, sessionId: child.id, reason: 'launched', attempt: task.reopenCount ?? 0 }); } catch { /* ignore */ }
+            }
             delete task.error;
           } catch (error) {
             const code = error?.code ?? 'research-dispatch-launch-outcome-unknown';
             if (TRANSIENT_ADMISSION.has(code)) waitForAdmission(task, code);
-            else if (code === 'research-session-spawn-failed') terminalize(task, 'failed', code);
+            else if (code === 'research-session-spawn-failed' && error instanceof ResearchSessionError) {
+              task.spawnRefused = { requestId: task.requestId, at: now().toISOString() };
+              terminalize(task, 'failed', code);
+            }
             else if (code.includes('unknown') || code === 'research-session-spawn-in-progress' || !(error instanceof ResearchSessionError)) {
               task.status = 'recovery-required'; task.error = code;
             } else terminalize(task, 'blocked', code);
@@ -635,7 +793,7 @@ export function createResearchDispatchService(deps) {
         for (const task of plan.tasks) {
           if (!TERMINAL.has(task.status) || task.notifiedAt) continue;
           if (task.notificationSentAt && now().getTime() - Date.parse(task.notificationSentAt) < RESEARCH_DISPATCH_LIMITS.receiptRetryMs) continue;
-          const promptId = task.notificationId ?? 'research-dispatch-receipt-dispatch-' + hash(JSON.stringify([plan.id, task.id, task.reportedAt ?? task.finishedAt])).slice(0, 40);
+          const promptId = task.notificationId ?? 'research-dispatch-receipt-dispatch-' + hash(JSON.stringify([plan.id, task.id, task.reportedAt ?? task.finishedAt, task.reopenCount ?? 0])).slice(0, 40);
           task.notificationId = promptId;
           persist(plan);
           // Child text stays in tool results, outside the user-input permission lane.
@@ -646,7 +804,10 @@ export function createResearchDispatchService(deps) {
       // The final plan signal also covers its last task, avoiding two wakeups.
       if (TERMINAL.has(plan.status) && !plan.notifiedAt && deps.notifyParent) {
         if (!plan.notificationSentAt || now().getTime() - Date.parse(plan.notificationSentAt) >= RESEARCH_DISPATCH_LIMITS.receiptRetryMs) {
-          const promptId = 'research-dispatch-receipt-' + plan.id;
+          const deliveryId = plan.reopenGeneration
+            ? 'dispatch-' + hash(JSON.stringify([plan.id, plan.reopenGeneration])).slice(0, 40)
+            : plan.id;
+          const promptId = plan.notificationId ?? 'research-dispatch-receipt-' + deliveryId;
           plan.notificationId = promptId;
           persist(plan);
           const message = isCancelledPlan(plan)
@@ -665,7 +826,8 @@ export function createResearchDispatchService(deps) {
   function findHistoricalSession(plan, task) {
     const resident = childFor(plan, task);
     if (resident && !Number.isFinite(resident.archivedAt)) {
-      if (!ENDED.has(resident.status) && !deps.isSessionProcessGone?.(resident.id)) return { session: resident, live: true };
+      if (resident.live !== false && !resident.resuming && !ENDED.has(resident.status) && resident.status !== 'unknown'
+          && !deps.isSessionProcessGone?.(resident.id)) return { session: resident, live: true };
       if (resident.sessionFile) return { session: { ...resident, status: 'ended' }, live: false };
     }
     // Dashboard archive summaries carry archivedAt and provenance, but no status.
@@ -677,9 +839,41 @@ export function createResearchDispatchService(deps) {
   async function reopenOneTask(plan, task, { verified, reason, fromCommunication = false }) {
     if (ACTIVE.has(task.status) && task.status !== 'recovery-required') return;
     if (task.status === 'queued') return;
+    if (task.reopenResuming || (task.processUnconfirmed && task.resumeLaunchId)) fail(409, 'research-dispatch-resume-outcome-unknown');
+    finishReportReceipt(plan,task);
+    if (task.reportReceiptPending) fail(409,'research-dispatch-receipt-pending');
+    const { session, live } = findHistoricalSession(plan, task);
+    const priorRows = sessions().filter(row => matchesTask(plan, task, row));
+    const prior = priorRows[0] ?? session;
+    if (task.resumeLaunchId && (!sameLaunch(task, prior) || (live && !liveAttempt(task, prior)))) {
+      fail(409, 'research-dispatch-launch-mismatch');
+    }
+    const canReuse = live && priorRows.length === 1 && !prior.dataUnavailable && prior.nativeRegistrationConfirmed !== false;
+    // A lost first spawn response may leave only the native registration.
+    if (prior && (canReuse || prior.workerExit)) {
+      const p = researchProvenanceOf(prior);
+      if (task.spawnToken && p?.spawnToken !== task.spawnToken) fail(409, 'research-dispatch-launch-mismatch');
+      if (!task.spawnToken && prior.launchId) {
+        if (!p?.spawnToken || !task.requestId || p.requestId !== task.requestId || prior.nativeRegistrationConfirmed !== true
+            || (p.dispatchId && p.dispatchId !== plan.id) || (p.taskId && p.taskId !== task.id)) fail(409,'research-dispatch-predecessor-unconfirmed');
+        task.spawnToken = p.spawnToken;
+      }
+    }
+    const refused = task.spawnRefused?.requestId && task.spawnRefused.requestId === task.requestId
+      && task.status === 'failed' && task.error === 'research-session-spawn-failed' && !prior && !task.spawnToken && !task.sessionId && !task.processUnconfirmed;
+    const hadLaunch = !refused && (prior || task.spawnToken || task.sessionId || task.launchedAt || task.processUnconfirmed || task.status === 'recovery-required');
+    const confirmedExit = prior && prior.live !== true && !prior.pid && !prior.resuming
+      && (!prior.dataUnavailable || (prior.launchId && prior.workerExit?.launchId === prior.launchId))
+      && deps.isSessionProcessGone?.(prior.id) === true;
+    if (priorRows.length > 1 || (hadLaunch && !canReuse && !confirmedExit)) {
+      fail(409, 'research-dispatch-predecessor-unconfirmed');
+    }
+    plan.reopenGeneration = (plan.reopenGeneration ?? 0) + 1;
+    if (!fromCommunication) delete task.reopenCommandId;
     task.reopenCount = (task.reopenCount ?? 0) + 1;
     task.reopenedAt = now().toISOString();
     if (reason) task.reopenReason = reason;
+    else delete task.reopenReason;
     task.previousOutcome = {
       status: task.status,
       ...(task.summary !== undefined ? { summary: task.summary } : {}),
@@ -687,7 +881,22 @@ export function createResearchDispatchService(deps) {
       ...(task.error !== undefined ? { error: task.error } : {}),
       ...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),
     };
+    for (const field of ['evidenceManifestDigest', 'evidenceCheckedAt', 'missingEvidence', 'hostExecutionReceiptId']) {
+      if (task[field] !== undefined) task.previousOutcome[field] = task[field];
+      delete task[field];
+    }
+    if (refused) task.previousOutcome.spawnRefused = task.spawnRefused;
+    delete task.spawnRefused;
+    if (task.resumeExit) task.previousOutcome.resumeExit = task.resumeExit;
+    delete task.resumeExit;
+    delete task.resumeReleaseAppliedAt;
+    if (task.resumeLaunchId) task.previousOutcome.launchId = task.resumeLaunchId;
+    if (!canReuse) delete task.resumeLaunchId;
+    else if (prior.launchId && prior.nativeRegistrationConfirmed === true && prior.live === true) task.resumeLaunchId = prior.launchId;
+    delete task.reportBinding;
     const priorToken = task.spawnToken;
+    if (confirmedExit && !canReuse) task.previousOutcome.predecessor = { sessionId: prior.id, spawnToken: priorToken,
+      exited: true, checkedAt: task.reopenedAt, attempt: task.reopenCount - 1, ...(prior.workerExit ? { workerExit: prior.workerExit } : {}) };
     delete task.finishedAt;
     delete task.reportedAt;
     delete task.error;
@@ -710,11 +919,10 @@ export function createResearchDispatchService(deps) {
     delete plan.notificationSentAt;
     delete plan.notifiedAt;
 
-    const { session, live } = findHistoricalSession(plan, task);
     const reopenPromptId = 'research-dispatch-reopen-' + hash(JSON.stringify([plan.id, task.id, task.reopenCount, task.reopenedAt])).slice(0, 40);
-    const reopenText = `[research_dispatch reopen ${reopenPromptId}] Your assignment (${task.id} in plan ${plan.clientPlanId || plan.id}) has been reopened by your parent.${reason ? ` Instruction/reason: ${reason}` : ''} Continue in this existing session from your prior progress without repeating completed work. If you encounter missing permissions, coordination needs, or recoverable blockers, send research_communication (kind="request", to="parent") and wait for parent reply instead of prematurely reporting blocked. When finished, submit an updated report with verified evidence.`;
+    const reopenText = `[research_dispatch reopen ${reopenPromptId}] Your assignment (${task.id} in plan ${plan.clientPlanId || plan.id}) has been reopened by your parent.${reason ? ` Instruction/reason: ${reason}` : ''} Continue in this existing session from your prior progress without repeating completed work. If you encounter missing permissions, coordination needs, or recoverable blockers, send research_communication (kind="request", to="parent", reportAttempt=${task.reopenCount}) and wait for parent reply instead of prematurely reporting blocked. When finished, submit an updated report with verified evidence and reportAttempt=${task.reopenCount}. Use a new communication requestId for this attempt.`;
 
-    if (session && live) {
+    if (session && canReuse) {
       if (priorToken) await deps.activateSession?.(priorToken, { allowExited: false, session });
       if (priorToken) deps.clearTerminalReport?.(priorToken, reopenPromptId);
       task.status = 'running';
@@ -722,6 +930,7 @@ export function createResearchDispatchService(deps) {
       task.lastSeenAt = now().toISOString();
       delete task.processUnconfirmed;
       delete task.reopenResuming;
+      try { deps.onTaskAttemptStarted?.({ scope: plan, plan, task, sessionId: session.id, reason: 'reopen', attempt: task.reopenCount }); } catch { /* ignore */ }
       if (!fromCommunication) {
         task.pendingReopenPrompt = { promptId: reopenPromptId, text: reopenText };
       }
@@ -737,25 +946,36 @@ export function createResearchDispatchService(deps) {
       task.sessionId = session.id;
       task.launchedAt = now().toISOString();
       task.reopenResuming = true;
+      if (prior.workerExit?.launchId) task.resumeLaunchId = randomUUID();
       delete task.lastSeenAt;
-      delete task.processUnconfirmed;
+      task.processUnconfirmed = true;
+      try { deps.onTaskAttemptStarted?.({ scope: plan, plan, task, sessionId: session.id, reason: 'reopen-resume', attempt: task.reopenCount }); } catch { /* ignore */ }
       if (!fromCommunication) {
         task.pendingReopenPrompt = { promptId: reopenPromptId, text: reopenText };
       }
       persist(plan);
+      let resumed;
       try {
-        const resumed = await deps.resumeSession(session, { spawnToken: priorToken });
-        if (resumed?.success !== true) fail(502, 'research-dispatch-reopen-resume-failed');
-      } catch {
+        resumed = await deps.resumeSession(session, { spawnToken: priorToken, ...(task.resumeLaunchId ? { launchId: task.resumeLaunchId } : {}) });
+      } catch (error) {
+        if (error?.notStarted === true) resumed = { success: false, notStarted: true };
+      }
+      if (resumed?.success === false && resumed.notStarted === true) {
         persist(clone(previousPlan));
         await releaseReservation(priorToken);
         fail(502, 'research-dispatch-reopen-resume-failed');
       }
+      if (resumed?.success === true) delete task.processUnconfirmed;
+      else {
+        task.status = 'recovery-required';
+        task.error = 'research-dispatch-resume-outcome-unknown';
+      }
+      persist(plan);
       if (priorToken) deps.clearTerminalReport?.(priorToken, reopenPromptId);
       return;
     }
 
-    // No resumable session exists (e.g. blocked before spawn or no resume hook): re-queue cleanly.
+    // Replacement startup includes the instruction, not a separate delayed wakeup.
     if (priorToken) deps.clearTerminalReport?.(priorToken, reopenPromptId);
     task.status = 'queued';
     task.requestId = 'dispatch-' + hash(JSON.stringify([plan.id, task.id, 'reopen', task.reopenCount])).slice(0, 40);
@@ -766,24 +986,43 @@ export function createResearchDispatchService(deps) {
     delete task.lastSeenAt;
     delete task.processUnconfirmed;
     delete task.reopenResuming;
-    delete task.pendingReopenPrompt;
     persist(plan);
   }
 
-  async function reopenAssignmentInternal({ spawnToken, childSessionId, reason, verified, fromCommunication = true }) {
+  async function reopenAssignmentInternal({ spawnToken, childSessionId, reason, verified, fromCommunication = true, commandId, expectedAttempt, planId, taskId }) {
     assertOpen();
+    // Replacement changes both the token and session. Recognize a committed
+    // command by its original scope and attempt before consulting live identity.
+    if (fromCommunication && commandId && Number.isSafeInteger(expectedAttempt)) {
+      const saved = plans.get(planId);
+      const committed = saved?.tasks?.find(row => row.id === taskId);
+      if (saved?.kind === 'plan' && saved.parentSessionId === verified.parent.id && scopeMatches(saved, verified)
+          && committed?.reopenCommandId === commandId && committed.reopenCount === expectedAttempt + 1) {
+        return { reopened: true, duplicate: true, attempt: committed.reopenCount };
+      }
+    }
     const matches = [...plans.values()].flatMap(saved => {
       if (saved.kind !== 'plan' || saved.parentSessionId !== verified.parent.id || !scopeMatches(saved, verified)) return [];
       return saved.tasks
         .filter(task => (spawnToken && task.spawnToken === spawnToken) || (childSessionId && task.sessionId === childSessionId))
         .map(task => ({ plan: saved, task }));
     });
+    if (fromCommunication && (matches.length !== 1 || !commandId || !Number.isSafeInteger(expectedAttempt)
+        || matches[0].plan.id !== planId || matches[0].task.id !== taskId || matches[0].task.spawnToken !== spawnToken
+        || (matches[0].task.sessionId && matches[0].task.sessionId !== childSessionId))) fail(409, 'research-dispatch-reopen-target-mismatch');
     if (!matches.length) return { reopened: false };
     const plan = clone(matches[0].plan);
     const task = plan.tasks.find(row => row.id === matches[0].task.id);
     if (!task) return { reopened: false };
+    if (fromCommunication) {
+      if ((task.reopenCount ?? 0) !== expectedAttempt || (!TERMINAL.has(task.status) && task.status !== 'recovery-required')) {
+        fail(409, 'research-dispatch-reopen-attempt-mismatch');
+      }
+      task.reopenCommandId = commandId;
+    }
     if (ACTIVE.has(task.status) && task.status !== 'recovery-required') return { reopened: false, alreadyActive: true };
     await deps.assertDispatchAllowed?.({ parent: verified.parent, verified });
+    await assertSessionRestrictionsAllowed(verified);
     await reopenOneTask(plan, task, { verified, reason, fromCommunication });
     await advance();
     return { reopened: true, planId: plan.id, taskId: task.id, status: plans.get(plan.id)?.tasks.find(r => r.id === task.id)?.status };
@@ -793,7 +1032,7 @@ export function createResearchDispatchService(deps) {
     assertOpen();
     const verified = await authorize(input), body = input.body;
     if (!['delegate', 'plan', 'status', 'atomic', 'report', 'cancel', 'pause', 'resume', 'reopen'].includes(body.action)) fail(400, 'research-dispatch-action-invalid');
-    const allowed = new Set(['sessionId', 'action', 'planId', 'taskId', 'task', 'stage', 'tasks', 'concurrency', 'readOnly', 'reason', 'status', 'summary', 'evidence']);
+    const allowed = new Set(['sessionId', 'action', 'planId', 'taskId', 'task', 'stage', 'tasks', 'concurrency', 'readOnly', 'reason', 'status', 'summary', 'evidence', 'evidenceManifest', 'evidenceManifestDigest', 'evidenceCheckedAt', 'missingEvidence', 'reportAttempt']);
     if (Object.keys(body).some(key => !allowed.has(key))) fail(400, 'research-dispatch-unknown-field');
     if (body.readOnly !== undefined && body.readOnly !== true) fail(400, 'research-dispatch-read-only-invalid');
     await discoverAssignments();
@@ -805,6 +1044,7 @@ export function createResearchDispatchService(deps) {
       const reason = body.reason ?? body.summary;
       if (reason !== undefined && !string(reason, 4000)) fail(400, 'research-dispatch-reopen-reason-invalid');
       await deps.assertDispatchAllowed?.({ parent: verified.parent, verified });
+      await assertSessionRestrictionsAllowed(verified, body.planId ?? null);
       const found = [...plans.values()].find(plan => plan.kind === 'plan' && plan.parentSessionId === verified.parent.id && scopeMatches(plan, verified) && (plan.id === body.planId || plan.clientPlanId === body.planId));
       if (!found) fail(404, 'research-dispatch-plan-not-found');
       const policy = await readResearchSchedulingPolicy(deps, verified.parent, verified);
@@ -820,6 +1060,7 @@ export function createResearchDispatchService(deps) {
     }
     if (body.action === 'pause' || body.action === 'resume') {
       await deps.assertDispatchAllowed?.({ parent: verified.parent, verified });
+      if (body.action === 'resume') await assertSessionRestrictionsAllowed(verified);
       const policy = await readResearchSchedulingPolicy(deps, verified.parent, verified);
       await importLegacyOwnPlans(verified, policy);
       for (const saved of activeFor(verified.parent.id, verified, policy?.tenureId)) {
@@ -851,24 +1092,69 @@ export function createResearchDispatchService(deps) {
       if (!TERMINAL.has(body.status) || !string(body.summary, 16000)) fail(400, 'research-dispatch-report-invalid');
       const evidence = body.evidence ?? [];
       if (!Array.isArray(evidence) || evidence.length > 16 || evidence.some(file => !string(file, 1024) || path.isAbsolute(file) || file.split(/[\\/]/).includes('..'))) fail(400, 'research-dispatch-evidence-invalid');
+      const missingEvidence = body.missingEvidence ?? [];
+      if (!Array.isArray(missingEvidence) || missingEvidence.length > 16 || missingEvidence.some(file => !string(file, 1024) || path.isAbsolute(file) || file.split(/[\\/]/).includes('..'))) fail(400, 'research-dispatch-evidence-invalid');
+      const manifestDigest = body.evidenceManifestDigest ?? body.evidenceManifest?.manifestDigest;
+      if (manifestDigest !== undefined && (typeof manifestDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(manifestDigest))) fail(400, 'research-dispatch-evidence-invalid');
+      const checkedAt = body.evidenceCheckedAt ?? body.evidenceManifest?.checkedAt;
+      if (checkedAt !== undefined && (typeof checkedAt !== 'string' || !Number.isFinite(Date.parse(checkedAt)))) fail(400, 'research-dispatch-evidence-invalid');
       if (body.status === 'blocked' && deps.hasOpenParentRequest?.(verified.parent.id) === true) fail(409, 'research-dispatch-awaiting-parent-reply');
       const ownPlans = [...plans.values()].filter(plan => plan.kind === 'plan' && plan.parentSessionId === verified.parent.id && scopeMatches(plan, verified));
-      if (body.status === 'completed' && !ownPlans.every(plan =>
-        plan.status === 'completed' ? plan.tasks.every(completedOrCancelled) : isCancelledPlan(plan))) {
+      if (body.status === 'completed' && !childrenResolved(verified, await readResearchSchedulingPolicy(deps, verified.parent, verified))) {
         fail(409, 'research-dispatch-child-failure-unresolved');
       }
       if (ownPlans.some(plan => !TERMINAL.has(plan.status))) fail(409, 'research-dispatch-children-pending');
       const matches = [...plans.values()].flatMap(plan => plan.kind === 'plan' && scopeMatches(plan, verified) ? plan.tasks.filter(task => matchesTask(plan, task, verified.parent)).map(task => ({ plan, task })) : []);
       if (matches.length !== 1) fail(404, 'research-dispatch-assignment-not-found');
       const plan = clone(matches[0].plan), task = plan.tasks.find(row => row.id === matches[0].task.id), provenance = researchProvenanceOf(verified.parent);
+      // Only the original attempt can omit the field. Never infer an attempt
+      // from the current session: a delayed request can cross a live reopen.
+      const reportAttempt = body.reportAttempt === undefined ? 0 : body.reportAttempt;
+      if (reportAttempt !== (task.reopenCount ?? 0)) fail(409, 'research-dispatch-report-attempt-mismatch');
+      if (task.reopenResuming && (task.processUnconfirmed || task.resumeLaunchId)) fail(409, 'research-dispatch-resume-outcome-unknown');
+      const source = input.nativeSource;
+      if (input.requireNativeSource) {
+        const resident = deps.getSession(task.sessionId ?? verified.parent.id);
+        if (!source?.launchId || source.sessionId !== verified.parent.id || source.launchId !== verified.parent.launchId
+            || source.launchId !== resident?.launchId || !resident.live || resident.nativeRegistrationConfirmed !== true
+            || source.pid !== resident.pid || (task.spawnToken && task.spawnToken !== provenance.spawnToken)) fail(409,'research-dispatch-source-mismatch');
+      }
+      const reportDigest = hash(JSON.stringify([body.status,body.summary,evidence,manifestDigest ?? null,checkedAt ?? null,missingEvidence]));
       if (TERMINAL.has(task.status)) {
-        if (task.status !== body.status || task.summary !== body.summary || JSON.stringify(task.evidence) !== JSON.stringify(evidence)) fail(409, 'research-dispatch-report-conflict');
+        if (!task.reportedAt || task.status !== body.status || task.summary !== body.summary || JSON.stringify(task.evidence) !== JSON.stringify(evidence)
+          || task.evidenceManifestDigest !== manifestDigest || task.evidenceCheckedAt !== checkedAt
+          || JSON.stringify(task.missingEvidence ?? []) !== JSON.stringify(missingEvidence)) fail(409, 'research-dispatch-report-conflict');
+        if (task.resumeLaunchId) {
+          const bound = task.reportBinding, row = deps.getSession(task.sessionId);
+          if (!bound || bound.launchId !== task.resumeLaunchId || bound.sessionId !== verified.parent.id
+              || bound.spawnToken !== provenance.spawnToken || bound.attempt !== reportAttempt || bound.digest !== reportDigest
+              || !sameLaunch(task, verified.parent) || !sameLaunch(task,row)
+              || !(liveAttempt(task,row) || (row.workerExit?.launchId === bound.launchId && !row.live && !row.pid && deps.isSessionProcessGone?.(row.id) === true))) {
+            fail(409, 'research-dispatch-report-conflict');
+          }
+        }
+        // Complete an interrupted receipt using the original committed timestamp.
+        finishReportReceipt(plan,task);
+        await releaseReservation(task.spawnToken);
+        return snapshot(verified);
       } else {
+        if (task.resumeLaunchId && (!liveAttempt(task, verified.parent) || !liveAttempt(task, deps.getSession(task.sessionId)))) {
+          fail(409, 'research-dispatch-launch-mismatch');
+        }
+        if (input.requireNativeSource) task.resumeLaunchId ??= source.launchId;
+        if (task.resumeLaunchId) task.reportBinding = { sessionId:verified.parent.id, spawnToken:provenance.spawnToken,
+          launchId:task.resumeLaunchId, attempt:reportAttempt, digest:reportDigest,
+          ...(input.requireNativeSource ? { nativeSource:clone(source) } : {}) };
         task.status = body.status; task.summary = body.summary; task.evidence = evidence; task.finishedAt = now().toISOString(); task.reportedAt = task.finishedAt; task.sessionId = verified.parent.id;
+        if (manifestDigest !== undefined) task.evidenceManifestDigest = manifestDigest;
+        if (checkedAt !== undefined) task.evidenceCheckedAt = checkedAt;
+        if (missingEvidence.length) task.missingEvidence = missingEvidence;
         task.spawnToken = provenance.spawnToken; delete task.error;
         delete task.reopenResuming;
         delete task.pendingReopenPrompt;
-        persist(plan); // A receipt becomes authoritative before freeing capacity.
+        prepareReceipt(task);
+        persist(plan); // Commit the timestamp and report before the signing side effect.
+        finishReportReceipt(plan,task);
       }
       deps.harvestFinding?.(plan, findingFromReport(plan, task));
       try {
@@ -922,7 +1208,9 @@ export function createResearchDispatchService(deps) {
       ? { task: collaborator.task, role: collaborator.role, stage: collaborator.stage, readOnly: collaborator.readOnly === true } : null;
     const assignment = collaborator ? [...plans.values()].flatMap(plan => {
       if (plan.kind !== 'plan' || !scopeMatches(plan, verified)) return [];
-      return plan.tasks.filter(task => matchesTask(plan, task, verified.parent)).map(task => ({ planId: plan.id, taskId: task.id, status: task.status, error: task.error, dependencies: task.dependsOn.map(id => plan.tasks.find(row => row.id === id)).map(row => ({ id: row.id, summary: row.summary, evidence: row.evidence })) }));
+      return plan.tasks.filter(task => matchesTask(plan, task, verified.parent)).map(task => ({ planId: plan.id, taskId: task.id, reportAttempt: task.reopenCount ?? 0,
+        ...(task.reopenCount ? { reopenReason: task.reopenReason, reopenCommandId: task.reopenCommandId } : {}),
+        status: task.status, error: task.error, dependencies: task.dependsOn.map(id => plan.tasks.find(row => row.id === id)).map(row => ({ id: row.id, summary: row.summary, evidence: row.evidence })) }));
     }) : [];
     const historyCounts = { total: 0, completed: 0, failed: 0, blocked: 0, active: 0, queued: 0 };
     for (const plan of all) for (const task of plan.tasks) { historyCounts.total++; historyCounts[TERMINAL.has(task.status) || task.status === 'queued' ? task.status : 'active']++; }
@@ -1019,6 +1307,14 @@ export function createResearchDispatchService(deps) {
       }
       return latest;
     },
+    childrenResolved,
+    checkChildrenResolved: (verified, commit) => serial(async () => {
+      const policy = await readResearchSchedulingPolicy(deps, verified.parent, verified);
+      assertOpen();
+      const resolved = childrenResolved(verified, policy);
+      // The callback is synchronous: no child mutation between check and write.
+      return commit ? commit(resolved) : resolved;
+    }),
     isWaitingCoordinator: (sessionId, tenureId) => activeFor(sessionId, undefined, tenureId)
       .some(plan => plan.tasks.some(task => !TERMINAL.has(task.status))),
     isRecoveringSession,

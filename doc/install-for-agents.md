@@ -1,4 +1,4 @@
-# Pi Research Harness — AI Agent 自动化部署与配置指南
+# Lattice — AI Agent 自动化部署与配置指南
 
 > **Audience**: LLM Coding Assistants / Autonomous Deployment Agents (Claude Code, Codex CLI, Cursor, Pi, Antigravity, etc.).  
 > If a human user pasted this document or its URL to you, follow every phase below **in order**.  
@@ -60,7 +60,7 @@ If `node < 22.19` or `pnpm` is missing (when installing Dashboard), stop and tel
 Ask the user to confirm the following items in **one consolidated question** (do not proceed with guessing secrets or overwriting existing configs):
 
 1. **Repository path & Agent config dir**:
-   - Confirm target clone path (e.g. `./pi-research-harness`) and `PI_RESEARCH_AGENT_DIR` (default `$HOME/.local/share/pi-research-harness/agent`).
+   - Confirm target clone path (e.g. `./lattice`) and `PI_RESEARCH_AGENT_DIR` (default `$HOME/.local/share/pi-research-harness/agent`).
    - If preflight reported `WARN: settings.json already exists`, require choosing a **new** `PI_RESEARCH_AGENT_DIR` path (or explicitly confirm leaving existing files untouched).
 2. **Deployment mode**:
    - **Full Dashboard + Subagents + Multi-Agents** (default, runs `bash scripts/install.sh`)
@@ -84,7 +84,7 @@ Replace `<REPO_DIR>` and `<AGENT_DIR>` with the confirmed absolute paths:
 export PI_RESEARCH_AGENT_DIR="<AGENT_DIR>"
 
 # 1. Clone if not already inside the repository
-git clone --branch main https://github.com/northkd/pi-research-harness.git "<REPO_DIR>"
+git clone --branch main https://github.com/northkd/lattice.git "<REPO_DIR>"
 cd "<REPO_DIR>"
 
 # 2. Mandatory dry-run inspection before mutating anything

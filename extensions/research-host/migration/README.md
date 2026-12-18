@@ -1,4 +1,4 @@
-# Pi Research state migration
+# Lattice state migration
 
 The migration copies selected legacy records into a new, exclusive backup directory. Native Pi histories and project knowledge-base files stay at their original canonical paths. Existing sealed full-history plans bind the original `res-workflow` path and the device, inode, mtime and ctime of their artifacts, so that physical data directory also stays in place for the new host. The manifest records both groups with SHA-256 hashes, file identities and original modes. Copied files use mode `0600`; copied directories use mode `0700`.
 

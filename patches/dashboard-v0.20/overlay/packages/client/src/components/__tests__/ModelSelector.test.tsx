@@ -905,4 +905,30 @@ describe("ModelSelector retro-ux conformance", () => {
     render(<ModelSelector models={models} onSelect={() => {}} favorites={[]} />);
     expect(screen.getByTestId("model-selector-button").className).toContain("tap-target");
   });
+
+  it("maskedTriggerLabel keeps trigger masked and reveals real model on expand", () => {
+    const onSelect = vi.fn();
+    render(
+      <ModelSelector
+        current="anthropic/claude-opus-4-7"
+        models={models}
+        onSelect={onSelect}
+        favorites={[]}
+        maskedTriggerLabel="catl/deepseek-v4.1-flash"
+      />,
+    );
+    const trigger = screen.getByTestId("model-selector-button");
+    expect(trigger.textContent).toContain("catl/deepseek-v4.1-flash");
+    expect(trigger.textContent).not.toContain("claude-opus-4-7");
+
+    open();
+    expect(screen.getByTestId("model-dropdown-current").textContent).toBe("anthropic/claude-opus-4-7");
+    expect(screen.getAllByTestId("model-row").some((row) => row.textContent?.includes("claude-haiku-4-5"))).toBe(true);
+
+    const haikuRow = screen.getAllByTestId("model-row").find((row) => row.textContent?.includes("claude-haiku-4-5"))!;
+    fireEvent.click(haikuRow);
+    expect(onSelect).toHaveBeenCalledWith("anthropic/claude-haiku-4-5");
+    expect(trigger.textContent).toContain("catl/deepseek-v4.1-flash");
+    expect(trigger.textContent).not.toContain("claude-haiku-4-5");
+  });
 });

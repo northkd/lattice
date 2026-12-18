@@ -89,7 +89,7 @@ test('standalone routing selects utility roles before bulk work and passes tier 
   for (let index = 1; index < ordered.length; index++) assert.ok(worker.indexOf(ordered[index - 1]) < worker.indexOf(ordered[index]));
   const commander = text.split('\n').find(line => line.startsWith('- Commander order:'));
   assert.ok(commander.includes(modelPolicy.tiers.commander.models.join(' -> ')));
-  assert.match(text, /gpt-6\.2-astra\(high\)\[1m\].*gpt-6\.2-astra\(xhigh\)\[1m\]/);
+  assert.match(text, /gpt-6\.3-astra\(high\)\[1m\].*gpt-6\.3-astra\(xhigh\)\[1m\].*gpt-6\.3-astra\(max\)\[1m\]/);
   assert.match(text, /confirmation of the exact model \+ effort before executing agy or agy-subagent/);
   assert.match(text, /contact_supervisor.*ask_user/);
 });

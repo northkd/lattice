@@ -1,17 +1,26 @@
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext, SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import fs from 'node:fs';
+import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
-  analyze, appendAttempt, appendEvent, appendNarrow, authorizePublication, buildPacket, ensurePrivateDir, gateClaim,
-  loadState, normalizeAttempt, readLedger, renderPacket, rootDir, saveState, slugify, sha256,
-  upsertClaim, writePrivate,
+  analyze, appendAttempt, appendEvent, appendNarrow, authorizePublication, buildPacket, ensurePrivateDir,
+  evaluateClaimEffectiveState, evaluateConfirmatoryResult, gateClaim, loadState, normalizeAttempt, readLedger,
+  readPublicationAuthorization, recordFormalTestAccess, registerStudyProtocol, renderPacket, revokePublication,
+  rootDir, saveState, slugify, sha256, upsertClaim, writePrivate,
 } from './ledger.mjs';
 import { createWorkflowObserver, readEventsTolerant, validateRunIdentity } from './workflow-progress.mjs';
 import { configureResearch, withScientificRecordLock } from './adoption.mjs';
-import { spawnResearchWorkflow } from './workflow-launch.mjs';
-import { readWorkbenchRecordContext, registerWorkbenchContext } from './workbench-context.mjs';
+import {
+  inspectHostAttestationChannel,
+  isValidTrustedReceiptService,
+  launchAutoResearch,
+  launchClaimProvenanceRun,
+  launchStage3Review,
+} from './workflow-launch.mjs';
+import { readPersistedSessionRestrictions } from './session-restrictions.mjs';
+import { inspectWorkbenchRecordContext, readWorkbenchRecordContext, registerWorkbenchContext, rememberStandaloneStart } from './workbench-context.mjs';
 import { observeStageTurn } from './stage-observer.mjs';
 import { registerDispatchRouter } from './dispatch-router.mjs';
 import { registerDelegationPolicy } from './delegation-policy.mjs';
@@ -22,8 +31,14 @@ import { registerWorkbenchDispatchTool } from './workbench-dispatch-tool.mjs';
 import { registerWorkbenchCommunicationTool } from './workbench-communication-tool.mjs';
 import { recordStageTaskSummary } from './stage-task-summary.mjs';
 import {
-  buildRoundPrompt, gateReview, readMemory, readTrace, recordRound, reviewDir,
+  buildRoundPrompt, evaluateReviewGate, readMemory, readTrace, recordRound, reviewDir,
 } from './reviewer.mjs';
+import {
+  buildProjectKnowledgeView, deleteProjectKnowledgeCache, readProjectKnowledgeCache, writeProjectKnowledgeCache,
+} from './project-knowledge.mjs';
+import {
+  buildColdReadPacket, buildEvidenceAuditPacket, evaluateDeliveryReview, planReviewTrigger,
+} from './delivery-review.mjs';
 
 const STAGE_MAP_FILE = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'stage-role-skill.json');
 
@@ -37,7 +52,11 @@ function reviewStageDir(cwd: string, stageDir: string) {
 }
 
 const STAGE_IDS = ['1-idea', '2-experiment', '3-review', '4-summary', '5-writing'];
-const ACTIONS = ['configure', 'status', 'log', 'claim', 'narrow', 'advise', 'dead-ends', 'report', 'stage', 'review-round', 'review-gate', 'stage-map', 'run', 'claim-gate', 'publish'];
+const ACTIONS = ['configure', 'status', 'log', 'claim', 'narrow', 'advise', 'dead-ends', 'report', 'stage', 'review-round', 'review-gate', 'stage-map', 'run', 'stage3-review', 'claim-provenance', 'claim-gate', 'publish', 'verify-publication', 'revoke-publish', 'scientific-progress', 'preregister', 'evaluate-confirmatory', 'knowledge-view', 'knowledge-cache', 'review-trigger-map', 'delivery-review-packet', 'evaluate-delivery-review'];
+const CLAIM_PROVENANCE_KINDS = ['author', 'review', 'counterexample', 'objection_resolution'];
+const CLAIM_INDEPENDENT_REVIEW_AGENTS = new Set(['research-critic', 'research-reviewer', 'research-auditor', 'research-strategist', 'research-explorer']);
+const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const CALLER_SUPPLIED_TRUSTED_IDENTITY_FIELDS = ['observedModel', 'observedProvider', 'authorModel', 'authorProvider', 'confirmedByUser', 'receiptVerified'];
 const PARAMETERS = {
   type: 'object', additionalProperties: false, required: ['action'],
   properties: {
@@ -58,22 +77,83 @@ const PARAMETERS = {
     authorized: { type: 'boolean' },
     stage: { type: 'string', enum: STAGE_IDS },
     stageDir: { type: 'string' }, round: { type: 'number' }, response: { type: 'string' },
+    runId: { type: 'string' }, childRunId: { type: 'string' }, responseFormat: { type: 'string' },
+    materialsDigest: { type: 'string' }, inputDigest: { type: 'string' },
+    previousMemoryDigest: { type: 'string' }, previousMemoryRaw: { type: 'string' },
+    verifyMaterialsOnDisk: { type: 'boolean' },
+    observedProvider: { type: 'string' }, authorProvider: { type: 'string' },
+    requestedModel: { type: 'string' }, ok: { type: 'boolean' }, revise: { type: 'boolean' },
     observedModel: { type: 'string' }, authorModel: { type: 'string' },
     changedFiles: { type: 'array', items: { type: 'string' } }, focus: { type: 'string' },
     task: { type: 'string' }, maxRounds: { type: 'number' },
     topic: { type: 'string' }, taskDir: { type: 'string' }, maxExplorers: { type: 'number' },
     maxMilestones: { type: 'number' }, stopAfter: { type: 'string', enum: ['plan', 'experiment', 'review'] },
     autoRun: { type: 'boolean' },
+    allowUnattestedCandidate: { type: 'boolean' },
+    reviewerModel: { type: 'string' },
+    requireLiveMatch: { type: 'boolean' },
+    agent: { type: 'string' },
+    model: { type: 'string' },
+    childKey: { type: 'string' },
+    receiptId: { type: 'string' },
+    reviewerId: { type: 'string' },
+    scope: { type: 'string' },
+    objectionId: { type: 'string' },
+    targetReviewReceiptId: { type: 'string' },
+    independentReviewReceiptId: { type: 'string' },
+    outputSchema: { type: 'object', additionalProperties: true },
     claimId: { type: 'string' }, authorFamily: { type: 'string' },
+    evidenceItems: { type: 'array', items: { type: 'object' } },
+    counterexampleScope: { type: 'string' }, expectedCounterexampleScope: { type: 'string' },
+    authorReceiptId: { type: 'string' }, reviewReceiptIds: { type: 'array', items: { type: 'string' } },
+    counterexampleReceiptId: { type: 'string' }, objectionResolutionReceiptIds: { type: 'array', items: { type: 'string' } },
     jury: { type: 'array', items: { type: 'object' } }, counterexample: { type: 'object' },
     unresolvedObligations: { type: 'array', items: { type: 'string' } },
     confirmedByUser: { type: 'boolean' }, note: { type: 'string' },
+    purpose: { type: 'string' }, target: { type: 'string' },
+    authorizationReceiptId: { type: 'string' }, authorizationId: { type: 'string' },
+    acceptanceVersion: { type: 'string' }, expiresAt: { type: 'string' },
+    methodVersion: { type: 'string' }, evalProtocol: { type: 'string' }, split: { type: 'string' },
+    usedForSelection: { type: 'boolean' }, shardGroupId: { type: 'string' }, shardIndex: { type: 'number' },
+    totalShards: { type: 'number' }, shardExitedCleanly: { type: 'boolean' }, receiptVerified: { type: 'boolean' },
+    shardRef: { type: 'string' }, experimentId: { type: 'string' }, replicateId: { type: 'string' },
+    shardId: { type: 'string' }, expectedShardIds: { type: 'array', items: { type: 'string' } },
+    expectedReplicates: { type: 'number' }, isRetry: { type: 'boolean' }, retryOf: { type: 'string' },
+    shardRunId: { type: 'string' },
+    outcomeCategory: { type: 'string' }, judgmentChange: { type: 'object' },
+    postHocExplanation: { type: 'boolean' }, evidenceManifestDigest: { type: 'string' },
+    protocolId: { type: 'string' }, protocolVersion: { type: 'number' }, studyType: { type: 'string' },
+    claimStatement: { type: 'string' }, sampleAndSplit: {}, inclusionExclusionAndInvalidOutputRules: {},
+    baselines: { type: 'array', items: { type: 'object' } }, primaryMetric: { type: 'string' },
+    statisticalMethod: { type: 'string' }, candidateTrials: { type: 'number' }, endToEndBudget: {},
+    stoppingAndSelectionRules: {}, mechanisticBasis: { type: 'string' },
+    predictions: { type: 'array', items: { type: 'string' } }, falsificationConditions: { type: 'array', items: { type: 'string' } },
+    strongestAlternativeExplanation: { type: 'string' }, discriminatingExperiment: { type: 'string' },
+    measurementProtocol: {}, reportingScope: { type: 'string' }, assumptions: { type: 'array', items: { type: 'string' } },
+    proofObligations: { type: 'array', items: { type: 'string' } }, afterViewingResults: { type: 'boolean' },
+    revisionSource: { type: 'string' }, recordTestAccess: { type: 'boolean' }, splitId: { type: 'string' },
+    primaryMetricUsed: { type: 'string' }, exclusionRulesUsed: {}, verifiedReceipts: { type: 'number' },
+    cacheOp: { type: 'string', enum: ['read', 'write', 'delete', 'rebuild'] },
+    expectedCacheVersion: { type: 'number' }, expectedBaseVersion: { type: 'string' },
+    crossProject: { type: 'boolean' }, sourceCwd: { type: 'string' }, revalidate: { type: 'boolean' },
+    triggerType: { type: 'string' }, question: { type: 'string' },
+    projectBudget: { type: 'number' }, estimatedCost: { type: 'number' }, budgetThresholdRatio: { type: 'number' },
+    nonRepeatable: { type: 'boolean' }, remainingOpportunities: { type: 'number' },
+    materialPaths: { type: 'array', items: { type: 'string' } },
+    stage2OutputPaths: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'string' }, description: 'Exact new project-relative output files under taskDir approved for automatic review. Existing files may not be overwritten.' },
+    existingReviews: { type: 'array', items: { type: 'object' } },
+    packetKind: { type: 'string', enum: ['cold-read', 'evidence-audit'] },
+    manuscriptPath: { type: 'string' }, manuscriptPaths: { type: 'array', items: { type: 'string' } },
+    targetObjective: { type: 'string' }, isolationProof: { type: 'object' }, isolationReceiptId: { type: 'string' },
+    authorSummary: {}, authorMemory: {}, authorNotes: {}, otherProjectFiles: {},
+    rawEvidencePaths: { type: 'array', items: { type: 'string' } }, readerUnderstanding: {},
+    coldReadReport: { type: 'object' }, evidenceAuditReport: { type: 'object' }, requireColdRead: { type: 'boolean' },
   },
 };
 
 function contained(cwd: string, target: string) {
   const rel = path.relative(cwd, target);
-  if (rel.startsWith('..' + path.sep) || rel === '..' || path.isAbsolute(rel)) throw new Error('Path outside project');
+  if (rel.startsWith(`..${path.sep}`) || rel === '..' || path.isAbsolute(rel)) throw new Error('Path outside project');
   let current = cwd;
   for (const part of rel.split(path.sep).filter(Boolean)) {
     current = path.join(current, part);
@@ -179,82 +259,371 @@ function recommendationFor(health: any) {
   }
 }
 
-function summary(cwd: string, state: any) {
+function summary(cwd: string, state: any, hostReceiptService?: any) {
   const health = analyze(cwd, state);
   return {
     schema: 'pi-research-loop.status.v1', root: rootDir(cwd),
     charter: state.charter, health,
+    hostAttestation: inspectHostAttestationChannel({ receiptService: hostReceiptService }),
     recent: readLedger(cwd).slice(-5).map((a: any) => ({ seq: a.seq, phase: a.phase, at: a.at, kind: a.kind, signal: a.signal, action: a.action })),
     recommendation: recommendationFor(health),
   };
 }
 
-const AUTO_WORKFLOW = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'workflows', 'auto-research.js');
+function assertNoCallerSuppliedTrustedIdentity(params: any, action: string) {
+  const supplied = CALLER_SUPPLIED_TRUSTED_IDENTITY_FIELDS.filter(field => params?.[field] !== undefined);
+  if (supplied.length > 0) {
+    throw new Error(`trusted_identity_cannot_be_caller_supplied:${action}:${supplied.join(',')}`);
+  }
+}
+
+const verifiedMembers = new Set<string>();
+function checkWorkflowLaunchRestrictions(cwd: string, state: any, ctx: any, { mutating = false, delegating = true, exporting = false } = {}) {
+  const proof = inspectWorkbenchRecordContext(ctx);
+  const memberKey = JSON.stringify([cwd, ctx?.sessionManager?.getSessionId?.()]);
+  if (proof.status === 'ready') verifiedMembers.add(memberKey);
+  if (proof.status !== 'ready' && verifiedMembers.has(memberKey)) return { blocked: true, reason: 'research-workbench-proof-unavailable' };
+  if (proof.status !== 'ready' && proof.status !== 'not-joined') {
+    return { blocked: true, reason: 'error' in proof ? proof.error : 'research-workbench-proof-unavailable' };
+  }
+  const joined = 'context' in proof ? proof.context : null;
+  if (mutating && joined?.researchSession?.readOnly === true) {
+    return { blocked: true, reason: 'read_only_restriction_active' };
+  }
+  const sessionId = ctx?.sessionManager?.getSessionId?.();
+  const charterHash = state?.charter ? sha256(state.charter) : null;
+  if (typeof sessionId === 'string' && sessionId && charterHash) {
+    const persisted = readPersistedSessionRestrictions({ cwd, charterHash, sessionId });
+    if (persisted.status === 'fault') {
+      return { blocked: true, reason: `session_restrictions_fault:${persisted.error ?? 'unavailable'}` };
+    }
+    if ((delegating && persisted.restrictions?.noDelegate) || ((delegating || exporting) && persisted.restrictions?.exportLimited)) {
+      return { blocked: true, reason: 'delegation_or_export_restricted' };
+    }
+    if (mutating && persisted.restrictions?.readOnly) {
+      return { blocked: true, reason: 'read_only_restriction_active' };
+    }
+  }
+  return { blocked: false, joined };
+}
+
 const CAPACITY_SCRIPT = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'scripts', 'explorer-capacity.mjs');
 
-function admitExplorers(requested: number) {
-  try {
-    const out = execFileSync(process.execPath, [CAPACITY_SCRIPT, 'admit', '--requested', String(requested), '--active', '0'], { encoding: 'utf8', timeout: 15000 });
-    return Number(JSON.parse(out).admit) || 0;
-  } catch {
-    return 0;
+function availableMemoryMiB() {
+  if (process.platform === 'linux') {
+    try {
+      const match = /^MemAvailable:\s+(\d+) kB$/m.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
+      if (match) return Math.floor(Number(match[1]) / 1024);
+    } catch { /* Fall back to OS free-memory estimate. */ }
   }
+  return Math.floor(os.freemem() / (1024 * 1024));
+}
+
+function admitExplorers(requested: number) {
+  if (fs.existsSync(CAPACITY_SCRIPT)) {
+    try {
+      const out = execFileSync(process.execPath, [CAPACITY_SCRIPT, 'admit', '--requested', String(requested), '--active', '0'], { encoding: 'utf8', timeout: 15000 });
+      return Number(JSON.parse(out).admit) || 0;
+    } catch {
+      return 0;
+    }
+  }
+  // Fallback when scripts/explorer-capacity.mjs is not packaged: enforce the
+  // same 1 GiB reserve (1024 MiB headroom, ~512 MiB per explorer worker).
+  const headroomMiB = availableMemoryMiB() - 1024;
+  if (headroomMiB < 512) return 0;
+  return Math.min(requested, Math.max(1, Math.floor(headroomMiB / 512)));
 }
 
 /**
  * Launch the end-to-end workflow. The extension is the dispatcher, so the main
  * agent does not have to call Stage 1/2/3 manually.
  */
-async function launchAuto(pi: any, ctx: any, cwd: string, state: any, params: any, observe: (cwd: string, receipt: any, sessionId?: string) => void) {
-  const joined = readWorkbenchRecordContext(ctx);
-  if (joined && !joined.researchSession) return { status: 'blocked', reason: 'The workbench lead must confirm an initial research_dispatch plan with the user. Branch owners may choose subsequent in-scope workflows; the lead does not launch a competing fixed auto-research pipeline.' };
-  const requested = Math.min(Math.max(Number(params.maxExplorers) || 3, 1), 8);
+async function launchAuto(pi: any, ctx: any, cwd: string, state: any, params: any, observe: (cwd: string, receipt: any, sessionId?: string) => void, hostReceiptService?: any) {
+  assertExpectedCharter(state, params.expectedCharterHash);
+  assertNoCallerSuppliedTrustedIdentity(params, 'run');
+  const restriction = checkWorkflowLaunchRestrictions(cwd, state, ctx, { mutating: true });
+  if (restriction.blocked) {
+    return { status: 'blocked', launched: false, accepted: false, computeSkipped: true, reason: restriction.reason };
+  }
+  const joined = restriction.joined;
+  if (joined && !joined.researchSession) return { status: 'blocked', launched: false, accepted: false, computeSkipped: true, reason: 'The workbench lead must confirm an initial research_dispatch plan with the user. Branch owners may choose subsequent in-scope workflows; the lead does not launch a competing fixed auto-research pipeline.' };
+
+  const stopAfter = ['plan', 'experiment', 'review'].includes(params.stopAfter) ? params.stopAfter : 'review';
+  const allowUnattestedCandidate = params.allowUnattestedCandidate === true;
+  const hostAttestation = inspectHostAttestationChannel({ receiptService: hostReceiptService });
+  if (stopAfter === 'review' && !hostAttestation.available && !allowUnattestedCandidate) {
+    return {
+      status: 'blocked',
+      launched: false,
+      accepted: false,
+      candidateOnly: false,
+      computeSkipped: true,
+      reason: 'trusted_host_attestation_channel_unavailable',
+      attestationMode: 'blocked_no_trusted_host_channel',
+      hostAttestation,
+      missingCapabilities: hostAttestation.missingCapabilities,
+      remediation: [
+        'Run inside a trusted host runtime bound via bindTrustedHostReceiptService / registerResearchLoop(..., { trustedHostReceiptService }), or deploy a host-owned workflow run manager.',
+        'Pass stopAfter="plan" or stopAfter="experiment" to run exploratory Stage 1/2 without Stage 3 acceptance, or explicitly pass allowUnattestedCandidate=true to run an unverified candidate-only review.',
+      ],
+    };
+  }
+  const materialPaths = Array.isArray(params.materialPaths) ? params.materialPaths : undefined;
+  if (stopAfter === 'review' && !allowUnattestedCandidate && (!materialPaths || materialPaths.length === 0)) {
+    return {
+      status: 'blocked',
+      launched: false,
+      accepted: false,
+      candidateOnly: false,
+      computeSkipped: true,
+      reason: 'immutable_review_materials_required',
+      attestationMode: 'blocked_missing_immutable_materials',
+      hostAttestation,
+      remediation: [
+        'Pass project-relative materialPaths to freeze immutable snapshots before launching Stage 3 review, or pass stopAfter="experiment" / allowUnattestedCandidate=true.',
+      ],
+    };
+  }
+
+  // Validate without creating a directory for a request the host might reject.
+  const taskDir = contained(cwd, path.resolve(cwd, params.taskDir || path.join('research', 'tasks', slugify(state.charter.objective))));
+  if (taskDir === cwd) throw new Error('Task directory must be below project root');
+  const requested = Math.min(Math.max(Math.trunc(Number(params.maxExplorers) || 3), 1), 6);
   const admitted = admitExplorers(requested);
   if (!admitted) {
-    return { status: 'blocked', reason: 'no memory headroom (1 GiB reserve); retry after resources free up', requested };
+    return { status: 'blocked', launched: false, accepted: false, computeSkipped: true, reason: 'no memory headroom (1 GiB reserve); retry after resources free up', requested };
   }
-  const taskDir = params.taskDir || path.join(cwd, 'research', 'tasks', slugify(state.charter.objective));
-  fs.mkdirSync(taskDir, { recursive: true, mode: 0o700 });
   const runArgs = {
     topic: params.topic || state.charter.objective,
     taskDir,
     maxExplorers: admitted,
+    ...(Array.isArray(params.stage2OutputPaths) ? { stage2OutputPaths: params.stage2OutputPaths } : {}),
     maxMilestones: Math.min(Math.max(Number(params.maxMilestones) || 2, 1), 6),
     maxRounds: Math.min(Math.max(Number(params.maxRounds) || 4, 1), 4),
-    stopAfter: params.stopAfter || 'review',
+    stopAfter,
+    ...(typeof params.reviewerModel === 'string' && params.reviewerModel.trim() ? { reviewerModel: params.reviewerModel.trim() } : {}),
   };
   const launchId = randomUUID();
+  const runId = typeof params.runId === 'string' && params.runId.trim() ? params.runId.trim() : `auto-${launchId.slice(0, 12)}`;
   const parentSessionId = ctx?.sessionManager?.getSessionId?.();
   const charterRevision = state.charter.revision;
+  const charterHash = sha256(state.charter);
   const configuration = loadStageMap();
-  appendEvent(cwd, 'auto-run', { ...runArgs, launchId, parentSessionId, charterRevision });
+  const reviewMode = hostAttestation.available ? 'host_attested' : 'unattested_candidate_only';
+  const beforeSpawn = () => appendEvent(cwd, 'auto-run', { ...runArgs, runId, launchId, parentSessionId, charterRevision, attestationMode: stopAfter === 'review' ? reviewMode : 'stage3_not_run' });
+  let launched: any = null;
   let result: any;
   let error: string | undefined;
   try {
-    result = await spawnResearchWorkflow({ pi, ctx, cwd, params: { workflow: AUTO_WORKFLOW, args: runArgs, cwd, async: true } });
+    launched = await launchAutoResearch({
+      beforeSpawn,
+      pi,
+      ctx,
+      cwd,
+      charterHash,
+      runId,
+      stageDir: params.stageDir ?? 'review-stage',
+      runArgs,
+      materialPaths,
+      materialBundle: null,
+      requireLiveMatch: params.requireLiveMatch !== false,
+      allowUnattestedCandidate,
+      receiptService: hostReceiptService,
+    });
+    if (launched.launched === false) {
+      return { ...launched, admitted };
+    }
+    result = launched.result;
   } catch (e: any) {
+    if (e?.requestId) {
+      appendEvent(cwd, 'auto-run-unconfirmed', { launchId, runId, requestId: e.requestId });
+      return { status: 'unconfirmed', requestId: e.requestId, runId, retrySafe: false, accepted: false };
+    }
     error = e?.message ?? String(e);
   }
-  const receipt: any = { at: new Date().toISOString(), launchId, parentSessionId, charterRevision, configuration, admitted, runArgs, error, result };
+  const attestationMode = launched?.attestationMode ?? (stopAfter === 'review' ? 'unattested_candidate_only' : 'stage3_not_run');
+  const candidateOnly = launched?.candidateOnly === true;
+  const receipt: any = { at: new Date().toISOString(), launchId, runId, parentSessionId, charterRevision, configuration, admitted, runArgs, attestationMode, candidateOnly, hostAttestation, error, result };
   const confirmed = typeof result?.details?.runId === 'string' && typeof result?.details?.asyncDir === 'string';
   try {
     ensurePrivateDir(rootDir(cwd));
     const starts = readEventsTolerant(path.join(rootDir(cwd), 'events.jsonl')).filter((event: any) => event.kind === 'auto-run');
     // A late RPC response must not replace the newer launch's recovery receipt.
-    if (starts.at(-1)?.detail?.launchId === launchId) writePrivate(path.join(rootDir(cwd), 'auto-run.json'), JSON.stringify(receipt, null, 2) + '\n');
+    if (starts.at(-1)?.detail?.launchId === launchId) writePrivate(path.join(rootDir(cwd), 'auto-run.json'), `${JSON.stringify(receipt, null, 2)}\n`);
     if (confirmed) observe(cwd, receipt, parentSessionId);
   } catch (e: any) {
-    return { ...(confirmed ? { launched: true } : { status: 'unconfirmed' }), tracking: 'unavailable', reason: e?.message ?? String(e), admitted, runArgs, result };
+    return { ...(confirmed ? { launched: true } : { status: 'unconfirmed' }), tracking: 'unavailable', reason: e?.message ?? String(e), runId, admitted, runArgs, accepted: false, attestationMode, candidateOnly, hostAttestation, result };
   }
-  if (error || !confirmed) return { status: 'unconfirmed', reason: error ?? 'RPC did not confirm a workflow identity; inspect existing runs before retrying', admitted, runArgs, result };
-  return { launched: true, admitted, runArgs, result };
+  if (error || !confirmed) return { status: 'unconfirmed', reason: error ?? 'RPC did not confirm a workflow identity; inspect existing runs before retrying', runId, admitted, runArgs, accepted: false, attestationMode, candidateOnly, hostAttestation, result };
+  return {
+    launched: true,
+    runId,
+    admitted,
+    runArgs,
+    accepted: false,
+    attestationMode,
+    candidateOnly,
+    hostAttestation,
+    ...(launched?.materialBundle ? { initialMaterialsDigest: launched.materialBundle.materialsDigest } : {}),
+    result,
+  };
 }
 
-function dispatchHint(cwd: string, state: any, packet: any) {
+async function launchStage3ToolAction(pi: any, ctx: any, cwd: string, state: any, params: any, observe: (cwd: string, receipt: any, sessionId?: string) => void, hostReceiptService?: any) {
+  assertExpectedCharter(state, params.expectedCharterHash);
+  assertNoCallerSuppliedTrustedIdentity(params, 'stage3-review');
+  const restriction = checkWorkflowLaunchRestrictions(cwd, state, ctx, { mutating: true });
+  if (restriction.blocked) {
+    return { status: 'blocked', launched: false, accepted: false, computeSkipped: true, reason: restriction.reason };
+  }
+  const task = typeof params.task === 'string' && params.task.trim() ? params.task.trim() : '';
+  if (!task) throw new Error('stage3-review requires a non-empty task');
+  const stageDir = typeof params.stageDir === 'string' && params.stageDir.trim() ? params.stageDir.trim() : 'review-stage';
+  const maxRounds = Math.min(Math.max(Number(params.maxRounds) || 4, 1), 4);
+  const runId = typeof params.runId === 'string' && params.runId.trim() ? params.runId.trim() : `stage3-${randomUUID().slice(0, 12)}`;
+  const charterHash = sha256(state.charter);
+  const parentSessionId = ctx?.sessionManager?.getSessionId?.();
+  const launched = await launchStage3Review({
+    pi,
+    ctx,
+    cwd,
+    charterHash,
+    runId,
+    stageDir,
+    task,
+    materialBundle: null,
+    materialPaths: Array.isArray(params.materialPaths) ? params.materialPaths : undefined,
+    maxRounds,
+    focus: typeof params.focus === 'string' ? params.focus : undefined,
+    reviewerModel: typeof params.reviewerModel === 'string' && params.reviewerModel.trim() ? params.reviewerModel.trim() : undefined,
+    requireLiveMatch: params.requireLiveMatch !== false,
+    allowUnattestedCandidate: params.allowUnattestedCandidate === true,
+    receiptService: hostReceiptService,
+  });
+  if (launched.launched === false) {
+    return launched;
+  }
+  appendEvent(cwd, 'stage3-review-run', {
+    runId: launched.runId,
+    stageDir,
+    parentSessionId,
+    charterRevision: state.charter.revision,
+    attestationMode: launched.attestationMode,
+    candidateOnly: launched.candidateOnly,
+    materialsDigest: launched.materialBundle?.materialsDigest ?? null,
+  });
+  const confirmed = typeof launched.result?.details?.runId === 'string' && typeof launched.result?.details?.asyncDir === 'string';
+  if (confirmed) {
+    try {
+      observe(cwd, { runId: launched.result.details.runId, asyncDir: launched.result.details.asyncDir, parentSessionId, charterRevision: state.charter.revision }, parentSessionId);
+    } catch { /* Progress observation is best effort; attestation hooks remain authoritative. */ }
+  }
+  return {
+    launched: true,
+    runId: launched.runId,
+    stageDir,
+    accepted: false,
+    candidateOnly: launched.candidateOnly,
+    attestationMode: launched.attestationMode,
+    hostAttestation: launched.hostAttestation,
+    materialsDigest: launched.materialBundle?.materialsDigest ?? null,
+    result: launched.result,
+  };
+}
+
+async function launchClaimProvenanceToolAction(pi: any, ctx: any, cwd: string, state: any, params: any, hostReceiptService?: any) {
+  assertExpectedCharter(state, params.expectedCharterHash);
+  assertNoCallerSuppliedTrustedIdentity(params, 'claim-provenance');
+  const kind = typeof params.kind === 'string' ? params.kind.trim() : '';
+  if (!CLAIM_PROVENANCE_KINDS.includes(kind)) {
+    throw new Error(`claim-provenance kind must be one of: ${CLAIM_PROVENANCE_KINDS.join(', ')}`);
+  }
+  const restriction = checkWorkflowLaunchRestrictions(cwd, state, ctx, { mutating: true });
+  if (restriction.blocked) {
+    return { status: 'blocked', launched: false, accepted: false, computeSkipped: true, reason: restriction.reason };
+  }
+  const claimId = typeof (params.claimId ?? params.id) === 'string' ? String(params.claimId ?? params.id).trim() : '';
+  if (!claimId) throw new Error('claim-provenance requires claimId');
+  const claim = (state.claims ?? []).find((item: any) => item.id === claimId);
+  if (!claim) throw new Error(`claim not found in frozen state: ${claimId}`);
+  const manifestDigest = claim.evidenceManifest?.manifestDigest;
+  if (typeof manifestDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(manifestDigest)) {
+    throw new Error(`claim "${claimId}" lacks a frozen evidenceManifest digest`);
+  }
+  if (params.evidenceManifestDigest !== undefined && params.evidenceManifestDigest !== manifestDigest) {
+    throw new Error('claim_manifest_digest_mismatch');
+  }
+  const agent = typeof params.agent === 'string' ? params.agent.trim() : '';
+  if (!AGENT_NAME_RE.test(agent)) {
+    throw new Error('claim-provenance requires a valid agent name');
+  }
+  if (kind !== 'author' && !CLAIM_INDEPENDENT_REVIEW_AGENTS.has(agent)) {
+    throw new Error(`claim-provenance role isolation violation: kind="${kind}" requires an independent reviewer/analysis role (${[...CLAIM_INDEPENDENT_REVIEW_AGENTS].join(', ')})`);
+  }
+  const task = typeof params.task === 'string' && params.task.trim() ? params.task.trim() : '';
+  if (!task) throw new Error('claim-provenance requires a non-empty task');
+
+  const charterHash = sha256(state.charter);
+  const claimRevision = Number.isInteger(claim.revision) && claim.revision >= 1 ? claim.revision : 1;
+  const launched = await launchClaimProvenanceRun({
+    pi,
+    ctx,
+    cwd,
+    charterHash,
+    claimId,
+    claimRevision,
+    manifestDigest,
+    kind,
+    receiptId: typeof params.receiptId === 'string' && params.receiptId.trim() ? params.receiptId.trim() : undefined,
+    childKey: typeof params.childKey === 'string' && params.childKey.trim() ? params.childKey.trim() : undefined,
+    agent,
+    task,
+    model: typeof params.model === 'string' && params.model.trim() ? params.model.trim() : undefined,
+    outputSchema: params.outputSchema && typeof params.outputSchema === 'object' ? params.outputSchema : undefined,
+    reviewerId: typeof params.reviewerId === 'string' && params.reviewerId.trim() ? params.reviewerId.trim() : undefined,
+    scope: typeof params.scope === 'string' ? params.scope : undefined,
+    objectionId: typeof params.objectionId === 'string' && params.objectionId.trim() ? params.objectionId.trim() : undefined,
+    targetReviewReceiptId: typeof params.targetReviewReceiptId === 'string' && params.targetReviewReceiptId.trim() ? params.targetReviewReceiptId.trim() : undefined,
+    independentReviewReceiptId: typeof params.independentReviewReceiptId === 'string' && params.independentReviewReceiptId.trim() ? params.independentReviewReceiptId.trim() : undefined,
+    receiptService: hostReceiptService,
+  });
+  if (launched.launched === false) {
+    return launched;
+  }
+  appendEvent(cwd, 'claim-provenance-run', {
+    claimId,
+    claimRevision,
+    kind,
+    receiptId: launched.receiptId,
+    childKey: launched.childKey,
+    agent,
+    manifestDigest,
+    parentSessionId: ctx?.sessionManager?.getSessionId?.() ?? null,
+    charterRevision: state.charter.revision,
+    attestationMode: launched.attestationMode,
+  });
+  return {
+    launched: true,
+    accepted: false,
+    candidateOnly: false,
+    attestationMode: launched.attestationMode,
+    hostAttestation: launched.hostAttestation,
+    claimId,
+    claimRevision,
+    kind,
+    manifestDigest,
+    receiptId: launched.receiptId,
+    childKey: launched.childKey,
+    result: launched.result,
+  };
+}
+
+function dispatchHint(cwd: string, packet: any) {
   const packetPath = path.join(rootDir(cwd), 'packets', `packet-${Date.now()}.md`);
   const text = renderPacket(packet);
   ensurePrivateDir(path.dirname(packetPath));
-  fs.writeFileSync(packetPath, text + '\n', { mode: 0o600, flag: 'wx' });
+  fs.writeFileSync(packetPath, `${text}\n`, { mode: 0o600, flag: 'wx' });
   return {
     packetPath,
     text,
@@ -278,7 +647,11 @@ function dispatchHint(cwd: string, state: any, packet: any) {
   };
 }
 
-export default function registerResearchLoop(pi: ExtensionAPI) {
+export default function registerResearchLoop(pi: ExtensionAPI, hostRuntime?: { trustedHostReceiptService?: any }) {
+  const hostReceiptService = hostRuntime?.trustedHostReceiptService;
+  if (hostReceiptService !== undefined && !isValidTrustedReceiptService(hostReceiptService)) {
+    throw new Error('invalid-trusted-host-receipt-service');
+  }
   registerDispatchRouter(pi);
   registerHpcMailGuard(pi);
   registerSubagentFanout(pi);
@@ -292,7 +665,7 @@ export default function registerResearchLoop(pi: ExtensionAPI) {
   const observers = new Map<string, ReturnType<typeof createWorkflowObserver>>();
   const observe = (cwd: string, receipt: any, sessionId?: string) => {
     const details = receipt?.result?.details ?? receipt;
-    const runId = receipt?.runId ?? details?.runId;
+    const runId = details?.runId ?? receipt?.runId;
     const originalDir = receipt?.asyncDir ?? details?.asyncDir;
     if (typeof originalDir !== 'string') throw new Error('Workflow receipt has no confirmed asyncDir');
     if (fs.lstatSync(originalDir).isSymbolicLink()) throw new Error('Workflow receipt directory is a symlink');
@@ -321,13 +694,15 @@ export default function registerResearchLoop(pi: ExtensionAPI) {
     if (!observer.isClosed()) observers.set(runId, observer);
   };
   const clearObservers = () => { for (const observer of observers.values()) observer.stop(); observers.clear(); };
-  pi.on('session_start', async (_event, ctx) => {
+  pi.on('session_start', async (event: SessionStartEvent, ctx: ExtensionContext) => {
     clearObservers();
+    try { rememberStandaloneStart(event, ctx); } catch { return; }
     const cwd = fs.realpathSync(ctx.cwd ?? process.cwd());
     const sessionId = ctx.sessionManager?.getSessionId?.();
     if (!sessionId) return;
     try {
       contained(cwd, rootDir(cwd));
+      if (checkWorkflowLaunchRestrictions(cwd, loadState(cwd), ctx, { mutating: true, delegating: false }).blocked) return;
       const records = readEventsTolerant(path.join(rootDir(cwd), 'events.jsonl'));
       const ended = new Set(records.filter((event: any) => event.kind === 'run-outcome' && ['completed', 'failed', 'stopped', 'blocked'].includes(event.detail?.status)).map((event: any) => event.detail.runId));
       const candidates = records.filter((event: any) => event.kind === 'run-registered' && event.detail?.parentSessionId === sessionId && !ended.has(event.detail?.runId) && typeof event.detail?.asyncDir === 'string').map((event: any) => event.detail);
@@ -345,7 +720,7 @@ export default function registerResearchLoop(pi: ExtensionAPI) {
     try {
       const cwd = fs.realpathSync(ctx?.cwd ?? process.cwd());
       const context = readWorkbenchRecordContext(ctx);
-      if (!context) return;
+      if (!context || checkWorkflowLaunchRestrictions(cwd, loadState(cwd), ctx, { mutating: true, delegating: false }).blocked) return;
       const prompt = event?.messageType === 'user' && typeof event.prompt === 'string' ? event.prompt.slice(0, 4000) : '';
       const buffer = bufferFor(context.sessionId);
       buffer.promptAt = new Date().toISOString();
@@ -367,7 +742,7 @@ export default function registerResearchLoop(pi: ExtensionAPI) {
     try {
       const cwd = fs.realpathSync(ctx?.cwd ?? process.cwd());
       const context = readWorkbenchRecordContext(ctx);
-      if (!context) return;
+      if (!context || checkWorkflowLaunchRestrictions(cwd, loadState(cwd), ctx, { mutating: true, delegating: false }).blocked) return;
       const buffer = bufferFor(context.sessionId);
       const tools = buffer.tools.slice(buffer.turnStart);
       // Classify against the actual prompt/tool observation time. Using the
@@ -391,23 +766,37 @@ export default function registerResearchLoop(pi: ExtensionAPI) {
       try {
         const action = params.action;
         if (params.attemptId !== undefined && action !== 'log') throw new Error('attemptId is supported only for the log action');
+        // Tool callers can bypass the interactive tool_call hook. Check local writes
+        // separately from delegation, so noDelegate still permits ledger updates.
+        if (!['status', 'report', 'stage-map', 'review-trigger-map', 'scientific-progress', 'evaluate-confirmatory'].includes(action)) {
+          const delegating = ['run', 'stage3-review', 'claim-provenance'].includes(action)
+            || (action === 'configure' && params.autoRun === true);
+          const restriction = checkWorkflowLaunchRestrictions(cwd, loadState(cwd), ctx, { mutating: true, delegating, exporting: action === 'publish' });
+          if (restriction.blocked) return { status: 'blocked', launched: false, accepted: false, computeSkipped: true, reason: restriction.reason };
+        }
         if (action === 'configure') {
           const prior = loadState(cwd);
           assertExpectedCharter(prior, params.expectedCharterHash);
-          if (prior?.charter?.revision && ctx?.hasUI && params.authorized !== true) {
-            const ok = await ctx.ui.confirm('Replace frozen research charter', 'Replacing the objective or success criteria can change what counts as progress. Only the user should approve this. Continue?');
-            if (!ok) throw new Error('Human approval required to replace a frozen charter');
+          const proposed = structuredClone(params);
+          if (prior?.charter) {
+            const details = JSON.stringify({ cwd, previous: prior.charter, proposed }, null, 2);
+            if (!ctx?.hasUI || typeof ctx.ui?.confirm !== 'function'
+                || await ctx.ui.confirm('Replace frozen research charter', details) !== true) {
+              throw new Error('Human approval required to replace a frozen charter');
+            }
+            const current = checkWorkflowLaunchRestrictions(cwd, prior, ctx, { mutating: true, delegating: proposed.autoRun === true });
+            if (current.blocked) throw new Error(current.reason);
           }
-          const { state } = configureResearch(cwd, params, { expectedCharterHash: sha256(prior?.charter ?? null) });
-          if (params.autoRun === true) {
-            const launched = await launchAuto(pi, ctx, cwd, state, params, observe);
-            return { ...summary(cwd, state), autoRun: launched };
+          const { state } = configureResearch(cwd, proposed, { expectedCharterHash: sha256(prior?.charter ?? null) });
+          if (proposed.autoRun === true) {
+            const launched = await launchAuto(pi, ctx, cwd, state, { ...proposed, expectedCharterHash: undefined }, observe, hostReceiptService);
+            return { ...summary(cwd, state, hostReceiptService), autoRun: launched };
           }
-          return summary(cwd, state);
+          return summary(cwd, state, hostReceiptService);
         }
         if (action === 'status' || action === 'report') {
           const state = requireState(cwd);
-          return summary(cwd, state);
+          return summary(cwd, state, hostReceiptService);
         }
         if (action === 'log') {
           const attempt = normalizeAttempt({ ...params, action: params.actionText });
@@ -425,8 +814,8 @@ export default function registerResearchLoop(pi: ExtensionAPI) {
         }
         if (action === 'claim') {
           return updateResearchState(cwd, params, state => {
-            const claim = upsertClaim(state, params);
-            return { claim, health: analyze(cwd, state) };
+            const claim = upsertClaim(state, params, { cwd });
+            return { claim, effective: evaluateClaimEffectiveState(cwd, state, claim.id, { verifyFiles: false, readOnly: true }), health: analyze(cwd, state) };
           });
         }
         if (action === 'dead-ends' || action === 'advise') {
@@ -438,37 +827,158 @@ export default function registerResearchLoop(pi: ExtensionAPI) {
             mode: wantUnstick ? 'dead-ends' : 'recent',
             limit: params.limit,
           });
-          return { packet, ...dispatchHint(cwd, state, packet) };
+          return { packet, ...dispatchHint(cwd, packet) };
         }
         if (action === 'claim-gate') {
           return updateResearchState(cwd, params, state => {
-            const acceptance = gateClaim(state, params);
-            return { acceptance, health: analyze(cwd, state) };
+            const acceptance = gateClaim(state, params, { cwd });
+            appendEvent(cwd, 'claim-gate', {
+              claimId: acceptance.claimId,
+              claimRevision: acceptance.claimRevision,
+              acceptanceVersion: acceptance.acceptanceVersion,
+              verdict: acceptance.verdict,
+              diagnostics: acceptance.diagnostics,
+            });
+            return {
+              acceptance,
+              effective: evaluateClaimEffectiveState(cwd, state, acceptance.claimId, { verifyFiles: false, readOnly: true }),
+              health: analyze(cwd, state),
+            };
+          });
+        }
+        if (action === 'verify-publication') {
+          const state = requireState(cwd);
+          const claimId = params.claimId ?? params.id;
+          return readPublicationAuthorization(cwd, state, claimId, {
+            purpose: params.purpose,
+            target: params.target,
+          });
+        }
+        if (action === 'revoke-publish') {
+          return updateResearchState(cwd, params, state => {
+            const revoked = revokePublication(state, params, { cwd });
+            appendEvent(cwd, 'publish-revoked', {
+              claimId: revoked.claimId,
+              authorizationId: revoked.revocation?.authorizationId ?? null,
+              acceptanceVersion: revoked.revocation?.acceptanceVersion ?? null,
+              reason: revoked.revocation?.reason ?? null,
+            });
+            return revoked;
           });
         }
         if (action === 'publish') {
+          const claimId = params.claimId ?? params.id;
+          const purpose = typeof params.purpose === 'string' && params.purpose.trim() ? params.purpose.trim() : null;
+          const target = typeof params.target === 'string' && params.target.trim() ? params.target.trim() : null;
+          if (!purpose || !target) {
+            return {
+              status: 'blocked',
+              authorized: false,
+              claimId: claimId ?? null,
+              reason: 'publication_scope_required',
+              diagnostics: ['publication authorization requires explicit purpose and target'],
+            };
+          }
           const candidate = withScientificRecordLock(cwd, () => {
             const state = requireState(cwd);
             assertExpectedCharter(state, params.expectedCharterHash);
-            const claim = (state.claims ?? []).find((item: any) => item.id === (params.claimId ?? params.id));
-            if (!claim || claim.acceptance?.verdict !== 'accepted') throw new Error('Publication requires an internally accepted claim');
-            return { charterHash: sha256(state.charter), claimId: claim.id, claimHash: sha256(claim), statement: claim.statement };
+            const effective = evaluateClaimEffectiveState(cwd, state, claimId, { verifyFiles: true });
+            const claim = (state.claims ?? []).find((item: any) => item.id === claimId);
+            if (!claim || !effective.internallyAccepted) {
+              return { blocked: true, effective };
+            }
+            return {
+              blocked: false,
+              charterHash: sha256(state.charter),
+              claimId: claim.id,
+              claimRevision: claim.revision,
+              manifestDigest: claim.evidenceManifest?.manifestDigest,
+              acceptanceVersion: claim.acceptance?.acceptanceVersion,
+              claimHash: sha256(claim),
+              statement: claim.statement,
+              evidencePaths: claim.evidence ?? [],
+              purpose,
+              target,
+            };
           });
-          let confirmed = params.confirmedByUser === true;
-          if (ctx?.hasUI) {
-            confirmed = await ctx.ui.confirm('Authorize external publication', `Claim ${candidate.claimId}: ${candidate.statement}\n\nThis marks this claim version as externally publishable. Internal acceptance is not publication. Only the user can approve this.`);
+          if (candidate.blocked) {
+            return {
+              status: candidate.effective?.fault ? 'fault' : 'blocked',
+              ...(candidate.effective?.fault ? { fault: candidate.effective.fault } : {}),
+              authorized: false,
+              claimId: claimId ?? null,
+              reason: candidate.effective?.acceptanceStatus ?? 'not_accepted',
+              diagnostics: candidate.effective?.diagnostics ?? ['Publication requires a currently effective internally accepted claim'],
+              remediation: candidate.effective?.remediation ?? [],
+            };
           }
-          if (!confirmed) throw new Error('Publication requires explicit user confirmation');
+          let uiConfirmed = false;
+          if (ctx?.hasUI) {
+            const promptBody = [
+              `Claim: ${candidate.claimId} (revision ${candidate.claimRevision})`,
+              `Statement: ${candidate.statement}`,
+              `Acceptance version: ${candidate.acceptanceVersion}`,
+              `Evidence manifest: ${candidate.manifestDigest}`,
+              `Evidence files: ${(candidate.evidencePaths ?? []).join(', ') || '(none)'}`,
+              `Purpose: ${candidate.purpose}`,
+              `Target: ${candidate.target}`,
+              '',
+              'This records a local publication authorization bound strictly to this version and scope. It does not send anything externally.',
+            ].join('\n');
+            uiConfirmed = (await ctx.ui.confirm('Authorize local publication', promptBody)) === true;
+            if (!uiConfirmed) {
+              return {
+                status: 'declined',
+                authorized: false,
+                claimId: candidate.claimId,
+                acceptanceVersion: candidate.acceptanceVersion,
+                reason: 'user_declined_confirmation',
+              };
+            }
+          }
           return updateResearchState(cwd, params, state => {
             const claim = (state.claims ?? []).find((item: any) => item.id === candidate.claimId);
-            if (sha256(state.charter) !== candidate.charterHash || sha256(claim ?? null) !== candidate.claimHash) throw new Error('Claim or research charter changed; reload and confirm publication again');
-            return { publication: authorizePublication(state, { ...params, confirmedByUser: true }) };
+            if (sha256(state.charter) !== candidate.charterHash || sha256(claim ?? null) !== candidate.claimHash) {
+              return {
+                status: 'blocked',
+                authorized: false,
+                claimId: candidate.claimId,
+                acceptanceVersion: candidate.acceptanceVersion,
+                reason: 'claim_or_charter_changed_during_confirmation',
+                diagnostics: ['Claim or research charter changed during confirmation; reload and confirm again'],
+              };
+            }
+            const res = authorizePublication(state, { ...params, purpose, target }, {
+              cwd,
+              uiConfirmed,
+              uiConfirmedBinding: uiConfirmed ? candidate : undefined,
+            });
+            if (res.authorized === true) {
+              appendEvent(cwd, 'publish-authorized', {
+                claimId: candidate.claimId,
+                claimRevision: candidate.claimRevision,
+                acceptanceVersion: candidate.acceptanceVersion,
+                authorizationId: res.publication?.authorizationId,
+                purpose,
+                target,
+                confirmationChannel: res.publication?.confirmationChannel,
+              });
+            }
+            return res;
           });
         }
         if (action === 'run') {
           const state = requireState(cwd);
-          const launched = await launchAuto(pi, ctx, cwd, state, params, observe);
+          const launched = await launchAuto(pi, ctx, cwd, state, params, observe, hostReceiptService);
           return launched;
+        }
+        if (action === 'stage3-review') {
+          const state = requireState(cwd);
+          return await launchStage3ToolAction(pi, ctx, cwd, state, params, observe, hostReceiptService);
+        }
+        if (action === 'claim-provenance') {
+          const state = requireState(cwd);
+          return await launchClaimProvenanceToolAction(pi, ctx, cwd, state, params, hostReceiptService);
         }
         if (action === 'stage') {
           // Record which ARIS stage is now active. The loop does not decide
@@ -487,51 +997,167 @@ export default function registerResearchLoop(pi: ExtensionAPI) {
             return { stage: params.stage, mapping: map.stages?.[params.stage] ?? null, health: analyze(cwd, state) };
           });
         }
+        if (action === 'scientific-progress') {
+          const state = requireState(cwd);
+          const health = analyze(cwd, state);
+          return {
+            diagnosticOnly: true,
+            autoActionsTriggered: false,
+            executionHealth: {
+              level: health.level,
+              sincePositive: health.sincePositive,
+              phaseAttempts: health.phaseAttempts,
+              reasons: health.reasons,
+            },
+            scientificProgress: health.scientificProgress,
+          };
+        }
+        if (action === 'preregister') {
+          return updateResearchState(cwd, params, state => {
+            if (params.recordTestAccess === true) {
+              const protocol = recordFormalTestAccess(state, {
+                protocolId: params.protocolId,
+                splitId: params.splitId,
+                usedForSelection: params.usedForSelection === true,
+              });
+              appendEvent(cwd, 'protocol-test-access', { protocolId: protocol.protocolId, splitId: params.splitId ?? null, usedForSelection: params.usedForSelection === true });
+              return { protocol };
+            }
+            const protocol = registerStudyProtocol(state, params);
+            appendEvent(cwd, 'preregister', {
+              protocolId: protocol.protocolId,
+              version: protocol.version,
+              studyType: protocol.studyType,
+              frozen: protocol.frozen,
+              postHoc: protocol.postHoc,
+              missingFields: protocol.missingFields,
+            });
+            return { protocol };
+          });
+        }
+        if (action === 'evaluate-confirmatory') {
+          const state = requireState(cwd);
+          return evaluateConfirmatoryResult(state, params);
+        }
+        if (action === 'knowledge-view') {
+          const state = requireState(cwd);
+          return buildProjectKnowledgeView(cwd, state, {
+            crossProject: params.crossProject,
+            sourceCwd: params.sourceCwd,
+          });
+        }
+        if (action === 'knowledge-cache') {
+          const op = params.cacheOp ?? 'read';
+          if (op === 'delete') return deleteProjectKnowledgeCache(cwd);
+          const state = requireState(cwd);
+          if (op === 'read') {
+            return readProjectKnowledgeCache(cwd, state, {
+              crossProject: params.crossProject,
+              sourceCwd: params.sourceCwd,
+              revalidate: params.revalidate,
+            });
+          }
+          if (op === 'write' || op === 'rebuild') {
+            return writeProjectKnowledgeCache(cwd, state, {
+              crossProject: params.crossProject,
+              sourceCwd: params.sourceCwd,
+              expectedCacheVersion: params.expectedCacheVersion,
+              expectedBaseVersion: params.expectedBaseVersion,
+            });
+          }
+          throw new Error(`unsupported cacheOp: ${op}`);
+        }
+        if (action === 'review-trigger-map') {
+          const state = requireState(cwd);
+          return planReviewTrigger(cwd, state, params);
+        }
+        if (action === 'delivery-review-packet') {
+          const state = requireState(cwd);
+          const packetKind = params.packetKind ?? 'cold-read';
+          if (packetKind === 'cold-read') return buildColdReadPacket(cwd, state, params);
+          if (packetKind === 'evidence-audit') return buildEvidenceAuditPacket(cwd, state, params);
+          throw new Error(`unsupported packetKind: ${packetKind}`);
+        }
+        if (action === 'evaluate-delivery-review') {
+          const state = requireState(cwd);
+          return evaluateDeliveryReview(params, {
+            cwd,
+            charterHash: state?.charter ? sha256(state.charter) : null,
+          });
+        }
         if (action === 'stage-map') {
           const map = loadStageMap();
-          return { schema: map.schema ?? 'pi-research-loop.stage-role-skill.v1', stages: map.stages ?? {}, globalRules: map.globalRules ?? [] };
+          return { schema: map.schema ?? 'pi-research-loop.stage-role-skill.v1', stages: map.stages ?? {}, globalRules: map.globalRules ?? [], reviewTriggers: map.reviewTriggers ?? {} };
         }
         if (action === 'review-round') {
-          // One round of the native multi-agent review loop. The caller (main
-          // agent) has already dispatched research-critic and obtained the
-          // response; this records it with its observed model and maintains the
-          // REVIEWER_MEMORY.md chain that ARIS expects from a threaded reviewer.
           requireState(cwd);
           const round = Number(params.round);
           if (!Number.isInteger(round) || round < 1) throw new Error('round must be a positive integer');
           const stageDir = params.stageDir ?? 'review-stage';
+          const runId = typeof params.runId === 'string' && params.runId.trim() ? params.runId.trim() : undefined;
           const previous = round > 1 ? readMemory(cwd, stageDir) : null;
           if (round > 1 && !previous) throw new Error(`round ${round} requires REVIEWER_MEMORY.md from round ${round - 1} in ${stageDir}`);
-          // The memory chain must be verifiable, not just present: link this
-          // round to the previous round's response digest.
-          const previousTrace = round > 1 ? readTrace(cwd, stageDir, round - 1) : null;
+          const previousTrace = round > 1 ? readTrace(cwd, stageDir, round - 1, runId) : null;
           if (round > 1 && !previousTrace) throw new Error(`round ${round} requires the round ${round - 1} trace`);
           if (params.task && round === 1) {
-            // Persist the round-1 prompt alongside the trace for auditability.
             const promptPath = path.join(reviewStageDir(cwd, stageDir), `round-${round}-prompt.md`);
             ensurePrivateDir(path.dirname(promptPath));
-            fs.writeFileSync(promptPath, buildRoundPrompt({ round, task: params.task, focus: params.focus }), { mode: 0o600, flag: 'wx' });
+            if (!fs.existsSync(promptPath)) {
+              fs.writeFileSync(promptPath, buildRoundPrompt({ round, task: params.task, focus: params.focus, previousMemory: previous }), { mode: 0o600, flag: 'wx' });
+            }
           }
           const result = recordRound(cwd, stageDir, {
+            runId,
             round,
+            childRunId: params.childRunId,
             observedModel: params.observedModel,
+            observedProvider: params.observedProvider,
+            requestedModel: params.requestedModel,
             response: params.response,
+            responseFormat: params.responseFormat,
             changedFiles: params.changedFiles ?? [],
-            previousDigest: previousTrace?.responseDigest ?? undefined,
+            materialsDigest: params.materialsDigest,
+            inputDigest: params.inputDigest,
+            previousMemoryDigest: params.previousMemoryDigest,
+            previousMemoryRaw: params.previousMemoryRaw,
+            previousDigest: previousTrace?.chainDigest ?? previousTrace?.responseDigest ?? undefined,
+            previousRevision: previousTrace?.revision ?? undefined,
+            ok: params.ok,
+            revise: params.revise,
           });
-          appendEvent(cwd, 'review-round', { stageDir, round, score: result.parsed.score, verdict: result.parsed.verdict, observedModel: params.observedModel ?? null });
-          return { round: result.trace, memoryPath: path.join(reviewStageDir(cwd, stageDir), 'REVIEWER_MEMORY.md') };
+          appendEvent(cwd, 'review-round', {
+            stageDir, runId: result.trace.runId, round, score: result.parsed.score,
+            verdict: result.parsed.verdict, observedModel: result.trace.observedModel ?? null,
+            idempotentReplay: result.idempotentReplay,
+          });
+          return {
+            writtenOk: true,
+            idempotentReplay: result.idempotentReplay,
+            round: result.trace,
+            memoryPath: path.join(reviewStageDir(cwd, stageDir), 'REVIEWER_MEMORY.md'),
+          };
         }
         if (action === 'review-gate') {
           requireState(cwd);
           const stageDir = params.stageDir ?? 'review-stage';
-          const gate = gateReview({ authorModel: params.authorModel, maxRounds: params.maxRounds ?? 4 })({ cwd, stageDir });
-          appendEvent(cwd, 'review-gate', { stageDir, verdict: gate.verdict, rounds: gate.rounds, diagnostics: gate.diagnostics });
+          const gate = evaluateReviewGate(cwd, stageDir, {
+            runId: params.runId,
+            authorModel: params.authorModel,
+            authorProvider: params.authorProvider,
+            maxRounds: params.maxRounds ?? 4,
+            verifyMaterialsOnDisk: params.verifyMaterialsOnDisk === true,
+          });
+          appendEvent(cwd, 'review-gate', {
+            stageDir, runId: gate.runId, verdict: gate.verdict, accepted: gate.accepted,
+            rounds: gate.rounds, diagnostics: gate.diagnostics,
+          });
           return gate;
         }
         throw new Error(`Unknown action: ${action}`);
       } catch (error: any) {
-        return { content: [{ type: 'text' as const, text: JSON.stringify({ status: 'blocked', error: error?.message ?? String(error) }, null, 2) }], details: { status: 'blocked', error: error?.message }, isError: true };
+        const details = { status: error?.requestId ? 'unconfirmed' : 'blocked', error: error?.message ?? String(error),
+          ...(error?.requestId ? { requestId: error.requestId, retrySafe: false } : {}) };
+        return { content: [{ type: 'text' as const, text: JSON.stringify(details, null, 2) }], details, isError: true };
       }
     },
   };

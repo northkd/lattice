@@ -28,7 +28,7 @@ function entries(root, prefix = '') {
   });
 }
 export function isSafeOverlayPath(rel) {
-  return typeof rel === 'string' && (['tsconfig.json','tsconfig.base.json'].includes(rel) || rel.startsWith('packages/') || rel.startsWith('claude-science/host/') || rel.startsWith('claude-science/worker/') || rel.startsWith('extras/speed-plugin/')) && !rel.split('/').some(p=>!p || p==='.' || p==='..') && !rel.includes('\\');
+  return typeof rel === 'string' && (['tsconfig.json','tsconfig.base.json'].includes(rel) || rel.startsWith('packages/') || rel.startsWith('public/') || rel.startsWith('claude-science/host/') || rel.startsWith('claude-science/worker/') || rel.startsWith('extras/speed-plugin/')) && !rel.split('/').some(p=>!p || p==='.' || p==='..') && !rel.includes('\\');
 }
 export function applyDashboardOverlay(source, destination, manifest, {verifyOnly = false} = {}) {
   const src=fs.realpathSync(source),dst=fs.realpathSync(destination);

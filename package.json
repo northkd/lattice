@@ -1,13 +1,13 @@
 {
-  "name": "pi-research-harness",
-  "version": "0.20.0",
+  "name": "lattice",
+  "version": "0.31.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Pi Research Dashboard, research CLI, standalone session host and evidence workflows",
+  "description": "Lattice — a multi-agent research harness with durable peer collaboration, a shared blackboard, evidence workflows and a web workbench",
   "repository": {
     "type": "git",
-    "url": "https://github.com/northkd/pi-research-harness.git"
+    "url": "https://github.com/northkd/lattice.git"
   },
   "engines": {
     "node": ">=22.19"

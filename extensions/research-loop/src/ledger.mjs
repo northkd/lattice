@@ -2,8 +2,51 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { charterHash as currentCharterHash, withScientificRecordLock } from './adoption.mjs';
+import { sha256Bytes, sha256Canonical } from './canonical-json.mjs';
+import {
+  SUPPORTING_EVIDENCE_ROLES,
+  buildEvidenceManifest,
+  resolveClaimProvenance,
+  verifyEvidenceManifest,
+} from './evidence-manifest.mjs';
+import {
+  HostReceiptStoreFault,
+  beginAcceptanceVerification,
+  endAcceptanceVerification,
+  readAcceptanceHostStatus,
+  readHostPublicationAuthorization,
+  readHostPublicationConfirmation,
+  readHostPublicationRevocation,
+  recordHostPublicationAuthorization,
+  recordHostPublicationRevocation,
+  recordPermanentInvalidation,
+} from './host-receipts.mjs';
+import {
+  EVAL_SPLITS,
+  OUTCOME_CATEGORIES,
+  analyzeScientificProgress,
+} from './scientific-progress.mjs';
+import {
+  STUDY_TYPES,
+  evaluateConfirmatoryResult,
+  recordFormalTestAccess,
+  registerStudyProtocol,
+} from './confirmatory-design.mjs';
 
-export const LEDGER_VERSION = 1;
+export {
+  EVAL_SPLITS,
+  OUTCOME_CATEGORIES,
+  STUDY_TYPES,
+  analyzeScientificProgress,
+  evaluateConfirmatoryResult,
+  recordFormalTestAccess,
+  registerStudyProtocol,
+};
+
+export const LEDGER_VERSION = 2;
+export const CLAIM_ACCEPTANCE_SCHEMA_V2 = 'pi-research-loop.claim-acceptance.v2';
+export const PUBLICATION_AUTH_SCHEMA_V2 = 'pi-research-loop.publication-auth.v2';
+export const CLAIM_EFFECTIVE_PROJECTION_SCHEMA = 'pi-research-loop.claim-effective-projection.v1';
 export const ATTEMPT_KINDS = Object.freeze([
   'hypothesis', 'experiment', 'analysis', 'derivation', 'literature',
   'implementation', 'debug', 'decision', 'dead_end', 'milestone', 'narrow',
@@ -153,6 +196,29 @@ export function normalizeAttempt(input) {
     evidence: evidenceList(input.evidence),
     fingerprint: typeof input.fingerprint === 'string' ? bounded(input.fingerprint, 'fingerprint', 200) : undefined,
     ...(input.attemptId !== undefined ? { attemptId: attemptIdentity(input.attemptId) } : {}),
+    ...(typeof input.methodVersion === 'string' && input.methodVersion.trim() ? { methodVersion: bounded(input.methodVersion, 'methodVersion', 120) } : {}),
+    ...(typeof input.evalProtocol === 'string' && input.evalProtocol.trim() ? { evalProtocol: bounded(input.evalProtocol, 'evalProtocol', 160) } : {}),
+    ...(typeof input.split === 'string' && EVAL_SPLITS.includes(input.split) ? { split: input.split } : {}),
+    ...(input.usedForSelection === true ? { usedForSelection: true } : {}),
+    ...(typeof input.shardGroupId === 'string' && input.shardGroupId.trim() ? { shardGroupId: bounded(input.shardGroupId, 'shardGroupId', 120) } : {}),
+    ...(Number.isInteger(input.shardIndex) && input.shardIndex >= 1 ? { shardIndex: input.shardIndex } : {}),
+    ...(Number.isInteger(input.totalShards) && input.totalShards >= 1 ? { totalShards: input.totalShards } : {}),
+    ...(typeof input.shardExitedCleanly === 'boolean' ? { shardExitedCleanly: input.shardExitedCleanly } : {}),
+    ...(typeof input.receiptVerified === 'boolean' ? { receiptVerified: input.receiptVerified } : {}),
+    ...(typeof input.shardRef === 'string' && input.shardRef.trim() ? { shardRef: bounded(input.shardRef, 'shardRef', 120) } : {}),
+    ...(typeof input.experimentId === 'string' && input.experimentId.trim() ? { experimentId: bounded(input.experimentId, 'experimentId', 120) } : {}),
+    ...(typeof input.replicateId === 'string' && input.replicateId.trim() ? { replicateId: bounded(input.replicateId, 'replicateId', 120) } : {}),
+    ...(typeof input.shardId === 'string' && input.shardId.trim() ? { shardId: bounded(input.shardId, 'shardId', 120) } : {}),
+    ...(Array.isArray(input.expectedShardIds) && input.expectedShardIds.length
+      ? { expectedShardIds: input.expectedShardIds.map((id, idx) => bounded(id, `expectedShardIds[${idx}]`, 120)) }
+      : {}),
+    ...(input.isRetry === true ? { isRetry: true } : {}),
+    ...(typeof input.retryOf === 'string' && input.retryOf.trim() ? { retryOf: bounded(input.retryOf, 'retryOf', 120) } : {}),
+    ...(typeof input.shardRunId === 'string' && input.shardRunId.trim() ? { shardRunId: bounded(input.shardRunId, 'shardRunId', 120) } : {}),
+    ...(typeof input.outcomeCategory === 'string' && OUTCOME_CATEGORIES.includes(input.outcomeCategory) ? { outcomeCategory: input.outcomeCategory } : {}),
+    ...(input.judgmentChange && typeof input.judgmentChange === 'object' && !Array.isArray(input.judgmentChange) ? { judgmentChange: input.judgmentChange } : {}),
+    ...(input.postHocExplanation === true ? { postHocExplanation: true } : {}),
+    ...(typeof input.evidenceManifestDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(input.evidenceManifestDigest) ? { evidenceManifestDigest: input.evidenceManifestDigest } : {}),
   };
   return attempt;
 }
@@ -296,11 +362,24 @@ export function analyze(cwd, state, now = Date.now()) {
     : reasons.length ? 'stuck'
     : 'progressing';
 
-  const claims = (state?.claims ?? []).map((c) => ({
-    id: c.id, status: c.status, statement: c.statement,
-    evidence: c.evidence ?? [], evidenceCount: (c.evidence ?? []).length,
-    lastAttempt: c.lastAttempt,
-  }));
+  const claims = (state?.claims ?? []).map((c) => {
+    const effective = cwd ? evaluateClaimEffectiveState(cwd, state, c.id, { verifyFiles: false, readOnly: true }) : null;
+    return {
+      id: c.id, status: c.status, statement: c.statement,
+      revision: c.revision ?? null,
+      evidence: c.evidence ?? [], evidenceCount: (c.evidence ?? []).length,
+      evidenceManifestDigest: c.evidenceManifest?.manifestDigest ?? null,
+      evidenceCheckedAt: effective?.evidenceCheckedAt ?? c.evidenceManifest?.checkedAt ?? null,
+      legacyUnverified: effective?.legacy === true,
+      effectiveAcceptance: effective?.internallyAccepted === true,
+      effectivePublicationAuthorized: effective?.publicationAuthorized === true,
+      acceptanceStatus: effective?.acceptanceStatus ?? null,
+      publicationStatus: effective?.publicationStatus ?? null,
+      lastAttempt: c.lastAttempt,
+    };
+  });
+
+  const scientificProgress = analyzeScientificProgress(phaseLedger, state, { staleAfter });
 
   return {
     level, reasons,
@@ -312,88 +391,1198 @@ export function analyze(cwd, state, now = Date.now()) {
     repeated, hoursSinceLastAttempt: hoursSince === null ? null : Math.round(hoursSince * 10) / 10,
     lastSignal: ledger.length ? ledger[ledger.length - 1].signal : null,
     claims,
+    scientificProgress,
     thresholds: { staleAfter, repeatLimit, maxAttempts: null },
   };
 }
 
+function canonicalProjectCwd(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return null;
+  try { return fs.realpathSync(cwd); } catch { return null; }
+}
+
 /**
- * Per-claim internal acceptance.
+ * Single authoritative evaluator for a claim's current effective internal
+ * acceptance and publication authorization state.
  *
- * User-specified rule: internal accepted requires a cross-family jury and a
- * completed counterexample check. Publication is a separate, user-only step.
+ * - Legacy records (without v2 schema/manifest) stay readable as historical
+ *   unverified records and never auto-upgrade into active acceptance/auth.
+ * - Confirmed missing/replaced/changed required evidence triggers an atomic,
+ *   irreversible host-controlled invalidation tombstone for that acceptanceVersion.
+ * - Transient I/O errors refuse use as `unchecked` without permanent invalidation
+ *   and recover only after full re-verification succeeds with no invalidation history.
+ * - Unreadable/corrupted host store or interrupted invalidation commit enters
+ *   `manual_reconciliation_required` fault state and refuses use.
  */
-export function gateClaim(state, input) {
+export function evaluateClaimEffectiveState(cwd, state, claimId, options = {}) {
+  const id = typeof claimId === 'string' ? claimId.trim() : '';
+  const claim = (state?.claims ?? []).find((c) => c?.id === id);
+  if (!claim) {
+    return {
+      exists: false,
+      claimId: id,
+      legacy: false,
+      scientificStatus: null,
+      internallyAccepted: false,
+      publicationAuthorized: false,
+      acceptanceStatus: 'not_found',
+      publicationStatus: 'not_found',
+      evidenceStatus: 'missing',
+      evidenceCheckedAt: null,
+      diagnostics: [`unknown claim: ${id}`],
+    };
+  }
+
+  const canonicalCwd = canonicalProjectCwd(cwd);
+  const charterHash = state?.charter ? sha256(state.charter) : null;
+  const nowMs = options.now ? Number(options.now()) : Date.now();
+  const isLegacy = claim.schemaVersion !== 2
+    || !claim.evidenceManifest
+    || (claim.acceptance && claim.acceptance.schema !== CLAIM_ACCEPTANCE_SCHEMA_V2);
+
+  if (isLegacy) {
+    return {
+      exists: true,
+      claimId: claim.id,
+      claimRevision: claim.revision ?? null,
+      legacy: true,
+      legacyNotice: '历史记录，未按新版核验',
+      scientificStatus: claim.status ?? null,
+      internallyAccepted: false,
+      publicationAuthorized: false,
+      acceptanceStatus: 'legacy_unverified',
+      publicationStatus: 'legacy_unverified',
+      evidenceStatus: 'unchecked',
+      evidenceCheckedAt: claim.evidenceManifest?.checkedAt ?? null,
+      diagnostics: ['legacy claim record is read-only and has not been verified under v2 rules'],
+      remediation: ['Re-record the claim with a versioned evidence manifest, run claim-gate with verified host receipts, and obtain fresh publication confirmation if needed.'],
+    };
+  }
+
+  const acc = claim.acceptance ?? null;
+  const pub = claim.publication ?? null;
+  const manifestDigest = claim.evidenceManifest?.manifestDigest ?? null;
+  const base = {
+    exists: true,
+    claimId: claim.id,
+    claimRevision: claim.revision,
+    manifestDigest,
+    acceptanceVersion: acc?.acceptanceVersion ?? null,
+    authorizationId: pub?.authorizationId ?? null,
+    legacy: false,
+    scientificStatus: claim.status,
+    internallyAccepted: false,
+    publicationAuthorized: false,
+    acceptanceStatus: 'unreviewed',
+    publicationStatus: pub ? 'inactive' : 'never_authorized',
+    evidenceStatus: 'unchecked',
+    evidenceCheckedAt: claim.evidenceManifest?.checkedAt ?? null,
+    diagnostics: [],
+    remediation: [],
+  };
+
+  if (claim.status !== 'supported') {
+    base.acceptanceStatus = acc?.verdict === 'blocked' ? 'blocked' : 'not_supported';
+    base.diagnostics.push(`claim scientific status is ${claim.status}; internal acceptance requires supported`);
+    return base;
+  }
+
+  if (!acc || acc.verdict !== 'accepted') {
+    base.acceptanceStatus = acc ? acc.verdict : 'unreviewed';
+    if (pub) base.publicationStatus = 'acceptance_not_valid';
+    if (acc?.diagnostics?.length) base.diagnostics.push(...acc.diagnostics);
+    else base.diagnostics.push('claim is not internally accepted');
+    return base;
+  }
+
+  if (!canonicalCwd || !charterHash) {
+    base.acceptanceStatus = 'fault';
+    base.fault = 'manual_reconciliation_required';
+    base.diagnostics.push('project cwd or charter unavailable for verification');
+    return base;
+  }
+
+  if (acc.charterHash !== charterHash || acc.claimRevision !== claim.revision || acc.manifestDigest !== manifestDigest) {
+    base.acceptanceStatus = 'superseded';
+    if (pub) base.publicationStatus = 'superseded';
+    base.diagnostics.push('claim revision, charter, or evidence manifest changed since acceptance');
+    base.remediation.push('Re-run claim-gate on the current claim revision and obtain a new publication authorization.');
+    return base;
+  }
+
+  // Require at least one required supporting evidence entry (empty or all-optional manifests can never be accepted).
+  const requiredSupportingEntries = (claim.evidenceManifest?.entries ?? []).filter(
+    e => e && e.required !== false && SUPPORTING_EVIDENCE_ROLES.includes(e.role ?? 'primary'),
+  );
+  if (requiredSupportingEntries.length === 0) {
+    base.acceptanceStatus = 'invalidated';
+    base.evidenceStatus = 'missing';
+    if (pub) base.publicationStatus = 'invalidated';
+    base.diagnostics.push('claim manifest has no required supporting evidence (empty or all-optional evidence cannot pass)');
+    base.remediation.push('Attach at least one required primary or supporting evidence file and re-run claim-gate.');
+    return base;
+  }
+
+  const readOnly = options.readOnly === true;
+
+  // Step 1: Check host-controlled permanent invalidations and crash-pending fault markers.
+  const hostStatus = readAcceptanceHostStatus(canonicalCwd, acc.acceptanceVersion, options);
+  if (hostStatus.status === 'fault') {
+    base.acceptanceStatus = 'fault';
+    base.publicationStatus = pub ? 'fault' : 'never_authorized';
+    base.fault = 'manual_reconciliation_required';
+    base.diagnostics.push(`host invalidation store fault (${hostStatus.reason}); manual reconciliation required`);
+    base.remediation.push('Inspect and repair the host receipt store; re-verify evidence and re-gate the claim.');
+    return base;
+  }
+  if (hostStatus.status === 'invalidated') {
+    base.acceptanceStatus = 'invalidated';
+    base.permanentInvalidation = true;
+    base.invalidation = hostStatus.record;
+    base.evidenceStatus = 'changed';
+    base.publicationStatus = pub ? 'invalidated' : 'never_authorized';
+    base.diagnostics.push(`acceptanceVersion ${acc.acceptanceVersion} is permanently invalidated (${hostStatus.record.reason})`);
+    base.remediation.push('Run claim-gate to produce a new acceptanceVersion after restoring/re-verifying evidence, then obtain fresh publication authorization.');
+    return base;
+  }
+
+  // Step 2: Live re-verification of required evidence files against disk.
+  const shouldVerifyFiles = options.verifyFiles !== false || hostStatus.status === 'pending_recheck';
+  if (shouldVerifyFiles) {
+    if (!readOnly) {
+      try {
+        beginAcceptanceVerification(canonicalCwd, { claimId: claim.id, acceptanceVersion: acc.acceptanceVersion }, options);
+      } catch (err) {
+        base.acceptanceStatus = 'fault';
+        base.publicationStatus = pub ? 'fault' : 'never_authorized';
+        base.fault = 'manual_reconciliation_required';
+        base.diagnostics.push(`unable to persist pending verification marker (${err.code ?? err.message}); refusing to allow`);
+        return base;
+      }
+    }
+
+    const evCheck = verifyEvidenceManifest(canonicalCwd, claim.evidenceManifest, options);
+    base.evidenceStatus = evCheck.status;
+    base.evidenceCheckedAt = evCheck.checkedAt;
+    base.evidenceSummary = evCheck.summary;
+
+    if (evCheck.confirmedInvalidation) {
+      if (readOnly) {
+        base.acceptanceStatus = 'invalidated';
+        base.permanentInvalidation = false;
+        base.readOnlyObservation = true;
+        base.publicationStatus = pub ? 'invalidated' : 'never_authorized';
+        base.affectedPaths = evCheck.confirmedAffectedPaths;
+        base.diagnostics.push(`required evidence ${evCheck.status}: ${evCheck.confirmedAffectedPaths.join(', ') || evCheck.reason || 'invalid'}`);
+        base.remediation.push('Re-verify or revise evidence, re-run claim-gate to obtain a new acceptanceVersion, and re-authorize publication.');
+        return base;
+      }
+      try {
+        const tombstone = recordPermanentInvalidation(canonicalCwd, {
+          claimId: claim.id,
+          acceptanceVersion: acc.acceptanceVersion,
+          reason: evCheck.reason ?? (evCheck.status === 'missing' ? 'required_evidence_missing' : 'required_evidence_changed'),
+          affectedPaths: evCheck.confirmedAffectedPaths,
+        }, options);
+        base.acceptanceStatus = 'invalidated';
+        base.permanentInvalidation = true;
+        base.invalidation = tombstone;
+        base.publicationStatus = pub ? 'invalidated' : 'never_authorized';
+        base.affectedPaths = evCheck.confirmedAffectedPaths;
+        base.diagnostics.push(`required evidence ${evCheck.status}: ${evCheck.confirmedAffectedPaths.join(', ') || evCheck.reason || 'invalid'}; acceptanceVersion ${acc.acceptanceVersion} permanently invalidated`);
+        base.remediation.push('Re-verify or revise evidence, re-run claim-gate to obtain a new acceptanceVersion, and re-authorize publication.');
+        return base;
+      } catch (err) {
+        base.acceptanceStatus = 'fault';
+        base.publicationStatus = pub ? 'fault' : 'never_authorized';
+        base.fault = 'manual_reconciliation_required';
+        base.affectedPaths = evCheck.confirmedAffectedPaths;
+        base.diagnostics.push(`failed to commit permanent invalidation (${err.code ?? err.message}); manual reconciliation required`);
+        return base;
+      }
+    }
+
+    if (evCheck.transientUnchecked) {
+      // Transient I/O error: refuse this read without permanent invalidation so recovery is possible once readable.
+      if (!readOnly) {
+        try { endAcceptanceVerification(canonicalCwd, acc.acceptanceVersion, options); } catch { /* pending marker forces recheck next time */ }
+      }
+      base.acceptanceStatus = 'unchecked';
+      base.transientUnchecked = true;
+      base.publicationStatus = pub ? 'unchecked' : 'never_authorized';
+      base.affectedPaths = evCheck.affectedRequiredPaths;
+      base.diagnostics.push(`required evidence temporarily unreadable (${evCheck.affectedRequiredPaths.join(', ')}); refused as unchecked`);
+      base.remediation.push('Resolve the temporary I/O or permission error and retry verification.');
+      return base;
+    }
+
+    if (!evCheck.valid) {
+      if (!readOnly) {
+        try { endAcceptanceVerification(canonicalCwd, acc.acceptanceVersion, options); } catch { /* ignore */ }
+      }
+      base.acceptanceStatus = 'blocked';
+      base.publicationStatus = pub ? 'invalidated' : 'never_authorized';
+      base.diagnostics.push('evidence manifest verification failed');
+      return base;
+    }
+
+    if (!readOnly) {
+      try {
+        endAcceptanceVerification(canonicalCwd, acc.acceptanceVersion, options);
+      } catch (err) {
+        base.acceptanceStatus = 'fault';
+        base.publicationStatus = pub ? 'fault' : 'never_authorized';
+        base.fault = 'manual_reconciliation_required';
+        base.diagnostics.push(`failed to clear pending verification marker (${err.code ?? err.message})`);
+        return base;
+      }
+    }
+  } else {
+    base.evidenceStatus = 'verified';
+  }
+
+  // Internal acceptance is currently effective.
+  base.internallyAccepted = true;
+  base.acceptanceStatus = 'accepted';
+
+  // Step 3: Evaluate current publication authorization independently.
+  if (!pub) {
+    base.publicationStatus = 'never_authorized';
+    return base;
+  }
+  if (pub.schema !== PUBLICATION_AUTH_SCHEMA_V2 || pub.authorized !== true || !pub.authorizationId) {
+    base.publicationStatus = pub.revokedAt ? 'revoked' : 'invalid_record';
+    base.diagnostics.push('publication authorization record is invalid or inactive');
+    return base;
+  }
+
+  // Verify host authorization record exists and matches state.json (prevents legacy/untrusted writes).
+  const hostAuth = readHostPublicationAuthorization(canonicalCwd, pub.authorizationId, options);
+  if (!hostAuth.ok) {
+    base.publicationStatus = hostAuth.fault ? 'fault' : 'unverified_host_authorization';
+    if (hostAuth.fault) base.fault = 'manual_reconciliation_required';
+    base.diagnostics.push(`host publication authorization check failed: ${hostAuth.reason}`);
+    return base;
+  }
+  const hRec = hostAuth.record;
+
+  // Check host revocation store for authorizationId, acceptanceVersion, and confirmationReceiptId.
+  const revCheck = readHostPublicationRevocation(
+    canonicalCwd,
+    [pub.authorizationId, pub.acceptanceVersion, pub.confirmationReceiptId].filter(Boolean),
+    options,
+  );
+  if (revCheck.status === 'fault') {
+    base.publicationStatus = 'fault';
+    base.fault = 'manual_reconciliation_required';
+    base.diagnostics.push(`host revocation store fault: ${revCheck.reason}`);
+    return base;
+  }
+  if (revCheck.status === 'revoked' || pub.revokedAt) {
+    base.publicationStatus = 'revoked';
+    base.revocation = revCheck.record ?? { revokedAt: pub.revokedAt, reason: pub.revocationReason ?? 'revoked' };
+    base.diagnostics.push(`publication authorization ${pub.authorizationId} has been revoked`);
+    return base;
+  }
+
+  // Check binding across state.json and host authorization record.
+  const bindingsMatch = hRec.projectCwd === canonicalCwd
+    && pub.projectCwd === canonicalCwd
+    && hRec.charterHash === charterHash && pub.charterHash === charterHash
+    && hRec.claimId === claim.id && pub.claimId === claim.id
+    && hRec.claimRevision === claim.revision && pub.claimRevision === claim.revision
+    && hRec.manifestDigest === manifestDigest && pub.manifestDigest === manifestDigest
+    && hRec.acceptanceVersion === acc.acceptanceVersion && pub.acceptanceVersion === acc.acceptanceVersion
+    && hRec.purpose === pub.purpose && hRec.target === pub.target
+    && ['ui_confirm', 'host_user_receipt'].includes(hRec.confirmationChannel)
+    && hRec.confirmationChannel === pub.confirmationChannel;
+
+  if (!bindingsMatch) {
+    base.publicationStatus = 'binding_mismatch';
+    base.diagnostics.push('publication authorization does not match current project, charter, claim revision, manifest, or acceptanceVersion');
+    return base;
+  }
+
+  // Re-verify the Ed25519-signed host operator confirmation receipt for host_user_receipt authorizations.
+  if (pub.confirmationChannel === 'host_user_receipt') {
+    const receiptId = pub.confirmationReceiptId ?? hRec.confirmationReceiptId ?? null;
+    if (!receiptId || hRec.confirmationReceiptId !== receiptId) {
+      base.publicationStatus = 'unverified_host_confirmation';
+      base.diagnostics.push('host_user_receipt publication authorization lacks matching confirmationReceiptId');
+      return base;
+    }
+    const conf = readHostPublicationConfirmation(canonicalCwd, receiptId, options);
+    if (!conf.ok) {
+      base.publicationStatus = conf.fault ? 'fault' : 'unverified_host_confirmation';
+      if (conf.fault) base.fault = 'manual_reconciliation_required';
+      base.diagnostics.push(`host confirmation receipt check failed: ${conf.reason}`);
+      return base;
+    }
+    const cRec = conf.receipt;
+    const confMatch = cRec.charterHash === charterHash
+      && cRec.claimId === claim.id
+      && cRec.claimRevision === claim.revision
+      && cRec.manifestDigest === manifestDigest
+      && cRec.acceptanceVersion === acc.acceptanceVersion
+      && cRec.purpose === pub.purpose
+      && cRec.target === pub.target;
+    if (!confMatch) {
+      base.publicationStatus = 'binding_mismatch';
+      base.diagnostics.push('signed host confirmation receipt does not match publication binding');
+      return base;
+    }
+    if (cRec.expiresAt && Number.isFinite(Date.parse(cRec.expiresAt)) && Date.parse(cRec.expiresAt) <= nowMs) {
+      base.publicationStatus = 'expired';
+      base.diagnostics.push(`host confirmation receipt expired at ${cRec.expiresAt}`);
+      return base;
+    }
+  }
+
+  if (pub.expiresAt && Number.isFinite(Date.parse(pub.expiresAt)) && Date.parse(pub.expiresAt) <= nowMs) {
+    base.publicationStatus = 'expired';
+    base.diagnostics.push(`publication authorization expired at ${pub.expiresAt}`);
+    return base;
+  }
+
+  if (options.purpose !== undefined && pub.purpose !== options.purpose) {
+    base.publicationStatus = 'scope_mismatch';
+    base.diagnostics.push(`publication purpose mismatch: authorized for "${pub.purpose}", requested "${options.purpose}"`);
+    return base;
+  }
+  if (options.target !== undefined && pub.target !== options.target) {
+    base.publicationStatus = 'scope_mismatch';
+    base.diagnostics.push(`publication target mismatch: authorized for "${pub.target}", requested "${options.target}"`);
+    return base;
+  }
+
+  base.publicationAuthorized = true;
+  base.publicationStatus = 'authorized';
+  base.publication = {
+    authorizationId: pub.authorizationId,
+    purpose: pub.purpose,
+    target: pub.target,
+    acceptanceVersion: pub.acceptanceVersion,
+    claimRevision: pub.claimRevision,
+    manifestDigest: pub.manifestDigest,
+    confirmationChannel: pub.confirmationChannel,
+    authorizedAt: pub.authorizedAt,
+    expiresAt: pub.expiresAt ?? null,
+    localOnly: true,
+  };
+  return base;
+}
+
+export function readPublicationAuthorization(cwd, state, claimId, options = {}) {
+  return evaluateClaimEffectiveState(cwd, state, claimId, { ...options, verifyFiles: true, readOnly: false });
+}
+
+/**
+ * Pure read-only controlled state projection for UI / server snapshot consumers.
+ * Never mutates input state or writes back to disk. Replaces stale historical
+ * `accepted` / `authorized` flags with host-verified effective status while
+ * preserving historical markers for auditability.
+ */
+export function projectControlledStateForUi(cwd, rawStateOrText, options = {}) {
+  const parsed = typeof rawStateOrText === 'string'
+    ? JSON.parse(rawStateOrText)
+    : rawStateOrText;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('invalid research state object for UI projection');
+  }
+  const cloned = structuredClone(parsed);
+  const nowIso = (options.now ? new Date(options.now()) : new Date()).toISOString();
+  const canonicalCwd = canonicalProjectCwd(cwd);
+
+  let effectiveAccepted = 0;
+  let effectivePublicationAuthorized = 0;
+  let pendingOrInvalidated = 0;
+  let legacyCount = 0;
+
+  if (Array.isArray(cloned.claims)) {
+    cloned.claims = cloned.claims.map((claim) => {
+      if (!claim || typeof claim !== 'object') return claim;
+      const effective = canonicalCwd
+        ? evaluateClaimEffectiveState(canonicalCwd, cloned, claim.id, { ...options, verifyFiles: true, readOnly: true })
+        : {
+            exists: true,
+            claimId: claim.id,
+            claimRevision: claim.revision ?? null,
+            legacy: true,
+            legacyNotice: '历史记录，未按新版核验',
+            scientificStatus: claim.status ?? null,
+            internallyAccepted: false,
+            publicationAuthorized: false,
+            acceptanceStatus: 'unchecked',
+            publicationStatus: 'unchecked',
+            evidenceStatus: 'unchecked',
+            evidenceCheckedAt: null,
+            diagnostics: ['project cwd unavailable for live projection'],
+            remediation: [],
+          };
+
+      if (effective.internallyAccepted) effectiveAccepted += 1;
+      else pendingOrInvalidated += 1;
+      if (effective.publicationAuthorized) effectivePublicationAuthorized += 1;
+      if (effective.legacy) legacyCount += 1;
+
+      const effectiveState = {
+        schema: CLAIM_EFFECTIVE_PROJECTION_SCHEMA,
+        projectedBy: 'research-host',
+        projectedAt: nowIso,
+        claimId: claim.id,
+        claimRevision: claim.revision ?? null,
+        legacy: effective.legacy === true,
+        legacyNotice: effective.legacyNotice ?? null,
+        scientificStatus: effective.scientificStatus ?? claim.status ?? null,
+        internallyAccepted: effective.internallyAccepted === true,
+        publicationAuthorized: effective.publicationAuthorized === true,
+        acceptanceStatus: effective.acceptanceStatus,
+        publicationStatus: effective.publicationStatus,
+        evidenceStatus: effective.evidenceStatus,
+        evidenceCheckedAt: effective.evidenceCheckedAt ?? null,
+        permanentInvalidation: effective.permanentInvalidation === true,
+        transientUnchecked: effective.transientUnchecked === true,
+        fault: effective.fault ?? null,
+        affectedPaths: Array.isArray(effective.affectedPaths) ? [...effective.affectedPaths] : [],
+        diagnostics: Array.isArray(effective.diagnostics) ? [...effective.diagnostics] : [],
+        remediation: Array.isArray(effective.remediation) ? [...effective.remediation] : [],
+      };
+
+      const nextClaim = { ...claim, effectiveState };
+      if (!effective.internallyAccepted && nextClaim.acceptance && typeof nextClaim.acceptance === 'object') {
+        const historicalVerdict = nextClaim.acceptance.verdict;
+        nextClaim.acceptance = {
+          ...nextClaim.acceptance,
+          ...(historicalVerdict === 'accepted' ? { historicalVerdict: 'accepted' } : {}),
+          verdict: effective.acceptanceStatus,
+          accepted: false,
+          diagnostics: [...new Set([
+            ...(Array.isArray(nextClaim.acceptance.diagnostics) ? nextClaim.acceptance.diagnostics : []),
+            ...(effective.diagnostics ?? []),
+          ])],
+        };
+      }
+      if (!effective.publicationAuthorized && nextClaim.publication && typeof nextClaim.publication === 'object') {
+        const historicalAuthorized = nextClaim.publication.authorized === true;
+        nextClaim.publication = {
+          ...nextClaim.publication,
+          ...(historicalAuthorized ? { historicalAuthorized: true } : {}),
+          authorized: false,
+          effectiveStatus: effective.publicationStatus,
+        };
+      }
+      return nextClaim;
+    });
+  }
+
+  const claimProjection = {
+    schema: CLAIM_EFFECTIVE_PROJECTION_SCHEMA,
+    projectedBy: 'research-host',
+    projectedAt: nowIso,
+    totalClaims: Array.isArray(cloned.claims) ? cloned.claims.length : 0,
+    effectiveAccepted,
+    effectivePublicationAuthorized,
+    pendingOrInvalidated,
+    legacyCount,
+  };
+  cloned.claimProjection = claimProjection;
+
+  return {
+    state: cloned,
+    text: JSON.stringify(cloned, null, 2) + '\n',
+    projection: claimProjection,
+  };
+}
+
+/**
+ * Per-claim internal acceptance gate.
+ *
+ * Strictly separates scientific judgment (`claim.status`) from internal
+ * acceptance (`claim.acceptance`) and publication authorization.
+ * - Never modifies `claim.status`.
+ * - Requires `claim.status === 'supported'`, live-verified versioned evidence
+ *   manifest, host-verified author + >=2 cross-family jurors (all distinct from
+ *   author), host-verified counterexample check covering agreed scope with
+ *   `scientificOutcome === 'no_counterexample_found'`, zero unresolved
+ *   substantive objections (majority cannot override), and zero unresolved
+ *   proof obligations.
+ */
+export function gateClaim(state, input, options = {}) {
   const id = bounded(input.claimId ?? input.id, 'claimId', 120);
   const claim = (state.claims ?? []).find((c) => c.id === id);
   if (!claim) throw new Error(`unknown claim: ${id}`);
+
+  const canonicalCwd = canonicalProjectCwd(options.cwd ?? input.cwd);
+  const charterHash = state?.charter ? sha256(state.charter) : null;
+  const nowIso = (options.now ? new Date(options.now()) : new Date()).toISOString();
   const diagnostics = [];
-  if (!(claim.evidence ?? []).length) diagnostics.push('claim has no evidence path');
-  const jury = Array.isArray(input.jury) ? input.jury : [];
-  const normalizedJury = jury.map((j, i) => ({
-    modelId: bounded(j?.modelId ?? j?.model ?? `juror-${i + 1}`, 'jury modelId', 200),
-    family: typeof j?.family === 'string' ? bounded(j.family, 'jury family', 100) : undefined,
-  })).filter((j) => j.family);
-  const families = new Set(normalizedJury.map((j) => j.family));
-  if (normalizedJury.length < 2) diagnostics.push('jury must contain at least two reviewers with observed families');
-  if (families.size < 2) diagnostics.push('jury must span at least two model families');
-  const authorFamily = typeof input.authorFamily === 'string' ? bounded(input.authorFamily, 'authorFamily', 100) : undefined;
-  if (authorFamily && families.has(authorFamily)) diagnostics.push('jury must not share the author model family');
-  if (input.counterexample?.status !== 'completed') diagnostics.push('a completed counterexample check is required');
-  const obligations = Array.isArray(input.unresolvedObligations) ? input.unresolvedObligations : [];
-  if (obligations.length) diagnostics.push('unresolved proof obligations remain');
+  const substantiveDiagnostics = [];
+  const remediation = [];
+  const pushSubstantive = (msg) => {
+    diagnostics.push(msg);
+    substantiveDiagnostics.push(msg);
+  };
+
+  // 1. Scientific judgment must already be supported; gate never mutates claim.status.
+  if (claim.status !== 'supported') {
+    pushSubstantive(`claim status is "${claim.status}"; internal acceptance requires an explicit "supported" claim revision (gate does not alter scientific judgment)`);
+    remediation.push('Keep scientific status accurate; only revise claim status via action="claim" when evidence actually supports it.');
+  }
+
+  // 2. Versioned evidence manifest must exist and live-verify against disk,
+  // with at least one verified required supporting evidence file.
+  let evidenceCheck = null;
+  if (!canonicalCwd) {
+    pushSubstantive('project cwd is required to verify evidence files and host receipts');
+  } else if (!claim.evidenceManifest) {
+    pushSubstantive('claim lacks a versioned evidenceManifest; legacy or path-only claims cannot pass gate');
+    remediation.push('Re-record the claim with action="claim" so required evidence files are hashed into a versioned manifest.');
+  } else {
+    evidenceCheck = verifyEvidenceManifest(canonicalCwd, claim.evidenceManifest, options);
+    if (!evidenceCheck.valid) {
+      const evMsg = `required evidence verification failed (${evidenceCheck.status}): ${(evidenceCheck.affectedRequiredPaths ?? []).join(', ') || evidenceCheck.reason || 'no required supporting evidence'}`;
+      if (evidenceCheck.transientUnchecked && !evidenceCheck.confirmedInvalidation) {
+        diagnostics.push(evMsg);
+        remediation.push('Resolve the temporary I/O or permission error and retry claim-gate.');
+      } else {
+        pushSubstantive(evMsg);
+        remediation.push('Ensure at least one required primary/supporting evidence file exists inside the project and matches the claim manifest before re-gating.');
+      }
+    }
+  }
+
+  // 3. Resolve host-controlled provenance receipts for author, jurors, counterexample, and objection resolutions.
+  let provenance = null;
+  if (canonicalCwd && charterHash && claim.evidenceManifest) {
+    provenance = resolveClaimProvenance(canonicalCwd, charterHash, claim, input, options);
+    if (provenance.gaps.length) {
+      for (const gap of provenance.gaps) pushSubstantive(gap);
+    }
+
+    // Author + cross-family jury independence rules.
+    const authorFamily = provenance.author?.family ?? null;
+    if (!authorFamily) {
+      pushSubstantive('author model family is unknown from host receipts');
+    }
+    const validReviews = provenance.reviews.filter(r => r.executionStatus === 'completed' && r.knownFamily);
+    const jurorFamilies = new Set(validReviews.map(r => r.family));
+    if (validReviews.length < 2) {
+      pushSubstantive('at least two verified host reviewer receipts with known model families are required');
+    }
+    if (jurorFamilies.size < 2) {
+      pushSubstantive('verified jury must span at least two distinct model families');
+    }
+    if (authorFamily && jurorFamilies.has(authorFamily)) {
+      pushSubstantive(`jury shares author model family (${authorFamily}); all jurors must differ from author family`);
+    }
+
+    // Reviewer verdicts and substantive objections (no majority override!).
+    const allObligations = new Set(Array.isArray(input.unresolvedObligations) ? input.unresolvedObligations.filter(x => typeof x === 'string' && x.trim()) : []);
+    for (const rev of provenance.reviews) {
+      const raw = rev.raw;
+      if (raw.verdict !== 'support') {
+        pushSubstantive(`reviewer ${rev.receiptId} (${rev.observedModel}) verdict is "${raw.verdict ?? 'missing'}", not "support"`);
+      }
+      for (const ob of raw.unresolvedObligations ?? []) {
+        if (typeof ob === 'string' && ob.trim()) allObligations.add(ob.trim());
+      }
+      for (const obj of raw.substantiveObjections ?? []) {
+        if (!obj || typeof obj !== 'object') continue;
+        if (obj.severity === 'minor') continue;
+        const objId = String(obj.id ?? 'unnamed-objection');
+        const resolvedEntry = provenance.resolutions.get(objId);
+        if (!resolvedEntry) {
+          pushSubstantive(`unresolved substantive objection "${objId}" from reviewer ${rev.receiptId}: ${obj.summary ?? '(no summary)'}`);
+          remediation.push(`Resolve objection "${objId}" with verified evidence and an independent review receipt, or narrow the claim into a new revision.`);
+        } else {
+          const resRaw = resolvedEntry.resolution.raw;
+          const indRev = resolvedEntry.independentReview;
+          if (resRaw.outcome === 'narrowing_required') {
+            pushSubstantive(`objection "${objId}" resolution requires narrowing the claim into a new revision before re-gating`);
+          } else if (resRaw.outcome !== 'resolved') {
+            pushSubstantive(`objection "${objId}" resolution outcome is "${resRaw.outcome}", not "resolved"`);
+          } else if (resRaw.targetReviewReceiptId !== rev.receiptId) {
+            pushSubstantive(`objection "${objId}" resolution targets different review receipt`);
+          } else if (resRaw.evidenceManifestDigest !== claim.evidenceManifest.manifestDigest) {
+            pushSubstantive(`objection "${objId}" resolution evidence manifest does not match current claim`);
+          } else if (indRev.raw.verdict !== 'support' || !indRev.knownFamily || (authorFamily && indRev.family === authorFamily)) {
+            pushSubstantive(`objection "${objId}" independent review did not verify resolution with an author-distinct family`);
+          }
+        }
+      }
+    }
+
+    // Counterexample check receipt: executionStatus AND scientificOutcome AND agreed scope coverage.
+    if (provenance.counterexample) {
+      const ceRaw = provenance.counterexample.raw;
+      const expectedScope = claim.counterexampleScope ?? (typeof input.expectedCounterexampleScope === 'string' ? input.expectedCounterexampleScope : null);
+      if (expectedScope) {
+        const expectedScopeDigest = sha256Bytes(expectedScope);
+        if (ceRaw.scopeDigest !== expectedScopeDigest) {
+          pushSubstantive('counterexample check receipt does not cover the agreed counterexample scope for this claim revision');
+        }
+      } else if (!ceRaw.scope || !ceRaw.scope.trim()) {
+        pushSubstantive('counterexample check receipt missing declared scope');
+      }
+      if (ceRaw.scientificOutcome === 'counterexample_found') {
+        pushSubstantive(`counterexample found in receipt ${provenance.counterexample.receiptId}; internal acceptance blocked (scientific status preserved as "${claim.status}")`);
+        remediation.push('Investigate counterexample, revise or refute the claim via action="claim", and re-run verification.');
+      } else if (ceRaw.scientificOutcome !== 'no_counterexample_found') {
+        pushSubstantive(`counterexample scientific outcome is "${ceRaw.scientificOutcome ?? 'missing'}" (receipt ${provenance.counterexample.receiptId}); requires explicit "no_counterexample_found"`);
+      }
+    }
+
+    if (allObligations.size > 0) {
+      pushSubstantive(`unresolved proof obligations remain: ${[...allObligations].join('; ')}`);
+    }
+  } else if (Array.isArray(input.unresolvedObligations) && input.unresolvedObligations.length > 0) {
+    pushSubstantive('unresolved proof obligations remain');
+  }
+
+  const manifestDigest = claim.evidenceManifest?.manifestDigest ?? null;
+  const prevAcc = claim.acceptance;
+
+  // Consistent transient fault handling across claim-gate and readPublicationAuthorization:
+  // a pure transient I/O timeout refuses this call as `unchecked` WITHOUT permanently
+  // revoking prior acceptance or mutating state; recovery succeeds only after full re-verification.
+  if (evidenceCheck?.transientUnchecked === true && !evidenceCheck?.confirmedInvalidation && substantiveDiagnostics.length === 0) {
+    return {
+      schema: CLAIM_ACCEPTANCE_SCHEMA_V2,
+      scope: 'internal',
+      acceptanceVersion: prevAcc?.acceptanceVersion ?? null,
+      verdict: 'unchecked',
+      accepted: false,
+      transientUnchecked: true,
+      permanentInvalidation: false,
+      stateMutated: false,
+      claimId: claim.id,
+      claimRevision: claim.revision ?? null,
+      charterHash,
+      manifestDigest,
+      scientificStatusAtGate: claim.status,
+      evidenceStatus: 'unchecked',
+      evidenceCheckedAt: evidenceCheck.checkedAt ?? null,
+      affectedPaths: evidenceCheck.affectedRequiredPaths ?? [],
+      diagnostics,
+      remediation,
+      decidedAt: nowIso,
+      publicationAuthorized: false,
+      idempotentReplay: false,
+    };
+  }
+
+  const verdict = diagnostics.length === 0 ? 'accepted' : 'blocked';
+  const gateRequestFingerprint = sha256Canonical({
+    charterHash,
+    claimId: claim.id,
+    claimRevision: claim.revision ?? null,
+    manifestDigest,
+    scientificStatus: claim.status,
+    authorReceiptId: provenance?.author?.receiptId ?? null,
+    reviewReceiptIds: (provenance?.reviews ?? []).map(r => r.receiptId).sort(),
+    counterexampleReceiptId: provenance?.counterexample?.receiptId ?? null,
+    resolutionReceiptIds: [...(provenance?.resolutions?.values() ?? [])].map(r => r.resolution.receiptId).sort(),
+    unresolvedObligations: Array.isArray(input.unresolvedObligations) ? [...input.unresolvedObligations].sort() : [],
+  });
+
+  // Idempotent replay check: same gate request + same verdict + not invalidated -> return existing acceptanceVersion.
+  if (prevAcc && prevAcc.schema === CLAIM_ACCEPTANCE_SCHEMA_V2
+    && prevAcc.gateRequestFingerprint === gateRequestFingerprint
+    && prevAcc.verdict === verdict) {
+    const hostStatus = canonicalCwd && prevAcc.acceptanceVersion
+      ? readAcceptanceHostStatus(canonicalCwd, prevAcc.acceptanceVersion, options)
+      : { status: 'clear' };
+    if (hostStatus.status === 'clear') {
+      return { ...prevAcc, idempotentReplay: true };
+    }
+  }
+
+  // Archive previous acceptance into read-only history and invalidate prior active acceptanceVersion in host store
+  // whenever re-gating blocks on confirmed/substantive issues or produces a new acceptance version.
+  let permanentInvalidation = false;
+  if (prevAcc && canonicalCwd && prevAcc.schema === CLAIM_ACCEPTANCE_SCHEMA_V2 && prevAcc.acceptanceVersion && prevAcc.verdict === 'accepted') {
+    try {
+      recordPermanentInvalidation(canonicalCwd, {
+        claimId: claim.id,
+        acceptanceVersion: prevAcc.acceptanceVersion,
+        reason: verdict === 'blocked'
+          ? (evidenceCheck?.confirmedInvalidation ? (evidenceCheck.reason ?? `required_evidence_${evidenceCheck.status}`) : 'reverification_blocked')
+          : 'superseded_by_new_acceptance',
+        affectedPaths: evidenceCheck?.confirmedAffectedPaths ?? evidenceCheck?.affectedRequiredPaths ?? [],
+      }, options);
+      permanentInvalidation = true;
+    } catch (err) {
+      return {
+        schema: CLAIM_ACCEPTANCE_SCHEMA_V2,
+        scope: 'internal',
+        acceptanceVersion: prevAcc.acceptanceVersion,
+        verdict: 'fault',
+        fault: 'manual_reconciliation_required',
+        accepted: false,
+        claimId: claim.id,
+        claimRevision: claim.revision ?? null,
+        charterHash,
+        manifestDigest,
+        scientificStatusAtGate: claim.status,
+        evidenceStatus: evidenceCheck?.status ?? 'unchecked',
+        evidenceCheckedAt: evidenceCheck?.checkedAt ?? null,
+        diagnostics: [...diagnostics, `failed to commit permanent invalidation (${err.code ?? err.message}); manual reconciliation required`],
+        remediation: ['Inspect and repair the host receipt store before re-gating.'],
+        decidedAt: nowIso,
+        publicationAuthorized: false,
+        idempotentReplay: false,
+      };
+    }
+  }
+
+  claim.acceptanceHistory = Array.isArray(claim.acceptanceHistory) ? claim.acceptanceHistory : [];
+  if (prevAcc) {
+    claim.acceptanceHistory.push({ ...prevAcc, archivedAt: nowIso });
+  }
+
+  const nextSeq = (Number(claim.acceptanceSeq) || 0) + 1;
+  claim.acceptanceSeq = nextSeq;
+  const acceptanceVersion = `acc-${slugify(claim.id, 'claim')}-r${claim.revision ?? 0}-v${nextSeq}`;
 
   const acceptance = {
+    schema: CLAIM_ACCEPTANCE_SCHEMA_V2,
     scope: 'internal',
-    verdict: diagnostics.length ? 'blocked' : 'accepted',
-    claimId: id,
-    authorModel: typeof input.authorModel === 'string' ? input.authorModel : undefined,
-    authorFamily,
-    jury: normalizedJury,
-    counterexample: input.counterexample ?? null,
-    unresolvedObligations: obligations,
+    acceptanceVersion,
+    verdict,
+    accepted: verdict === 'accepted',
+    claimId: claim.id,
+    claimRevision: claim.revision ?? null,
+    charterHash,
+    manifestDigest,
+    scientificStatusAtGate: claim.status,
+    gateRequestFingerprint,
+    author: provenance?.author ? {
+      receiptId: provenance.author.receiptId,
+      provider: provenance.author.provider,
+      observedModel: provenance.author.observedModel,
+      family: provenance.author.family,
+      receiptSource: provenance.author.receiptSource,
+    } : null,
+    jury: (provenance?.reviews ?? []).map(r => ({
+      receiptId: r.receiptId,
+      provider: r.provider,
+      observedModel: r.observedModel,
+      family: r.family,
+      verdict: r.raw.verdict,
+      receiptSource: r.receiptSource,
+    })),
+    counterexample: provenance?.counterexample ? {
+      receiptId: provenance.counterexample.receiptId,
+      provider: provenance.counterexample.provider,
+      observedModel: provenance.counterexample.observedModel,
+      family: provenance.counterexample.family,
+      executionStatus: provenance.counterexample.executionStatus,
+      scientificOutcome: provenance.counterexample.raw.scientificOutcome,
+      scope: provenance.counterexample.raw.scope,
+      scopeDigest: provenance.counterexample.raw.scopeDigest,
+      receiptSource: provenance.counterexample.receiptSource,
+    } : null,
+    unresolvedObligations: Array.isArray(input.unresolvedObligations) ? [...input.unresolvedObligations] : [],
+    evidenceStatus: evidenceCheck?.status ?? 'unchecked',
+    evidenceCheckedAt: evidenceCheck?.checkedAt ?? null,
     diagnostics,
-    decidedAt: new Date().toISOString(),
+    remediation,
+    decidedAt: nowIso,
     publicationAuthorized: false,
   };
+
   claim.acceptance = acceptance;
-  if (acceptance.verdict === 'accepted' && claim.status !== 'supported') claim.status = 'supported';
-  claim.updatedAt = acceptance.decidedAt;
-  return acceptance;
+  // NEVER modify claim.status here! Scientific judgment is strictly separated from gate verdicts.
+  claim.updatedAt = nowIso;
+  return { ...acceptance, permanentInvalidation, idempotentReplay: false };
 }
 
-/** Publication is separate from internal acceptance and always user-confirmed. */
-export function authorizePublication(state, input) {
+/**
+ * Issue a local publication authorization bound to exact project, charter,
+ * claim revision, evidence manifest, acceptanceVersion, purpose, and target.
+ *
+ * - With UI: requires `options.uiConfirmed === true` with matching CAS binding
+ *   from the live UI confirmation flow.
+ * - Without UI: requires a matching host-recorded operator confirmation receipt
+ *   (`authorizationReceiptId`); otherwise returns `pending_user_confirmation`
+ *   (bare `confirmedByUser: true` is rejected).
+ * - Never triggers external transmission.
+ */
+export function authorizePublication(state, input, options = {}) {
   const id = bounded(input.claimId ?? input.id, 'claimId', 120);
   const claim = (state.claims ?? []).find((c) => c.id === id);
   if (!claim) throw new Error(`unknown claim: ${id}`);
-  if (claim.acceptance?.verdict !== 'accepted') throw new Error('claim is not internally accepted');
-  if (input.confirmedByUser !== true) throw new Error('publication requires explicit user confirmation');
-  claim.publication = {
+
+  const canonicalCwd = canonicalProjectCwd(options.cwd ?? input.cwd);
+  if (!canonicalCwd) throw new Error('project cwd is required to authorize publication');
+
+  const purpose = typeof input.purpose === 'string' && input.purpose.trim()
+    ? bounded(input.purpose.trim(), 'purpose', 200)
+    : null;
+  const target = typeof input.target === 'string' && input.target.trim()
+    ? bounded(input.target.trim(), 'target', 300)
+    : null;
+  if (!purpose || !target) {
+    return {
+      status: 'blocked',
+      authorized: false,
+      claimId: claim.id,
+      reason: 'publication_scope_required',
+      diagnostics: ['publication authorization requires explicit purpose and target'],
+      remediation: ['Specify non-empty purpose and target bound to this claim version.'],
+    };
+  }
+
+  // Live re-verification of current effective acceptance and required evidence files.
+  const effective = evaluateClaimEffectiveState(canonicalCwd, state, claim.id, { ...options, verifyFiles: true });
+  if (!effective.internallyAccepted) {
+    return {
+      status: effective.fault ? 'fault' : 'blocked',
+      ...(effective.fault ? { fault: effective.fault } : {}),
+      authorized: false,
+      claimId: claim.id,
+      claimRevision: claim.revision ?? null,
+      acceptanceVersion: effective.acceptanceVersion ?? null,
+      reason: effective.acceptanceStatus,
+      diagnostics: effective.diagnostics,
+      remediation: effective.remediation,
+    };
+  }
+
+  const charterHash = sha256(state.charter);
+  const claimRevision = claim.revision;
+  const manifestDigest = claim.evidenceManifest.manifestDigest;
+  const acceptanceVersion = claim.acceptance.acceptanceVersion;
+  const nowMs = options.now ? Number(options.now()) : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  let confirmationChannel = null;
+  let confirmationReceiptId = null;
+  let confirmedBy = null;
+  let expiresAt = typeof input.expiresAt === 'string' && Number.isFinite(Date.parse(input.expiresAt))
+    ? new Date(input.expiresAt).toISOString()
+    : null;
+
+  if (options.uiConfirmed === true) {
+    const b = options.uiConfirmedBinding ?? {};
+    if (
+      b.charterHash !== charterHash
+      || b.claimId !== claim.id
+      || b.claimRevision !== claimRevision
+      || b.manifestDigest !== manifestDigest
+      || b.acceptanceVersion !== acceptanceVersion
+      || b.purpose !== purpose
+      || b.target !== target
+    ) {
+      return {
+        status: 'blocked',
+        authorized: false,
+        claimId: claim.id,
+        acceptanceVersion,
+        reason: 'confirmation_binding_changed',
+        diagnostics: ['claim, evidence manifest, charter, or publication scope changed during user confirmation'],
+        remediation: ['Reload the current claim state and confirm publication again.'],
+      };
+    }
+    confirmationChannel = 'ui_confirm';
+    confirmedBy = 'interactive-ui-user';
+  } else {
+    const receiptId = typeof input.authorizationReceiptId === 'string' && input.authorizationReceiptId.trim()
+      ? input.authorizationReceiptId.trim()
+      : null;
+    if (!receiptId) {
+      // Non-UI without a trusted host operator confirmation receipt: fail closed to pending_user_confirmation.
+      return {
+        status: 'pending_user_confirmation',
+        authorized: false,
+        claimId: claim.id,
+        claimRevision,
+        manifestDigest,
+        acceptanceVersion,
+        purpose,
+        target,
+        reason: 'trusted_user_confirmation_required',
+        diagnostics: ['non-UI publication cannot authorize from confirmedByUser:true alone; requires a matching host operator confirmation receipt'],
+        remediation: ['Confirm interactively in a UI session or record a matching host operator confirmation receipt and pass authorizationReceiptId.'],
+      };
+    }
+
+    // Check revocation BEFORE accepting receipt (prevents replay after revocation!).
+    const revCheck = readHostPublicationRevocation(canonicalCwd, [receiptId, acceptanceVersion], options);
+    if (revCheck.status === 'fault') {
+      return {
+        status: 'fault',
+        fault: 'manual_reconciliation_required',
+        authorized: false,
+        claimId: claim.id,
+        reason: revCheck.reason,
+        diagnostics: [`host revocation store fault: ${revCheck.reason}`],
+      };
+    }
+    if (revCheck.status === 'revoked') {
+      return {
+        status: 'blocked',
+        authorized: false,
+        claimId: claim.id,
+        acceptanceVersion,
+        reason: 'confirmation_receipt_revoked',
+        diagnostics: [`confirmation receipt or acceptanceVersion was revoked (${revCheck.record.reason})`],
+        remediation: ['Obtain a fresh user confirmation after addressing the revocation cause.'],
+      };
+    }
+
+    const loaded = readHostPublicationConfirmation(canonicalCwd, receiptId, options);
+    if (!loaded.ok) {
+      return {
+        status: loaded.fault ? 'fault' : 'blocked',
+        ...(loaded.fault ? { fault: 'manual_reconciliation_required' } : {}),
+        authorized: false,
+        claimId: claim.id,
+        acceptanceVersion,
+        reason: loaded.reason,
+        diagnostics: [`host confirmation receipt rejected: ${loaded.reason}`],
+      };
+    }
+    const rec = loaded.receipt;
+    if (rec.expiresAt && Number.isFinite(Date.parse(rec.expiresAt)) && Date.parse(rec.expiresAt) <= nowMs) {
+      return {
+        status: 'blocked',
+        authorized: false,
+        claimId: claim.id,
+        acceptanceVersion,
+        reason: 'confirmation_receipt_expired',
+        diagnostics: [`confirmation receipt expired at ${rec.expiresAt}`],
+      };
+    }
+    if (
+      rec.cwd !== canonicalCwd
+      || rec.charterHash !== charterHash
+      || rec.claimId !== claim.id
+      || rec.claimRevision !== claimRevision
+      || rec.manifestDigest !== manifestDigest
+      || rec.acceptanceVersion !== acceptanceVersion
+      || rec.purpose !== purpose
+      || rec.target !== target
+    ) {
+      return {
+        status: 'blocked',
+        authorized: false,
+        claimId: claim.id,
+        acceptanceVersion,
+        reason: 'confirmation_scope_mismatch',
+        diagnostics: ['host confirmation receipt does not match current project, charter, claim revision, manifest, acceptanceVersion, purpose, or target'],
+        remediation: ['Issue a confirmation receipt matching the exact claim revision, acceptanceVersion, purpose, and target.'],
+      };
+    }
+    confirmationChannel = 'host_user_receipt';
+    confirmationReceiptId = rec.receiptId;
+    confirmedBy = rec.confirmedBy;
+    expiresAt = rec.expiresAt ?? expiresAt;
+  }
+
+  // Final required-evidence check right before committing authorization (catches swap during confirmation!).
+  const finalEv = verifyEvidenceManifest(canonicalCwd, claim.evidenceManifest, options);
+  if (!finalEv.valid) {
+    if (finalEv.confirmedInvalidation) {
+      try {
+        recordPermanentInvalidation(canonicalCwd, {
+          claimId: claim.id,
+          acceptanceVersion,
+          reason: 'evidence_changed_during_confirmation',
+          affectedPaths: finalEv.confirmedAffectedPaths,
+        }, options);
+      } catch { /* handled via fail-closed */ }
+    }
+    return {
+      status: 'blocked',
+      authorized: false,
+      claimId: claim.id,
+      acceptanceVersion,
+      reason: 'evidence_changed_during_confirmation',
+      affectedPaths: finalEv.affectedRequiredPaths,
+      diagnostics: [`required evidence changed or became unreadable during confirmation (${finalEv.status})`],
+      remediation: ['Re-verify evidence, re-run claim-gate, and re-confirm publication.'],
+    };
+  }
+
+  const authSeq = (Number(claim.publicationSeq) || 0) + 1;
+  claim.publicationSeq = authSeq;
+  const authorizationId = `pub-${slugify(claim.id, 'claim')}-r${claimRevision}-v${claim.acceptanceSeq}-a${authSeq}`;
+  const publication = {
+    schema: PUBLICATION_AUTH_SCHEMA_V2,
     authorized: true,
     scope: 'external',
-    authorizedAt: new Date().toISOString(),
-    note: typeof input.note === 'string' ? bounded(input.note, 'note', 500) : 'user-confirmed publication',
+    localOnly: true,
+    externalSendTriggered: false,
+    authorizationId,
+    projectCwd: canonicalCwd,
+    charterHash,
+    claimId: claim.id,
+    claimRevision,
+    manifestDigest,
+    acceptanceVersion,
+    purpose,
+    target,
+    confirmationChannel,
+    confirmationReceiptId,
+    confirmedBy,
+    authorizedAt: nowIso,
+    expiresAt,
+    note: typeof input.note === 'string' && input.note.trim() ? bounded(input.note.trim(), 'note', 500) : 'user-confirmed local publication authorization',
   };
-  claim.updatedAt = claim.publication.authorizedAt;
-  return claim.publication;
+
+  try {
+    recordHostPublicationAuthorization(canonicalCwd, publication, options);
+  } catch (err) {
+    return {
+      status: 'fault',
+      fault: 'manual_reconciliation_required',
+      authorized: false,
+      claimId: claim.id,
+      acceptanceVersion,
+      reason: err.code ?? 'host_authorization_write_failed',
+      diagnostics: [`failed to persist publication authorization in host store: ${err.message}`],
+    };
+  }
+
+  claim.publicationHistory = Array.isArray(claim.publicationHistory) ? claim.publicationHistory : [];
+  if (claim.publication) {
+    claim.publicationHistory.push({ ...claim.publication, archivedAt: nowIso });
+  }
+  claim.publication = publication;
+  claim.updatedAt = nowIso;
+  return {
+    status: 'authorized',
+    authorized: true,
+    localOnly: true,
+    externalSendTriggered: false,
+    publication,
+  };
 }
 
-export function upsertClaim(state, input) {
+/**
+ * Revoke a claim's active publication authorization durably in host storage and state.
+ */
+export function revokePublication(state, input, options = {}) {
+  const id = bounded(input.claimId ?? input.id, 'claimId', 120);
+  const claim = (state.claims ?? []).find((c) => c.id === id);
+  if (!claim) throw new Error(`unknown claim: ${id}`);
+  const canonicalCwd = canonicalProjectCwd(options.cwd ?? input.cwd);
+  if (!canonicalCwd) throw new Error('project cwd is required to revoke publication');
+
+  const pub = claim.publication;
+  const nowIso = (options.now ? new Date(options.now()) : new Date()).toISOString();
+  const reason = typeof input.reason === 'string' && input.reason.trim()
+    ? bounded(input.reason.trim(), 'reason', 500)
+    : 'revoked_by_operator';
+
+  const rev = recordHostPublicationRevocation(canonicalCwd, {
+    authorizationId: input.authorizationId ?? pub?.authorizationId ?? null,
+    acceptanceVersion: input.acceptanceVersion ?? pub?.acceptanceVersion ?? claim.acceptance?.acceptanceVersion ?? null,
+    confirmationReceiptId: input.confirmationReceiptId ?? pub?.confirmationReceiptId ?? null,
+    reason,
+  }, options);
+
+  if (pub) {
+    claim.publicationHistory = Array.isArray(claim.publicationHistory) ? claim.publicationHistory : [];
+    const revokedPub = { ...pub, authorized: false, revokedAt: nowIso, revocationReason: reason };
+    claim.publicationHistory.push(revokedPub);
+    claim.publication = revokedPub;
+  }
+  claim.updatedAt = nowIso;
+  return { status: 'revoked', authorized: false, claimId: claim.id, revocation: rev };
+}
+
+export function upsertClaim(state, input, options = {}) {
   const id = bounded(input.id, 'claim id', 120);
   const status = String(input.status ?? 'undetermined');
   if (!CLAIM_STATUS.includes(status)) throw new Error(`claim status must be one of ${CLAIM_STATUS.join(', ')}`);
   const statement = bounded(input.statement, 'claim statement', 2000);
-  // A supported claim must point at at least one project-relative evidence path.
-  const evidence = evidenceList(input.evidence, { required: status === 'supported' });
-  const index = (state.claims ?? []).findIndex((c) => c.id === id);
+  const rawEvidenceItems = Array.isArray(input.evidenceItems) ? input.evidenceItems : undefined;
+  const evidenceInput = rawEvidenceItems
+    ? rawEvidenceItems.map(item => (typeof item === 'string' ? item : item?.path))
+    : input.evidence;
+  const evidence = evidenceList(evidenceInput, { required: status === 'supported' });
   const limitations = Array.isArray(input.limitations) ? input.limitations.map((x) => bounded(x, 'limitation', 1000)) : [];
+  const counterexampleScope = typeof input.counterexampleScope === 'string' && input.counterexampleScope.trim()
+    ? bounded(input.counterexampleScope.trim(), 'counterexampleScope', 1000)
+    : undefined;
+
+  const canonicalCwd = canonicalProjectCwd(options.cwd ?? input.cwd);
+  const evidenceManifest = canonicalCwd
+    ? buildEvidenceManifest(canonicalCwd, rawEvidenceItems ?? evidence, options)
+    : null;
+
+  const index = (state.claims ?? []).findIndex((c) => c.id === id);
   const previous = index >= 0 ? state.claims[index] : null;
-  const semantic = claim => ({ id: claim.id, statement: claim.statement, status: claim.status, evidence: claim.evidence ?? [], limitations: claim.limitations ?? [] });
-  if (previous && JSON.stringify(semantic(previous)) === JSON.stringify({ id, statement, status, evidence, limitations })) return previous;
+  const semantic = (claim) => ({
+    id: claim.id,
+    statement: claim.statement,
+    status: claim.status,
+    evidence: claim.evidence ?? [],
+    manifestDigest: claim.evidenceManifest?.manifestDigest ?? null,
+    limitations: claim.limitations ?? [],
+    counterexampleScope: claim.counterexampleScope ?? null,
+  });
+  const nextSemantic = {
+    id,
+    statement,
+    status,
+    evidence,
+    manifestDigest: evidenceManifest?.manifestDigest ?? null,
+    limitations,
+    counterexampleScope: counterexampleScope ?? null,
+  };
+
+  // Identical resubmission preserves history and does not erase acceptance or create duplicate revision.
+  if (previous && previous.schemaVersion === 2 && JSON.stringify(semantic(previous)) === JSON.stringify(nextSemantic)) {
+    return previous;
+  }
+
+  const nowIso = (options.now ? new Date(options.now()) : new Date()).toISOString();
+  const revisionHistory = Array.isArray(previous?.revisionHistory) ? [...previous.revisionHistory] : [];
+  const acceptanceHistory = Array.isArray(previous?.acceptanceHistory) ? [...previous.acceptanceHistory] : [];
+  const publicationHistory = Array.isArray(previous?.publicationHistory) ? [...previous.publicationHistory] : [];
+
+  if (previous) {
+    const { revisionHistory: _rh, acceptanceHistory: _ah, publicationHistory: _ph, ...prevSnapshot } = previous;
+    revisionHistory.push({ ...prevSnapshot, supersededAt: nowIso });
+    if (previous.acceptance) {
+      acceptanceHistory.push({ ...previous.acceptance, archivedAt: nowIso, archivedReason: 'claim_revised' });
+      if (canonicalCwd && previous.acceptance.schema === CLAIM_ACCEPTANCE_SCHEMA_V2 && previous.acceptance.acceptanceVersion && previous.acceptance.verdict === 'accepted') {
+        try {
+          recordPermanentInvalidation(canonicalCwd, {
+            claimId: id,
+            acceptanceVersion: previous.acceptance.acceptanceVersion,
+            reason: 'claim_revised',
+            affectedPaths: [],
+          }, options);
+        } catch { /* fail closed on read */ }
+      }
+    }
+    if (previous.publication) {
+      publicationHistory.push({ ...previous.publication, archivedAt: nowIso, archivedReason: 'claim_revised' });
+    }
+  }
+
   const claim = {
-    id, statement, status, evidence, limitations,
+    schemaVersion: 2,
+    id,
+    revision: (Number(previous?.revision) || 0) + 1,
+    statement,
+    status,
+    evidence,
+    evidenceManifest,
+    limitations,
+    ...(counterexampleScope ? { counterexampleScope, counterexampleScopeDigest: sha256Bytes(counterexampleScope) } : {}),
+    acceptanceSeq: Number(previous?.acceptanceSeq) || 0,
+    publicationSeq: Number(previous?.publicationSeq) || 0,
+    acceptanceHistory,
+    publicationHistory,
+    revisionHistory,
     lastAttempt: state.attempts ?? 0,
-    updatedAt: new Date().toISOString(),
+    createdAt: previous?.createdAt ?? nowIso,
+    updatedAt: nowIso,
   };
   if (index >= 0) state.claims[index] = claim;
   else state.claims = [...(state.claims ?? []), claim];

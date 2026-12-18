@@ -19,7 +19,7 @@ function makeHarness({ autoProvisionSupervisor = true, idleHibernateMs = 1800_00
   const ownerKey = '["host","inert-operator"]';
   const principal = { iss: 'host', sub: 'inert-operator' };
   const adoptionId = 'adopt-' + 'a'.repeat(24);
-  const charterHash = 'sha256:' + 'b'.repeat(64);
+  let charterHash = 'sha256:' + 'b'.repeat(64);
 
   const liveSessions = new Map();
   const historySessions = new Map();
@@ -58,7 +58,8 @@ function makeHarness({ autoProvisionSupervisor = true, idleHibernateMs = 1800_00
     async canReadHistory() { return true; },
   };
 
-  const services = createResearchServices({
+  const hooks = {};
+  const config = {
     privateDir,
     autoProvisionSupervisor,
     supervisorIdleHibernateMs: idleHibernateMs,
@@ -77,7 +78,7 @@ function makeHarness({ autoProvisionSupervisor = true, idleHibernateMs = 1800_00
     detachParticipant: async () => ({ ok: true }),
     verifyParent: async ({ parent }) => {
       if (!parent) throw new Error('missing-parent');
-      return { cwd: parent.cwd, ownerKey, adoptionId, charterHash };
+      return { cwd: parent.cwd, ownerKey, adoptionId, charterHash, ...hooks.verify?.(parent) };
     },
     prepareSpawn: async (_cwd, _id, verified) => ({
       canonicalCwd: cwd, adoptionId, charterHash,
@@ -104,6 +105,7 @@ function makeHarness({ autoProvisionSupervisor = true, idleHibernateMs = 1800_00
         resWorkflow: { canonicalCwd: cwd, adoptionId, charterHash, via: 'spawn' },
         researchSession: ref?.researchSession,
       };
+      await hooks.spawn?.(row);
       liveSessions.set(id, row);
       spawnCalls.push({ id, role: ref?.researchSession?.role, options, prompt: initialPrompts.get(options.spawnToken) });
       return { success: true, pid: 10000 + nextSeq };
@@ -129,20 +131,20 @@ function makeHarness({ autoProvisionSupervisor = true, idleHibernateMs = 1800_00
     },
     sendShutdownHint: () => true,
     markManualClose: () => {},
-    beforeLaunch: async () => {},
+    beforeLaunch: async () => hooks.beforeLaunch?.(),
     notifyParent: (sessionId, text, promptId) => {
       notifications.push({ sessionId, text, promptId, at: now().toISOString() });
-      return true;
+      return hooks.notify?.() ?? true;
     },
     principalForSession: s => s?.principalOwner ?? principal,
     isLocalOperator: () => true,
-    availableMemory: () => 4 * 1024 * 1024 * 1024,
-  });
-
-  // Override Date.now inside supervisor service indirectly? No, createResearchServices doesn't pass `now`,
-  // so for time-sensitive tests we can also construct createResearchSupervisorService directly or inspect timestamps.
+  };
+  let services = createResearchServices(config);
   return {
-    dir, cwd, privateDir, access, principal, services,
+    dir, cwd, privateDir, access, principal, hooks,
+    get services() { return services; },
+    restart(options = {}) { services.dispose(); services = createResearchServices({ ...config, ...options }); },
+    rebind(letter = 'c') { charterHash = 'sha256:' + letter.repeat(64); return charterHash; },
     liveSessions, historySessions, notifications, spawnCalls, resumeCalls, terminatedIds,
     cleanup() {
       services.dispose();
@@ -151,7 +153,7 @@ function makeHarness({ autoProvisionSupervisor = true, idleHibernateMs = 1800_00
   };
 }
 
-test('default-on persistent supervisor spans multiple plans, exempt from Multi-Agent capacity, and is replaced ONLY when Main Agent changes', async () => {
+test('default-on persistent supervisor spans multiple plans, exempt from Multi-Agent capacity, and is replaced when Main Agent changes', async () => {
   const h = makeHarness({ autoProvisionSupervisor: true });
   try {
     const snap0 = await h.services.collaboration.snapshot(h.access);
@@ -278,6 +280,8 @@ test('cold hibernation preserves cross-plan peer visibility and transparently wa
       principal: h.principal,
     });
     assert.equal(sent.status, 'ok');
+    // Peer delivery starts a background wake; allow its async binding check to settle.
+    await new Promise(resolve => setImmediate(resolve));
     assert.ok(h.resumeCalls.some(c => c.id === supId), 'messaging hibernated supervisor must trigger resumeSession');
     assert.equal(h.liveSessions.has(supId), true, 'supervisor should be live again after resume');
   } finally {
@@ -324,6 +328,8 @@ test('stall diagnosis: 3-round lip-service auto-fuse, user_prompt unlock, pi-goa
         body: { sessionId: 'main-1', eventType: 'turn_settled', payload: { actionDiff: zeroDiff, goalHermesActive: false } },
         principal: h.principal,
       });
+      // Event replies no longer wait for authorization and notification delivery.
+      await new Promise(resolve => setImmediate(resolve));
       // Reset delivery throttle by acknowledging receipt
       const notif = h.notifications.find(n => n.sessionId === supId);
       assert.ok(notif, `expected supervisor wakeup at round ${round}`);
@@ -397,4 +403,372 @@ test('stall diagnosis: 3-round lip-service auto-fuse, user_prompt unlock, pi-goa
   } finally {
     h.cleanup();
   }
+});
+
+async function selected(t, options) {
+  const h = makeHarness(options);
+  t.after(() => h.cleanup());
+  const { revision } = await h.services.collaboration.snapshot(h.access);
+  const first = await h.services.collaboration.mutate(h.access, {
+    action: 'select-main', sessionId: 'main-1', expectedRevision: revision,
+  }, { principal: h.principal });
+  h.original = first.supervision?.supervisorSessionId;
+  h.snapshot = () => h.services.supervisor.snapshotForScope(h.access, first.currentTenureId);
+  h.queue = id => h.services.supervisor.onPlanDispatched({ scope: h.access, plan: { tenureId: first.currentTenureId, id } });
+  h.report = (sessionId, summary) => h.services.supervisor.handleSupervisorReport({
+    body: { sessionId, category: 'ON_TRACK', summary, evidence: ['progress.md'] }, principal: h.principal,
+  });
+  return h;
+}
+
+test('confirmed rebind replaces only the frozen supervisor, preserves events and requires a catch-up report', async t => {
+  const h = await selected(t);
+  const sup = h.services.supervisor;
+  const old = h.liveSessions.get(h.original);
+  await h.report(old.id, 'prior assessment');
+  const hash = h.rebind();
+  h.queue('after-change');
+  await Promise.all([sup.tick(), sup.tick()]);
+  await sup.tick();
+  assert.equal(h.notifications.some(n => n.sessionId === old.id), false);
+  assert.equal(h.spawnCalls.length, 2);
+  const next = h.snapshot();
+  const child = h.liveSessions.get(next.supervisorSessionId).researchSession;
+  assert.equal(child.charterHash, hash);
+  assert.notEqual(old.researchSession.charterHash, hash);
+  assert.equal(child.tenureId, old.researchSession.tenureId);
+  assert.equal(child.readOnly, true);
+  assert.equal(child.role, SUPERVISOR_ROLE);
+  assert.equal(next.historyCount, 1);
+  assert.equal(next.diagnosis, null);
+  assert.equal(next.catchupPending, true);
+  assert.equal(h.spawnCalls.filter(c => c.prompt.includes('charter_rebind_catchup')).length, 1);
+  assert.equal(h.notifications.filter(n => n.text.includes('after-change')).length, 1);
+  h.liveSessions.set(old.id, old); // late gateway registration
+  assert.equal(sup.isActivePersistentSupervisor(old.id), false);
+  await assert.rejects(h.report(old.id, 'late'), { code: 'research-supervisor-stale' });
+  assert.equal(await sup.wakeSupervisor(old.id), false);
+  await h.report(next.supervisorSessionId, 'ordinary status');
+  assert.equal(h.snapshot().catchupPending, true);
+  await h.report(next.supervisorSessionId, '[charter_rebind_catchup] checked progress');
+  assert.equal(h.snapshot().catchupPending, false);
+  h.restart();
+  await h.services.supervisor.tick();
+  assert.equal(h.snapshot().supervisorSessionId, next.supervisorSessionId);
+  assert.equal(h.spawnCalls.length, 2);
+});
+
+test('unconfirmed, foreign or unavailable bindings block wakes and back off', async t => {
+  for (const verify of [() => { throw new Error('charter-stale'); }, () => ({ adoptionId: 'adopt-' + 'd'.repeat(24) }), () => ({ ownerKey: 'other' })]) {
+    const h = await selected(t);
+    let calls = 0;
+    h.hooks.verify = () => { calls++; return verify(); };
+    h.queue('pending');
+    for (let i = 0; i < 3; i++) await h.services.supervisor.tick();
+    assert.equal(h.notifications.length, 0);
+    assert.equal(h.spawnCalls.length, 1);
+    assert.equal(h.terminatedIds.length, 0);
+    assert.equal(h.snapshot().bindingPending, true);
+    assert.equal(calls, 1);
+    delete h.hooks.verify;
+    h.restart();
+    await h.services.supervisor.tick();
+    assert.equal(h.notifications.length, 1);
+  }
+});
+
+test('old-format hibernated record cannot resume a superseded session file', async t => {
+  const h = await selected(t, { idleHibernateMs: 0 });
+  await h.services.supervisor.tick();
+  const dir = path.join(h.privateDir, 'supervision');
+  const file = path.join(dir, fs.readdirSync(dir)[0]);
+  const state = JSON.parse(fs.readFileSync(file));
+  const record = state.tenures[h.snapshot().tenureId];
+  delete record.charterHash;
+  delete record.adoptionId;
+  fs.writeFileSync(file, JSON.stringify(state));
+  h.rebind();
+  h.restart();
+  assert.equal(await h.services.supervisor.wakeSupervisor(h.original), false);
+  await h.services.supervisor.tick();
+  assert.equal(h.resumeCalls.length, 0);
+  assert.equal(h.spawnCalls.length, 2);
+  assert.notEqual(h.snapshot().supervisorSessionId, h.original);
+});
+
+test('events arriving during notify survive and concurrent ticks deliver only once', async t => {
+  const h = await selected(t);
+  const sent = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  h.hooks.notify = () => { started.resolve(); return sent.promise; };
+  h.queue('first-event');
+  const tick = h.services.supervisor.tick();
+  await started.promise;
+  h.queue('second-event');
+  const parallel = h.services.supervisor.tick();
+  sent.resolve(true);
+  await Promise.all([tick, parallel]);
+  assert.equal(h.notifications.length, 1);
+  h.services.supervisor.acknowledgeReceipt(h.original, h.notifications[0].promptId);
+  await h.services.supervisor.tick();
+  assert.equal(h.notifications.length, 2);
+  assert.match(h.notifications[1].text, /second-event/);
+  assert.doesNotMatch(h.notifications[1].text, /first-event/);
+});
+
+test('disabled auto-provisioning never creates or wakes a supervisor', async t => {
+  const h = await selected(t, { autoProvisionSupervisor: false });
+  h.queue('disabled');
+  h.rebind();
+  await h.services.supervisor.tick();
+  assert.equal(h.spawnCalls.length, 0);
+  assert.equal(h.notifications.length, 0);
+  assert.equal(h.snapshot().enabled, false);
+  assert.equal(h.snapshot().status, 'disabled');
+});
+
+test('disabling supervision lets an existing idle process sleep without waking or replacing it', async t => {
+  const h = await selected(t, { idleHibernateMs: 0 });
+  h.restart({ autoProvisionSupervisor: false });
+  const row = h.liveSessions.get(h.original);
+  row.status = 'streaming';
+  await h.services.supervisor.tick();
+  assert.equal(h.terminatedIds.length, 0);
+  row.status = 'idle';
+  await h.services.supervisor.tick();
+  assert.deepEqual(h.terminatedIds, [h.original]);
+  assert.equal(h.snapshot().status, 'disabled');
+  h.rebind();
+  h.queue('ignored');
+  assert.equal(await h.services.supervisor.wakeSupervisor(h.original), false);
+  await h.services.supervisor.tick();
+  assert.equal(h.spawnCalls.length, 1);
+  assert.equal(h.resumeCalls.length, 0);
+  h.restart();
+  await h.services.supervisor.tick();
+  assert.equal(h.spawnCalls.length, 2);
+});
+
+test('a gap report permits idle sleep but never counts as a completed catch-up', async t => {
+  const h = await selected(t, { idleHibernateMs: 0 });
+  const sup = h.services.supervisor;
+  h.rebind();
+  await sup.ensureForTenure(h.services.collaboration.listActiveTenures()[0]);
+  const id = h.snapshot().supervisorSessionId;
+  await sup.tick();
+  assert.equal(h.liveSessions.has(id), true);
+  await sup.handleSupervisorReport({ principal: h.principal, body: {
+    sessionId: id, category: 'RESOURCE_HARD_BLOCK', summary: 'Evidence missing', evidence: [],
+  } });
+  await sup.tick();
+  assert.equal(h.snapshot().status, 'hibernated');
+  assert.equal(h.snapshot().catchupPending, true);
+  h.queue('evidence-ready');
+  await sup.tick();
+  await sup.tick();
+  assert.equal(h.notifications.at(-1).sessionId, id);
+  await h.report(id, '[charter_rebind_catchup] checked evidence');
+  assert.equal(h.snapshot().catchupPending, false);
+});
+
+test('an ended main prevents delivery and replacement even with a current tenure', async t => {
+  const h = await selected(t);
+  h.liveSessions.get('main-1').status = 'ended';
+  h.rebind();
+  h.queue('main-ended');
+  await h.services.supervisor.tick();
+  assert.equal(h.snapshot().bindingPending, true);
+  assert.equal(h.notifications.length, 0);
+  assert.equal(h.spawnCalls.length, 1);
+  assert.equal(await h.services.supervisor.wakeSupervisor(h.original), false);
+});
+
+test('checkpoint response does not wait on the supervisor transport', async t => {
+  const h = await selected(t);
+  const sent = Promise.withResolvers();
+  h.hooks.notify = () => sent.promise;
+  const request = h.services.supervisor.handleExtensionEvent({
+    body: { sessionId: 'main-1', eventType: 'checkpoint', payload: { stageId: 'baseline', kind: 'stage_complete' } },
+    principal: h.principal,
+  });
+  const response = await Promise.race([request, new Promise(resolve => setImmediate(resolve))]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.notifications.length, 1);
+  sent.resolve(true);
+  await request;
+  assert.equal(response?.persistentSupervisorActive, true);
+});
+
+test('checkpoint survives a slow replacement without blocking the caller', async t => {
+  const h = await selected(t);
+  h.rebind();
+  const launch = Promise.withResolvers();
+  h.hooks.spawn = () => launch.promise;
+  const request = h.services.supervisor.handleExtensionEvent({
+    body: { sessionId: 'main-1', eventType: 'checkpoint', payload: { stageId: 'during-rebind', kind: 'scope_change' } },
+    principal: h.principal,
+  });
+  const response = await Promise.race([request, new Promise(resolve => setImmediate(resolve))]);
+  assert.equal(h.notifications.length, 0);
+  launch.resolve();
+  await request;
+  await h.services.supervisor.tick();
+  assert.equal(response?.status, 'ok');
+  assert.equal(h.notifications.length, 1);
+  assert.notEqual(h.notifications[0].sessionId, h.original);
+  assert.match(h.notifications[0].text, /during-rebind/);
+});
+
+test('a second rebind during launch cannot deliver to the intermediate charter', async t => {
+  const h = await selected(t);
+  const sup = h.services.supervisor;
+  let currentHash;
+  h.hooks.spawn = () => { currentHash = h.rebind('d'); delete h.hooks.spawn; };
+  h.rebind('c');
+  h.queue('during-launch');
+  await sup.tick();
+  await sup.tick();
+  assert.equal(h.notifications.length, 1);
+  assert.equal(h.liveSessions.get(h.notifications[0].sessionId).researchSession.charterHash, currentHash);
+  assert.equal(h.liveSessions.has(h.spawnCalls[1].id), false);
+});
+
+test('rebind drains a large event queue without acknowledging unsent events', async t => {
+  const h = await selected(t);
+  const sup = h.services.supervisor;
+  h.rebind();
+  for (let i = 0; i < 8; i++) {
+    sup.onPlanDispatched({ scope: h.access, plan: {
+      id: `large-plan-${i}`, tenureId: h.snapshot().tenureId,
+      tasks: Array.from({ length: 8 }, () => ({ task: 'x'.repeat(240) })),
+    } });
+  }
+  for (let i = 0; i < 8; i++) {
+    await sup.tick();
+    const last = h.notifications.at(-1);
+    assert.ok(last.text.length <= 7500);
+    sup.acknowledgeReceipt(last.sessionId, last.promptId);
+  }
+  assert.deepEqual(h.notifications.flatMap(n => n.text.match(/large-plan-\d/g) ?? []),
+    Array.from({ length: 8 }, (_, i) => `large-plan-${i}`));
+});
+
+test('registration delay survives restart without reusing the old supervisor or duplicating the launch', async t => {
+  const h = await selected(t);
+  h.hooks.spawn = row => { row.nativeRegistrationConfirmed = false; };
+  h.rebind();
+  h.queue('waiting-on-registration');
+  await h.services.supervisor.tick();
+  const pending = h.liveSessions.get(h.spawnCalls[1].id);
+  assert.equal(h.snapshot().status, 'provisioning');
+  assert.equal(h.snapshot().supervisorSessionId, null);
+  assert.equal(h.notifications.length, 0);
+  h.restart();
+  await h.services.supervisor.tick();
+  assert.equal(h.spawnCalls.length, 2);
+  pending.nativeRegistrationConfirmed = true;
+  await h.services.supervisor.tick();
+  assert.equal(h.snapshot().supervisorSessionId, pending.id);
+  assert.equal(h.notifications.length, 1);
+  assert.equal(h.notifications[0].sessionId, pending.id);
+});
+
+test('a failed launch retries after cooldown and retains queued work', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const h = await selected(t);
+  let attempts = 0;
+  h.hooks.beforeLaunch = () => { if (++attempts === 1) throw new Error('memory gate'); };
+  h.rebind();
+  h.queue('blocked-launch');
+  await h.services.supervisor.tick();
+  await h.services.supervisor.tick();
+  assert.equal(h.snapshot().catchupPending, true);
+  assert.equal(h.notifications.length, 0);
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(31_000);
+  await h.services.supervisor.tick();
+  assert.equal(attempts, 2);
+  assert.equal(h.notifications.length, 1);
+  assert.match(h.notifications[0].text, /blocked-launch/);
+});
+
+test('a late wake receipt cannot consume a new generation’s events', async t => {
+  const h = await selected(t);
+  const sup = h.services.supervisor;
+  const sent = Promise.withResolvers(), started = Promise.withResolvers();
+  h.hooks.notify = () => { started.resolve(); return sent.promise; };
+  h.queue('before-rebind');
+  const tick = sup.tick();
+  await started.promise;
+  h.rebind();
+  h.queue('after-rebind');
+  await sup.ensureForTenure(h.services.collaboration.listActiveTenures()[0]);
+  sent.resolve(true);
+  await tick;
+  await sup.tick();
+  const id = h.snapshot().supervisorSessionId;
+  assert.notEqual(id, h.original);
+  assert.equal(h.notifications[1].sessionId, id);
+  assert.match(h.notifications[1].text, /after-rebind/);
+  sup.acknowledgeReceipt(h.original, h.notifications[0].promptId);
+  h.queue('third');
+  await sup.tick();
+  assert.equal(h.notifications.length, 2);
+  sup.acknowledgeReceipt(id, h.notifications[1].promptId);
+  await sup.tick();
+  assert.equal(h.notifications.length, 3);
+});
+
+test('switching main during launch retires the late registration, detach stops reprovisioning', async t => {
+  const h = await selected(t);
+  const spawned = Promise.withResolvers(), started = Promise.withResolvers();
+  h.hooks.spawn = async row => {
+    if (row.researchSession.parentSessionId === 'main-1') { started.resolve(row); await spawned.promise; }
+  };
+  h.rebind();
+  h.queue('old-main');
+  const tick = h.services.supervisor.tick();
+  const late = await started.promise;
+  const { revision } = await h.services.collaboration.snapshot(h.access);
+  const switching = h.services.collaboration.mutate(h.access, {
+    action: 'select-main', sessionId: 'main-2', expectedRevision: revision,
+  }, { principal: h.principal });
+  // Session creation is serialized. Release the old launch after the tenure switches.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.services.collaboration.listActiveTenures()[0].mainSessionId, 'main-2');
+  spawned.resolve();
+  const [changed] = await Promise.all([switching, tick]);
+  assert.equal(h.liveSessions.has(late.id), false);
+  assert.equal(h.snapshot().status, 'retired');
+  assert.equal(h.services.supervisor.isActivePersistentSupervisor(changed.supervision.supervisorSessionId), true);
+  const current = await h.services.collaboration.snapshot(h.access);
+  await h.services.collaboration.mutate(h.access, {
+    action: 'detach', sessionId: 'main-2', tenureId: current.currentTenureId, expectedRevision: current.revision,
+  }, { principal: h.principal });
+  await h.services.supervisor.tick();
+  assert.equal(h.services.supervisor.isActivePersistentSupervisor(changed.supervision.supervisorSessionId), false);
+  assert.equal(h.spawnCalls.length, 3);
+});
+
+test('idle ticks do not re-read the proof each time; external waits recheck on schedule', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const h = await selected(t);
+  await h.services.supervisor.handleSupervisorReport({ principal: h.principal, body: {
+    sessionId: h.original, category: 'RESOURCE_EXTERNAL_WAIT', summary: 'HPC waiting', externalWaitMinutes: 5,
+  } });
+  let reads = 0;
+  h.hooks.verify = () => { reads++; };
+  for (let i = 0; i < 5; i++) { t.mock.timers.tick(2000); await h.services.supervisor.tick(); }
+  assert.equal(reads, 0);
+  assert.equal(h.notifications.length, 0);
+  t.mock.timers.tick(290_000);
+  await h.services.supervisor.tick();
+  assert.equal(h.notifications.length, 1);
+  assert.match(h.notifications[0].text, /external_wait_recheck/);
+  assert.equal(h.notifications[0].sessionId, h.original);
+  h.rebind();
+  t.mock.timers.tick(31_000);
+  await h.services.supervisor.tick();
+  assert.equal(h.spawnCalls.length, 2);
+  assert.equal(h.snapshot().catchupPending, true);
 });

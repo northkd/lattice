@@ -12,7 +12,7 @@ export function registerThinkingTranslationBridge(bus: TranslationBus, deps: {
   isReady: () => boolean;
   isConnected: () => boolean;
   send: (frame: ThinkingTranslationFrame) => void;
-}): { requestStatus(): void; dispose(): void } {
+}): { requestStatus(options?: { invalidate?: boolean }): void; dispose(): void } {
   let disposed = false;
   const unsubscribe = bus.on(THINKING_TRANSLATION_CHANNEL, (value) => {
     if (disposed || !deps.isActive() || !deps.isReady() || !deps.isConnected()) return;
@@ -21,8 +21,10 @@ export function registerThinkingTranslationBridge(bus: TranslationBus, deps: {
   });
   return {
     dispose() { disposed = true; if (typeof unsubscribe === "function") unsubscribe(); },
-    requestStatus() {
-      if (!disposed && deps.isActive() && deps.isReady() && deps.isConnected()) bus.emit("thinking-translator:status-request", { sessionId: deps.getSessionId() });
+    requestStatus(options?: { invalidate?: boolean }) {
+      if (!disposed && deps.isActive() && deps.isReady() && deps.isConnected()) {
+        bus.emit("thinking-translator:status-request", { sessionId: deps.getSessionId(), invalidate: options?.invalidate });
+      }
     },
   };
 }

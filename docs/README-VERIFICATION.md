@@ -1,6 +1,6 @@
 # README 与流程配图核查
 
-核查日期：2026-11-05。源码基线：[`b79930abc23c7f5a93bc61e83979b25a5219bdea`](https://github.com/northkd/pi-research-harness/commit/b79930abc23c7f5a93bc61e83979b25a5219bdea)，即 `feat/research-workspace-ui-20261105` 的 UI 改版提交。
+核查日期：2026-11-05。源码基线：[`b79930abc23c7f5a93bc61e83979b25a5219bdea`](https://github.com/northkd/lattice/commit/b79930abc23c7f5a93bc61e83979b25a5219bdea)，即 `feat/research-workspace-ui-20261105` 的 UI 改版提交。
 
 本轮重写项目介绍与配图，按当前安装脚本、运行入口、科研扩展、Dashboard 覆盖层和已有验证记录核对功能。文档与图片更新不等于修复业务代码、部署服务器或完成真实研究任务。
 

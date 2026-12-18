@@ -174,12 +174,13 @@ test('unchanged status preserves failed and blocked assignment state', async () 
 const promptId = 'research-dispatch-receipt-dispatch-' + 'a'.repeat(40);
 const receipt = { type: 'send_prompt', sessionId: 'child-one', promptId, text: `[research_dispatch receipt ${promptId}] Plan completed.` };
 test('receipt handoff waits for acceptance, deduplicates retries, and recovers from history', async () => {
-  let release, deliveries = 0; const acks = [];
+  let release, deliveries = 0; const acks = [], history = [];
   const accepted = new Promise(resolve => { release = resolve; });
-  const handler = createResearchReceiptHandler({ getSessionId: () => 'child-one', readHistory: () => [], sendAck: ack => acks.push(ack), handle: async () => { deliveries++; await accepted; return undefined; } });
+  const handler = createResearchReceiptHandler({ getSessionId: () => 'child-one', readHistory: () => history, sendAck: ack => acks.push(ack), handle: async message => { deliveries++; await accepted; history.push({ message: { role: 'user', content: [{ type: 'text', text: message.text }] } }); return undefined; } });
   const first = handler(receipt), duplicate = handler(receipt);
-  assert.equal(deliveries, 1); assert.equal(acks.length, 0);
+  assert.equal(deliveries, 1); assert.equal(acks.length, 0, 'no acknowledgement before native prompt acceptance');
   release(); await Promise.all([first, duplicate]);
+  assert.equal(acks.length, 1, 'acknowledges once observed in native prompt history');
   await handler(receipt); assert.equal(deliveries, 1); assert.ok(acks.length >= 2);
   const restarted = createResearchReceiptHandler({ getSessionId: () => 'child-one', readHistory: () => [{ message: { role: 'user', content: [{ type: 'text', text: receipt.text }] } }], sendAck: ack => acks.push(ack), handle: async () => { deliveries++; } });
   await restarted(receipt); assert.equal(deliveries, 1); assert.equal(acks.at(-1).promptId, promptId);

@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { authorizationPath, readTranslationAuthorization, translationModelFingerprint } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation-auth.js";
-import type { ThinkingTranslationFrame, TranslationAuthorization } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation.js";
+import { authorizationPath, readTranslationAuthorization, readTranslationPolicy, translationModelFingerprint } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation-auth.js";
+import { DEFAULT_TRANSLATION_MODEL, type ThinkingTranslationFrame, type TranslationAuthorization } from "@blackbelt-technology/pi-dashboard-shared/thinking-translation.js";
 import { createThinkingTranslationService } from "../thinking-translation-service.js";
 import { registerThinkingTranslationRoutes } from "../thinking-translation-routes.js";
 import { classifyHttpRoad } from "../../identity/http-road-classification.js";
@@ -21,13 +21,13 @@ const fixture = (patch: Record<string, unknown> = {}): ThinkingTranslationFrame 
 };
 
 describe("ephemeral thinking translation relay", () => {
-  it("requires private authorization, correct socket identity, bounded fresh data and monotonic cursors", () => {
-    let time = 1000, authorization: TranslationAuthorization | null = null;
+  it("defaults enabled for absent policy, rejects revoked sessions, enforces socket identity, freshness and monotonic cursors", () => {
+    let time = 1000, authorization: TranslationAuthorization | null = { ...grant, enabled: false };
     const send = vi.fn();
     const service = createThinkingTranslationService({ sendToSubscribers: send, now: () => time, readAuthorization: () => authorization });
     expect(service.runtimeStatus("session-one")).toBe("pending-safe-load");
     expect(service.handle("session-one", fixture())).toBe(false);
-    authorization = grant;
+    authorization = null;
     expect(service.handle("another-session", fixture())).toBe(false);
     expect(service.handle("session-one", fixture({ expiresAt: 999 }))).toBe(false);
     expect(service.handle("session-one", fixture({ expiresAt: 99_999 }))).toBe(false);
@@ -66,20 +66,27 @@ describe("explicit session-owner translation authorization", () => {
     let currentOwner = owner;
     const resolve = vi.fn(async () => model);
     const notify = vi.fn();
-    const service = createThinkingTranslationService({ sendToSubscribers: () => {}, readAuthorization: (id) => readTranslationAuthorization(id, dir) });
+    const service = createThinkingTranslationService({ sendToSubscribers: () => {}, readPolicy: (id) => readTranslationPolicy(id, dir) });
     app.addHook("onRequest", async (request) => { (request as any).principal = principal; });
     registerThinkingTranslationRoutes(app, { networkGuard: async () => {}, sessionManager: { get: (id) => id === "session-one" ? { principalOwner: currentOwner } : undefined }, isResolverActive: () => true, service, agentDir: dir, resolveModel: resolve, notifyAuthorizationChanged: notify });
-    return { app, dir, resolve, notify, principal: (p: typeof owner) => { principal = p; }, owner: (p: typeof owner) => { currentOwner = p; } };
+    return { app, dir, resolve, notify, service, principal: (p: typeof owner) => { principal = p; }, owner: (p: typeof owner) => { currentOwner = p; } };
   }
-  it("is disabled on read; no consent or cancellation creates a grant or resolves a model", async () => {
+  it("defaults to worker DeepSeek on read, persists disable revocation, and never lets consent failure grant a custom model", async () => {
     const f = await setup();
     try {
       const read = await f.app.inject({ method: "GET", url: "/api/thinking-translation/settings?sessionId=session-one" });
-      expect(read.json()).toMatchObject({ enabled: false, model: null, runtime: "pending-safe-load" });
+      expect(read.json()).toMatchObject({ enabled: true, model: DEFAULT_TRANSLATION_MODEL, runtime: "pending-safe-load" });
       const invalid = await f.app.inject({ method: "PUT", url: "/api/thinking-translation/settings", payload: { sessionId: "session-one", enabled: true, model, consent: false } });
       expect(invalid.statusCode).toBe(400);
       expect(f.resolve).not.toHaveBeenCalled();
       expect(readTranslationAuthorization("session-one", f.dir)).toBeNull();
+      const revoked = await f.app.inject({ method: "PUT", url: "/api/thinking-translation/settings", payload: { sessionId: "session-one", enabled: false } });
+      expect(revoked.statusCode).toBe(200);
+      expect(revoked.json()).toMatchObject({ enabled: false, model: null });
+      const afterRevoke = await f.app.inject({ method: "GET", url: "/api/thinking-translation/settings?sessionId=session-one" });
+      expect(afterRevoke.json()).toMatchObject({ enabled: false, model: null });
+      expect(readTranslationPolicy("session-one", f.dir).kind).toBe("revoked");
+      expect(f.service.handle("session-one", fixture())).toBe(false);
     } finally { await f.app.close(); }
   });
   it("stores only the authorized physical model/scope and not credentials or thinking", async () => {

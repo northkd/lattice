@@ -1,10 +1,19 @@
 /** Native bounded DAG execution and the collaborator plan-first runtime gate. */
+import path from 'node:path';
 import { inspectWorkbenchRecordContext, requireWorkbenchRecordContext } from './workbench-context.mjs';
 import { readResearchAccessModeContext } from './access-mode.mjs';
-import { readBoundedJson, readDashboardLocalAuth, RESEARCH_DISPATCH_TASK_SCHEMA, RESEARCH_SESSION_STAGES } from './workbench-session-tool.mjs';
+import { nativeRequestHeaders, readBoundedJson, readDashboardLocalAuth, RESEARCH_DISPATCH_TASK_SCHEMA, RESEARCH_SESSION_STAGES } from './workbench-session-tool.mjs';
 import { mergeDelegationEventRestrictions } from './delegation-policy.mjs';
 import { getActiveRouterDecision } from './dispatch-router-state.mjs';
 import { projectDispatchContext } from './dispatch-context.mjs';
+import {
+  consumeOneTimeGrant,
+  detectOneTimeGrantFlag,
+  isOneTimePermissionGrant,
+  issueOneTimeGrant,
+  readPersistedSessionRestrictions,
+  writePersistedSessionRestrictions,
+} from './session-restrictions.mjs';
 
 const SAFE_READS = new Set([
   'read', 'grep', 'find', 'ls', 'web_search', 'fetch_content', 'get_search_content',
@@ -24,6 +33,7 @@ const object = value => !!value && typeof value === 'object' && !Array.isArray(v
 const result = (value, error = false) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], details: value, ...(error ? { isError: true } : {}) });
 const blocked = code => result({ status: 'blocked', tool: 'research_dispatch', error: code }, true);
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
+const CHARTER_HASH_RE = /^sha256:[a-f0-9]{64}$/;
 const APPROVAL_ENTRY = 'research-dispatch-scope-approval';
 const TURN_DISPATCH_ACTIONS = new Set(['plan', 'delegate', 'atomic', 'reopen', 'resume']);
 const routerDecisionFor = ctx => getActiveRouterDecision(ctx?.sessionManager?.getSessionId?.());
@@ -172,10 +182,11 @@ export function createResearchDispatchClient(options = {}) {
       const timeout = AbortSignal.timeout(options.timeoutMs ?? 30_000);
       let response;
       try {
+        const body = JSON.stringify({ ...params, sessionId });
         response = await (options.fetchImpl ?? globalThis.fetch)(target, {
           method: 'POST', redirect: 'error',
-          headers: { 'content-type': 'application/json', 'x-pi-local-token': auth.token },
-          body: JSON.stringify({ ...params, sessionId }),
+          headers: { 'content-type': 'application/json', 'x-pi-local-token': auth.token, ...nativeRequestHeaders('dispatch',body) },
+          body,
           signal: signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout,
         });
       } catch (error) {
@@ -215,12 +226,72 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     || (!hasFullAccess(ctx) && joined?.researchSession?.readOnly === true);
   const states = new Map();
   const pendingApprovals = new Map();
+  const restrictionStoreOpts = {
+    env: options.env,
+    restrictionsStoreDir: options.restrictionsStoreDir,
+  };
+  function restrictionScope(ctx, joined = null) {
+    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    const rawCwd = joined?.cwd ?? ctx?.cwd;
+    const charterHash = joined?.charterHash;
+    if (
+      !sessionId || !joined || joined.sessionId !== sessionId
+      || typeof rawCwd !== 'string' || !path.isAbsolute(rawCwd)
+      || typeof charterHash !== 'string' || !CHARTER_HASH_RE.test(charterHash)
+    ) {
+      return null;
+    }
+    return { cwd: path.resolve(rawCwd), charterHash, sessionId };
+  }
+  function hydrateRestrictions(ctx, local, joined = null) {
+    if (!local) return undefined;
+    const scope = restrictionScope(ctx, joined);
+    if (!scope) return local.restrictions;
+    const scopeId = JSON.stringify([scope.cwd, scope.charterHash, scope.sessionId]);
+    if (local.hydratedScopeKey === scopeId) return local.restrictions;
+    const persisted = readPersistedSessionRestrictions(scope, restrictionStoreOpts);
+    local.hydratedScopeKey = scopeId;
+    if (persisted.status === 'fault') {
+      local.restrictionFault = persisted.error ?? 'restriction-store-fault';
+      local.restrictions = persisted.restrictions;
+    } else if (persisted.status === 'active') {
+      local.restrictionFault = null;
+      const cur = local.restrictions;
+      local.restrictions = {
+        noDelegate: Boolean(cur?.noDelegate || persisted.restrictions.noDelegate),
+        readOnly: Boolean(cur?.readOnly || persisted.restrictions.readOnly),
+        exportLimited: Boolean(cur?.exportLimited || persisted.restrictions.exportLimited),
+        blocked: Boolean(cur?.blocked || persisted.restrictions.blocked),
+      };
+    }
+    return local.restrictions;
+  }
+  function updateRestrictions(ctx, local, event, input = false, joined = null) {
+    hydrateRestrictions(ctx, local, joined);
+    const scope = restrictionScope(ctx, joined);
+    const rawText = input ? event?.text : event?.prompt;
+    if (input && event?.source === 'interactive' && isOneTimePermissionGrant(rawText)) {
+      const targetFlag = detectOneTimeGrantFlag(rawText);
+      if (scope && !local.restrictionFault && local.restrictions && targetFlag && local.restrictions[targetFlag] === true) {
+        issueOneTimeGrant(scope, { allowFlag: targetFlag, reason: rawText.slice(0, 160) }, restrictionStoreOpts);
+      }
+      return local.restrictions;
+    }
+    if (local.restrictionFault) return local.restrictions;
+    const previous = local.restrictions;
+    const next = mergeDelegationEventRestrictions(previous, event, input, ctx);
+    local.restrictions = next;
+    if (scope && (next.noDelegate || next.readOnly || next.exportLimited || previous)) {
+      try { writePersistedSessionRestrictions(scope, next, restrictionStoreOpts); } catch { /* fail closed on read */ }
+    }
+    return next;
+  }
   function state(ctx) {
     const id = ctx?.sessionManager?.getSessionId?.();
     if (!id) return null;
     if (!states.has(id)) {
       if (states.size >= 128) states.delete(states.keys().next().value);
-      states.set(id, { reads: 0, restrictions: undefined, turnDispatched: false, turnDispatchedDecisionId: undefined });
+      states.set(id, { reads: 0, restrictions: undefined, hydratedScopeKey: null, restrictionFault: null, turnDispatched: false, turnDispatchedDecisionId: undefined });
     }
     return states.get(id);
   }
@@ -287,9 +358,13 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
         tasks: { type: 'array', minItems: 1, maxItems: 64, items: RESEARCH_DISPATCH_TASK_SCHEMA },
         concurrency: { type: 'integer', minimum: 1, maximum: process.env.PI_RESEARCH_HOST_DIR ? 64 : 4, description: 'Requested concurrency (default 2). Managed host scheduling and capacity limits govern admission.' },
         reason: { type: 'string', minLength: 1, maxLength: 1000, description: 'For atomic: why the assignment is indivisible. For cancel: why to stop scheduling the named plan. For reopen: follow-up instruction or reason to resume the non-active task in its original session.' },
+        reportAttempt: { type: 'integer', minimum: 0, description: 'For reopened reports use assignment.reportAttempt from status for the work you performed. Never re-label a stale report.' },
         status: { type: 'string', enum: ['completed', 'failed', 'blocked'] },
         summary: { type: 'string', minLength: 1, maxLength: 16000 },
         evidence: { type: 'array', maxItems: 16, items: { type: 'string', minLength: 1, maxLength: 1024 }, description: 'Relative files containing the evidence; no absolute paths or parent traversal.' },
+        evidenceManifestDigest: { type: 'string', pattern: '^sha256:[a-f0-9]{64}$', description: 'Optional manifest digest of verified evidence files.' },
+        evidenceCheckedAt: { type: 'string', minLength: 1, maxLength: 64, description: 'ISO timestamp of live evidence check.' },
+        missingEvidence: { type: 'array', maxItems: 16, items: { type: 'string', minLength: 1, maxLength: 1024 }, description: 'Missing evidence paths detected during check.' },
         view: { type: 'string', enum: ['summary', 'detail'], description: 'Default summary is at most 8 KiB; explicit detail is paged at most 16 KiB per reply.' },
         taskId: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$', description: 'Target task ID for status detail (or self), or the non-active task ID to reopen within planId.' },
         offset: { type: 'integer', minimum: 0, description: 'For detail: use the preceding page nextOffset. UTF-16 character offset in the serialized record.' },
@@ -299,13 +374,27 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     },
     executionMode: 'sequential', annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     async execute(_id, params, signal, _update, ctx) {
-      if (['plan', 'delegate', 'resume', 'reopen'].includes(params?.action) && state(ctx)?.restrictions?.blocked) return blocked('research-dispatch-user-restricted');
+      const execLocal = state(ctx);
+      let joinedForScope = null;
+      if (execLocal) {
+        try { joinedForScope = await readContext(ctx); } catch { /* handled below */ }
+        hydrateRestrictions(ctx, execLocal, joinedForScope);
+      }
+      let oneTimeDelegationAllowed = false;
+      if (['plan', 'delegate', 'resume', 'reopen'].includes(params?.action) && execLocal?.restrictions?.blocked) {
+        const scope = restrictionScope(ctx, joinedForScope);
+        if (scope && !execLocal.restrictionFault && execLocal.restrictions.noDelegate && !execLocal.restrictions.exportLimited) {
+          const grant = consumeOneTimeGrant(scope, 'noDelegate', { ...restrictionStoreOpts, requestKey: params?.planId ?? null });
+          if (grant.granted) oneTimeDelegationAllowed = true;
+        }
+        if (!oneTimeDelegationAllowed) return blocked(execLocal.restrictionFault ? 'research-dispatch-restriction-store-fault' : 'research-dispatch-user-restricted');
+      }
       // Only schema fields are forwarded; runtime identity always wins.
       // Router decisions use the separate telemetry endpoint.
       const body = {};
       const fields = params?.action === 'delegate' ? ['action', 'planId', 'task', 'stage']
         : params?.action === 'reopen' ? ['action', 'planId', 'taskId', 'reason', 'summary']
-        : ['action', 'planId', 'tasks', 'concurrency', 'reason', 'status', 'summary', 'evidence'];
+        : ['action', 'planId', 'tasks', 'concurrency', 'reason', 'status', 'summary', 'reportAttempt', 'evidence', 'evidenceManifestDigest', 'evidenceCheckedAt', 'missingEvidence'];
       for (const key of fields) if (params?.[key] !== undefined) body[key] = params[key];
       try {
         let expectedScope;
@@ -331,7 +420,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
               if (refusal) return refusal;
             }
           }
-          if (local.restrictions?.blocked) return blocked('research-dispatch-user-restricted');
+          if (local.restrictions?.blocked && !oneTimeDelegationAllowed) return blocked('research-dispatch-user-restricted');
           if (effectiveReadOnly(ctx, local, joined)) body.readOnly = true;
         }
         if (params.action === 'report') {
@@ -389,25 +478,31 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     try { await request(ctx, { action: blockedNow ? 'pause' : 'resume' }); }
     catch { /* Keep the textual restriction even without a verified running schedule. */ }
   }
-  pi.on('before_agent_start', (event, ctx) => {
+  pi.on('before_agent_start', async (event, ctx) => {
     const local = state(ctx);
     if (!local) return;
+    let joined = null;
+    try { joined = await readContext(ctx); } catch { /* best effort scope lookup */ }
+    hydrateRestrictions(ctx, local, joined);
     const previouslyBlocked = local.restrictions?.blocked === true;
     local.reads = 0;
     local.lastSummary = undefined;
     local.turnDispatched = false;
     local.turnDispatchedDecisionId = undefined;
-    local.restrictions = mergeDelegationEventRestrictions(local.restrictions, event, false, ctx);
+    updateRestrictions(ctx, local, event, false, joined);
     if (routerDecisionFor(ctx)) return syncSchedulingRestrictions(ctx, local, previouslyBlocked);
   });
   pi.on('input', async (event, ctx) => {
     const local = state(ctx);
     if (!local) return;
+    let joined = null;
+    try { joined = await readContext(ctx); } catch { /* best effort scope lookup */ }
+    hydrateRestrictions(ctx, local, joined);
     if (event?.source === 'interactive' && userExplicitlyAcceptedStop(event?.text)) {
       local.userAcceptedStopAt = Date.now();
     }
     const previouslyBlocked = local.restrictions?.blocked === true;
-    local.restrictions = mergeDelegationEventRestrictions(local.restrictions, event, true, ctx);
+    updateRestrictions(ctx, local, event, true, joined);
     await syncSchedulingRestrictions(ctx, local, previouslyBlocked);
   });
   pi.on('tool_call', async (event, ctx) => {
@@ -427,16 +522,31 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
       return;
     }
     local.joinedOnce = true;
+    hydrateRestrictions(ctx, local, joined);
     if (joined.researchSession) local.managed = true;
     if (local.restrictions?.blocked && event.toolName === 'research_session') {
-      return { block: true, reason: 'The user explicitly restricted delegation or external export. Work within that restriction.' };
+      const scope = restrictionScope(ctx, joined);
+      const granted = scope && local.restrictions.noDelegate && !local.restrictions.exportLimited
+        ? consumeOneTimeGrant(scope, 'noDelegate', restrictionStoreOpts).granted
+        : false;
+      if (!granted) {
+        return { block: true, reason: 'The user explicitly restricted delegation or external export. Work within that restriction.' };
+      }
     }
     if (effectiveReadOnly(ctx, local, joined)) {
       const readOnlyCoordination = COORDINATION.has(event.toolName) || event.toolName === 'research_session'
-        || (event.toolName === 'research_loop' && ['status', 'report'].includes(event.input?.action))
+        || (event.toolName === 'research_loop' && ['status', 'report', 'stage-map', 'review-trigger-map', 'scientific-progress', 'evaluate-confirmatory'].includes(event.input?.action))
         || (event.toolName === 'mainline_supervision' && ['status', 'report_state'].includes(event.input?.action));
-      if (!SAFE_READS.has(event.toolName) && !readOnlyCoordination) return { block: true,
-        reason: 'This assignment inherits a read-only constraint. Use read-only tools, subagent/subagent_fanout (non-mutating roles), or linked research_session/research_dispatch children, which inherit the same constraint. Do not write project files or execute state-changing shell commands.' };
+      if (!SAFE_READS.has(event.toolName) && !readOnlyCoordination) {
+        const scope = restrictionScope(ctx, joined);
+        const granted = scope && local.restrictions?.readOnly && !joined?.researchSession?.readOnly
+          ? consumeOneTimeGrant(scope, 'readOnly', restrictionStoreOpts).granted
+          : false;
+        if (!granted) {
+          return { block: true,
+            reason: 'This assignment inherits a read-only constraint. Use read-only tools, subagent/subagent_fanout (non-mutating roles), or linked research_session/research_dispatch children, which inherit the same constraint. Do not write project files or execute state-changing shell commands.' };
+        }
+      }
     }
     // Only true read tools get the planning window before verified status.
     if (SAFE_READS.has(event.toolName) && ++local.reads <= 3) return;
@@ -505,11 +615,16 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
         return;
       }
       if (TERMINAL.has(snapshot.assignment.status) || snapshot.childrenPending || snapshot.awaitingParentReply) return;
+      const reportAttempt = snapshot.assignment.reportAttempt ?? 0;
+      if (local.reminderAttempt !== reportAttempt) {
+        local.reminderAttempt = reportAttempt;
+        local.reportReminders = 0;
+      }
       if ((local.reportReminders ?? 0) < 2 && typeof pi.sendUserMessage === 'function') {
         local.reportReminders = (local.reportReminders ?? 0) + 1;
-        pi.sendUserMessage('[research_dispatch completion contract] This assignment has no authenticated result receipt yet. If separable work remains, declare its plan; otherwise report completed, failed or blocked with the actual findings and relative evidence paths. Natural-language final text alone does not complete the task.', { deliverAs: 'followUp' });
+        pi.sendUserMessage(`[research_dispatch completion contract] This assignment has no authenticated result receipt yet. If separable work remains, declare its plan; otherwise report completed, failed or blocked with reportAttempt=${reportAttempt}, actual findings and relative evidence paths. Never relabel prior results. Natural-language final text alone does not complete the task.`, { deliverAs: 'followUp' });
       } else {
-        await request(ctx, { action: 'report', status: 'blocked', summary: 'The child ended without a structured result receipt after the bounded completion reminders. Review its transcript; no successful outcome has been inferred.', evidence: [] });
+        await request(ctx, { action: 'report', reportAttempt, status: 'blocked', summary: 'The child ended without a structured result receipt after the bounded completion reminders. Review its transcript; no successful outcome has been inferred.', evidence: [] });
       }
     } catch { /* Host ledger retains the unresolved assignment; never auto-success. */ }
     finally { local.finishing = false; }

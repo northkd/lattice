@@ -1,6 +1,6 @@
 [Unit]
-Description=Pi research idle stage reviewer (silent, opt-in)
-Documentation=file:%h/pi-research-harness/docs/IDLE-STAGE-REVIEW.md
+Description=Lattice idle stage reviewer (silent, opt-in)
+Documentation=file:%h/lattice/docs/IDLE-STAGE-REVIEW.md
 After=network.target
 
 [Service]

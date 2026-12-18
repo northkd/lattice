@@ -152,6 +152,7 @@ import { deriveServerKey, replayCache } from "./lib/replay/replay-cache.js";
 import { createReplayPersister } from "./lib/replay/replay-persist.js";
 import { deleteDraft, readAllDrafts, writeDraft } from "./lib/state/draft-storage.js";
 import { ModelConfigProvider, type ModelConfigValue } from "./lib/state/ModelConfigContext.js";
+import { ThinkingTranslationProvider } from "./hooks/useThinkingTranslation.js";
 import { clearRecoveryOffer } from "./lib/state/recovery-offer-bus.js";
 import { decodeFolderPath, encodeFolderPath } from "./lib/util/folder-encoding.js";
 
@@ -173,8 +174,6 @@ const RuntimeUpdateBadge = lazy(() =>
 );
 // Per-session View popover: its own chunk, off the entry gzip cap.
 // See change: add-set-global-view.
-const ThinkingTranslationPanel = lazy(() => import("./components/translation/ThinkingTranslationPanel.js").then(m => ({ default: m.ThinkingTranslationPanel })));
-
 const ChatViewMenu = lazy(() =>
   import("./components/chat/ChatViewMenu.js").then((m) => ({ default: m.ChatViewMenu })),
 );
@@ -2750,7 +2749,9 @@ export default function App() {
                 See change: harden-server-capability-bounds. */}
             {selectedSession && <TerminalLimitNotice cwd={selectedSession.cwd} inline />}
             <SessionAssetsProvider assets={selectedSession?.assets}>
+            <ThinkingTranslationProvider sessionId={selectedId} ws={ws} connected={status === "connected"}>
             <ChatView ref={chatViewRef} sessionId={selectedId} state={selectedState} toolContext={toolContext} onRespondToUi={handleRespondToUi} onPromptResync={requestPromptResync} onAbort={handleAbort} onForceKill={handleForceKill} onForkFromMessage={selectedId ? handleForkFromMessage : undefined} onUndoLast={!frozen && !readOnly && selectedId === liveSelectedId && undoAvailabilityRef.current ? handleUndoLast : undefined} onClearUndoPending={handleClearUndoPending} onRetryPendingPrompt={selectedId ? handleRetryPendingPrompt : undefined} onForkPendingPrompt={selectedId ? handleForkPendingPrompt : undefined} onCloseInlineTerminal={selectedId ? handleCloseInlineTerminalForSelected : undefined} pendingSteering={selectedSession?.pendingQueues?.steering ?? EMPTY_STEERING} loadingHistory={selectedId ? loadingHistory.get(selectedId) ?? false : false} retainedTranscript={selectedSession?.retainedTranscript} replayInFlight={selectedId ? replayInFlight.get(selectedId) ?? false : false} historyGap={selectedId ? historyGaps.get(selectedId) : undefined} onLoadEarlier={selectedId ? handleLoadEarlier : undefined} historySpliceRev={historySpliceRev} onCollapseStreamingThinking={selectedId ? handleCollapseStreamingThinking : undefined} historyPhase={selectedHistoryPhase?.phase ?? "idle"} historyStartedAt={selectedHistoryPhase?.startedAt} onRetryHistory={selectedId ? handleRetryHistory : undefined} />
+            </ThinkingTranslationProvider>
             </SessionAssetsProvider>
           </ErrorBoundary>
           {/* Single-card error-lifecycle surface. Sticky above the command
@@ -2868,7 +2869,6 @@ export default function App() {
           {/* Tolerant read of the follow-up wire shape: normalise legacy
               `string[]` and current `{text,imageCount}[]` to ONE shape before
               the queue surface sees it. See change: fix-bridge-followup-image-drop (D2b). */}
-          {selectedSession && <Suspense fallback={null}><ThinkingTranslationPanel sessionId={selectedSession.id} ws={ws} connected={status === "connected"} /></Suspense>}
           <QueuePanel
             followUp={normalizeFollowUpEntries(selectedSession?.pendingQueues?.followUp)}
             onEdit={(index, text) => editFollowUpEntry(index, text)}

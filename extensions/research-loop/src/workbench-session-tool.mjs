@@ -14,11 +14,19 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash, randomBytes } from 'node:crypto';
 import { requireWorkbenchRecordContext } from './workbench-context.mjs';
 import { readResearchAccessModeContext } from './access-mode.mjs';
 import { mergeDelegationEventRestrictions } from './delegation-policy.mjs';
 import { researchHostPaths } from './research-host-paths.mjs';
+import {
+  consumeOneTimeGrant,
+  detectOneTimeGrantFlag,
+  isOneTimePermissionGrant,
+  issueOneTimeGrant,
+  readPersistedSessionRestrictions,
+  writePersistedSessionRestrictions,
+} from './session-restrictions.mjs';
 
 export const RESEARCH_SESSION_TOOL_NAME = 'research_session';
 export const RESEARCH_SESSION_STAGES = ['1-idea', '2-experiment', '3-review', '4-summary', '5-writing'];
@@ -97,6 +105,19 @@ export async function readBoundedText(response, maximum = MAX_RESPONSE_BYTES) {
     try { reader.releaseLock?.(); } catch { /* no-op */ }
   }
   return Buffer.concat(chunks.map(bytes => Buffer.from(bytes)), total).toString('utf8');
+}
+
+// Correlate this exact HTTP request with the dedicated worker→keeper pipe.
+// The nonce is public; it cannot authenticate anything without the pipe event.
+export function nativeRequestHeaders(route, body) {
+  if (process.env.PI_RESEARCH_SOURCE_FD !== '3') return {};
+  const parsed = JSON.parse(body);
+  if (!['report','ack'].includes(parsed.action) && parsed.kind !== 'request') return {};
+  const nonce = randomBytes(16).toString('hex');
+  const digest = createHash('sha256').update(route+'\n'+body).digest('hex');
+  const line = `${nonce}:${digest}\n`;
+  if (!fs.fstatSync(3).isSocket() || fs.writeSync(3,line) !== line.length) throw Error('research-source-channel-unavailable');
+  return { 'x-pi-request-id':nonce };
 }
 
 export async function readBoundedJson(response, maximum) {
@@ -209,11 +230,59 @@ export function createResearchSessionTool(pi, options = {}) {
   const timeoutMs = options.timeoutMs ?? 30_000;
   const inFlight = new Map();
   const restrictions = new Map();
-  const rememberRestrictions = (event, ctx, input = false) => {
-    const id = ctx?.sessionManager?.getSessionId?.(), text = input ? event?.text : event?.prompt;
-    if (!id || typeof text !== 'string') return;
+  const restrictionStoreOpts = {
+    env: options.env,
+    restrictionsStoreDir: options.restrictionsStoreDir,
+  };
+  const verifiedScopeFor = (ctx, context) => {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    const rawCwd = context?.cwd ?? ctx?.cwd;
+    const charterHash = context?.charterHash;
+    if (
+      !id || !context || context.sessionId !== id
+      || typeof rawCwd !== 'string' || !path.isAbsolute(rawCwd)
+      || typeof charterHash !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(charterHash)
+    ) {
+      return null;
+    }
+    return { cwd: path.resolve(rawCwd), charterHash, sessionId: id };
+  };
+  const rememberRestrictions = async (event, ctx, input = false) => {
+    const id = ctx?.sessionManager?.getSessionId?.(), rawText = input ? event?.text : event?.prompt;
+    if (!id || typeof rawText !== 'string') return;
+    let context = null;
+    try { context = await readContext(ctx, options.contextOptions); } catch { /* unjoined or unavailable */ }
+    const scope = verifiedScopeFor(ctx, context);
+    let current = restrictions.get(id);
+    if (scope) {
+      const persisted = readPersistedSessionRestrictions(scope, restrictionStoreOpts);
+      if (persisted.status === 'fault') {
+        restrictions.set(id, { ...persisted.restrictions, fault: persisted.error ?? 'restriction-store-fault' });
+        return;
+      }
+      if (persisted.status === 'active') {
+        current = {
+          noDelegate: Boolean(current?.noDelegate || persisted.restrictions.noDelegate),
+          readOnly: Boolean(current?.readOnly || persisted.restrictions.readOnly),
+          exportLimited: Boolean(current?.exportLimited || persisted.restrictions.exportLimited),
+          blocked: Boolean(current?.blocked || persisted.restrictions.blocked),
+        };
+      }
+    }
+    if (input && event?.source === 'interactive' && isOneTimePermissionGrant(rawText)) {
+      const targetFlag = detectOneTimeGrantFlag(rawText);
+      if (scope && current && targetFlag && current[targetFlag] === true) {
+        issueOneTimeGrant(scope, { allowFlag: targetFlag, reason: rawText.slice(0, 160) }, restrictionStoreOpts);
+      }
+      if (current) restrictions.set(id, current);
+      return;
+    }
     if (!restrictions.has(id) && restrictions.size >= 128) restrictions.delete(restrictions.keys().next().value);
-    restrictions.set(id, mergeDelegationEventRestrictions(restrictions.get(id), event, input, ctx));
+    const next = mergeDelegationEventRestrictions(current, event, input, ctx);
+    restrictions.set(id, next);
+    if (scope && (next.noDelegate || next.readOnly || next.exportLimited || current)) {
+      try { writePersistedSessionRestrictions(scope, next, restrictionStoreOpts); } catch { /* fail closed on read */ }
+    }
   };
   if (typeof pi?.on === 'function') {
     pi.on('before_agent_start', (event, ctx) => rememberRestrictions(event, ctx));
@@ -243,6 +312,34 @@ export function createResearchSessionTool(pi, options = {}) {
     }
     if (signal?.aborted) return blocked('research-session-cancelled');
 
+    // Hydrate and enforce persisted + in-memory session restrictions for direct research_session calls.
+    const resolvedRequestId = params.requestId ?? requestId();
+    const scope = verifiedScopeFor(ctx, context);
+    const memRestr = restrictions.get(sessionId);
+    let effectiveRestr = memRestr ? { ...memRestr } : { noDelegate: false, readOnly: false, exportLimited: false, blocked: false };
+    if (scope) {
+      const persisted = readPersistedSessionRestrictions(scope, restrictionStoreOpts);
+      if (persisted.status === 'fault') {
+        return blocked('research-session-restriction-store-fault');
+      }
+      if (persisted.status === 'active') {
+        effectiveRestr = {
+          noDelegate: Boolean(effectiveRestr.noDelegate || persisted.restrictions.noDelegate),
+          readOnly: Boolean(effectiveRestr.readOnly || persisted.restrictions.readOnly),
+          exportLimited: Boolean(effectiveRestr.exportLimited || persisted.restrictions.exportLimited),
+          blocked: Boolean(effectiveRestr.blocked || persisted.restrictions.blocked),
+        };
+      }
+    }
+    if (effectiveRestr.blocked || effectiveRestr.noDelegate || effectiveRestr.exportLimited) {
+      let oneTimeAllowed = false;
+      if (scope && effectiveRestr.noDelegate && !effectiveRestr.exportLimited) {
+        const grant = consumeOneTimeGrant(scope, 'noDelegate', { ...restrictionStoreOpts, requestKey: resolvedRequestId });
+        if (grant.granted) oneTimeAllowed = true;
+      }
+      if (!oneTimeAllowed) return blocked('research-session-user-restricted');
+    }
+
     const parentCount = inFlight.get(sessionId) ?? 0;
     if (parentCount >= maxPerParent) return blocked('research-session-concurrency-limit');
     if ([...inFlight.values()].reduce((sum, count) => sum + count, 0) >= maxTotal) return blocked('research-session-capacity-limit');
@@ -263,9 +360,9 @@ export function createResearchSessionTool(pi, options = {}) {
         role: params.role,
         task: params.task,
         stage: params.stage,
-        requestId: params.requestId ?? requestId(),
+        requestId: resolvedRequestId,
         ...(params.tasks === undefined ? {} : { tasks: params.tasks }),
-        ...((params.readOnly === true || (!fullAccess && context.researchSession?.readOnly === true) || restrictions.get(sessionId)?.readOnly === true) ? { readOnly: true } : {}),
+        ...((params.readOnly === true || (!fullAccess && context.researchSession?.readOnly === true) || effectiveRestr.readOnly === true) ? { readOnly: true } : {}),
       };
       submittedRequestId = body.requestId;
       const timeout = AbortSignal.timeout(timeoutMs);
@@ -301,6 +398,8 @@ export function createResearchSessionTool(pi, options = {}) {
         ...(ID.test(reply.sessionId ?? '') ? { sessionId: reply.sessionId } : {}),
         ...(Number.isSafeInteger(reply.depth) && reply.depth >= 1 && reply.depth <= 3 ? { depth: reply.depth } : {}),
         ...(reply.readOnly === true ? { readOnly: true } : {}),
+        ...(reply.blindReview === true ? { blindReview: true } : {}),
+        ...(typeof reply.coldReadIsolationReceiptId === 'string' && reply.coldReadIsolationReceiptId ? { coldReadIsolationReceiptId: reply.coldReadIsolationReceiptId } : {}),
       };
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], details: result };
     } catch (error) {

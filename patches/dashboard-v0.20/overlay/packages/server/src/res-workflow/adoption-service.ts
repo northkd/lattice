@@ -99,6 +99,7 @@ interface PrivateOperation {
 
 export interface ResWorkflowServiceDeps {
   privateDir: string;
+  receiptsDir?: string;
   /** Trusted installed extension path supplied by the host, not a project or HTTP request. */
   researchLoopRoot?: string;
   history(): HistoryCandidate[];
@@ -195,6 +196,18 @@ export function createResWorkflowService(deps: ResWorkflowServiceDeps) {
     if (typeof mod.confirmAdoption !== "function" || typeof mod.writePrivate !== "function") throw new ResWorkflowError(503, "research-backend-unavailable");
     return mod as ResearchBackend;
   })();
+  const receiptsDir = typeof deps.receiptsDir === "string" && path.isAbsolute(deps.receiptsDir)
+    ? path.resolve(deps.receiptsDir)
+    : (path.basename(deps.privateDir) === "res-workflow"
+        ? path.join(path.dirname(deps.privateDir), "research-receipts")
+        : path.join(deps.privateDir, "research-receipts"));
+  let ledgerBackendPromise: Promise<{ projectControlledStateForUi: (cwd: string, raw: string, options?: Record<string, unknown>) => { text: string } }> | undefined;
+  const ledgerBackend = () => ledgerBackendPromise ??= (async () => {
+    const root = deps.researchLoopRoot ?? await resolveInstalledResearchLoopRoot();
+    const mod = await import(pathToFileURL(path.join(root, "src", "ledger.mjs")).href);
+    if (typeof mod.projectControlledStateForUi !== "function") throw new ResWorkflowError(503, "research-claim-projection-unavailable");
+    return mod as { projectControlledStateForUi: (cwd: string, raw: string, options?: Record<string, unknown>) => { text: string } };
+  })().catch(error => { ledgerBackendPromise = undefined; throw error; });
   const scope = (access: ResWorkflowAccess) => `${hash(access.ownerKey)}:${hash(access.cwd)}`;
   const directory = (access: ResWorkflowAccess) => path.join(deps.privateDir, hash(access.ownerKey), hash(access.cwd));
   let bindingBackendPromise: Promise<any> | undefined;
@@ -329,7 +342,7 @@ export function createResWorkflowService(deps: ResWorkflowServiceDeps) {
     if (operation.detachedAt || (await readJson(path.join(directory(access), "current.json")))?.id !== operation.adoption.id) throw new ResWorkflowError(409, "adoption-detached-explicit-new-adoption-required");
   }
 
-  async function researchFiles(access: ResWorkflowAccess): Promise<ResWorkflowSnapshot["research"]> {
+  async function researchFiles(access: ResWorkflowAccess, options?: { projectForUi?: boolean }): Promise<ResWorkflowSnapshot["research"]> {
     const output = Object.fromEntries(RESEARCH_FILES.map((name) => [name, null])) as ResWorkflowSnapshot["research"];
     for (const name of RESEARCH_FILES) {
       try {
@@ -338,9 +351,18 @@ export function createResWorkflowService(deps: ResWorkflowServiceDeps) {
         if (name === "state.json") {
           const state = JSON.parse(read.text);
           if (!state || typeof state !== "object" || Array.isArray(state) || !state.charter || typeof state.charter !== "object" || typeof state.charter.objective !== "string" || !Array.isArray(state.charter.successCriteria)) throw new Error();
+          if (options?.projectForUi === true) {
+            const ledger = await ledgerBackend();
+            output[name] = ledger.projectControlledStateForUi(access.cwd, read.text, {
+              hostReceiptsDir: receiptsDir,
+              readOnly: true,
+            }).text;
+            continue;
+          }
         }
         output[name] = read.text;
       } catch (err) {
+        if (err instanceof ResWorkflowError) throw err;
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw new ResWorkflowError(409, "research-file-unreadable-or-invalid", `Cannot read verified research snapshot: ${name}`);
       }
     }
@@ -1069,7 +1091,7 @@ export function createResWorkflowService(deps: ResWorkflowServiceDeps) {
     async snapshot(access: ResWorkflowAccess): Promise<ResWorkflowSnapshot> {
       return locked(access, async () => {
         await access.revalidate();
-        const research = await researchFiles(access);
+        const research = await researchFiles(access, { projectForUi: true });
         const [operation, connection] = await Promise.all([current(access), readConnectionUnlocked(access)]);
         return { cwd: access.cwd, adopted: connection.adopted, research, adoption: operation ? publicAdoption(operation) : null };
       });

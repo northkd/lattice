@@ -9,8 +9,8 @@
 准备 Git、Python 3、Node.js 22.19 或更新版、npm 和 pnpm 11.15.1。以下命令创建新的隔离 agent；如果目标已有配置，安装器会拒绝覆盖。
 
 ```bash
-git clone https://github.com/northkd/pi-research-harness.git
-cd pi-research-harness
+git clone https://github.com/northkd/lattice.git
+cd lattice
 npm test
 npm run check:release
 bash scripts/install.sh --with-dashboard --dry-run

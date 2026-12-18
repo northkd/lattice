@@ -49,7 +49,8 @@ function detailPage(snapshot, params) {
   if (params.taskId === 'self' && !params.planId) {
     if (snapshot.brief || snapshot.assignment) source = { brief: snapshot.brief ?? null,
       assignment: snapshot.assignment ? { planId: snapshot.assignment.planId, taskId: snapshot.assignment.taskId,
-        status: snapshot.assignment.status, error: snapshot.assignment.error,
+        status: snapshot.assignment.status, error: snapshot.assignment.error, reportAttempt: snapshot.assignment.reportAttempt,
+        reopenReason: snapshot.assignment.reopenReason, reopenCommandId: snapshot.assignment.reopenCommandId,
         dependencyIds: list(snapshot.assignment.dependencies).map(row => row.id) } : null };
     sourceKind = 'own-assignment';
   } else if (params.taskId) {
@@ -122,7 +123,7 @@ export function projectDispatchContext(snapshot, params = {}) {
   if (snapshot.assignment) {
     const assignment = snapshot.assignment;
     projection.assignment = { planId: identifier(assignment.planId), taskId: identifier(assignment.taskId),
-      status: identifier(assignment.status), error: identifier(assignment.error),
+      status: identifier(assignment.status), error: identifier(assignment.error), reportAttempt: assignment.reportAttempt,
       dependencyIds: list(assignment.dependencies).map(row => identifier(row?.id)),
       hasOriginalBrief: !!snapshot.brief };
   }
@@ -150,14 +151,26 @@ export function projectDispatchContext(snapshot, params = {}) {
         const evidence = list(task?.evidence).filter(file => typeof file === 'string');
         receipt.evidence = evidence.filter(file => bytes(file) <= 300).slice(0, 3);
         receipt.omittedEvidence = evidence.length - receipt.evidence.length;
+        if (typeof task?.evidenceManifestDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(task.evidenceManifestDigest)) {
+          receipt.evidenceManifestDigest = task.evidenceManifestDigest;
+        }
+        if (typeof task?.evidenceCheckedAt === 'string' && Number.isFinite(Date.parse(task.evidenceCheckedAt))) {
+          receipt.evidenceCheckedAt = task.evidenceCheckedAt;
+        }
+        const missingEvidence = list(task?.missingEvidence).filter(file => typeof file === 'string' && bytes(file) <= 300);
+        if (missingEvidence.length) {
+          receipt.missingEvidence = missingEvidence.slice(0, 3);
+          if (missingEvidence.length > 3) receipt.omittedMissingEvidence = missingEvidence.length - 3;
+        }
       }
       row.tasks.push(receipt); row.omittedTasks--;
       if (bytes(projection) > DISPATCH_CONTEXT_BYTES) { row.tasks.pop(); row.omittedTasks++; }
     }
   }
   // Assignment and plan receipts take priority over the optional peer roster.
+  const peerState = peer => ['in_progress', 'queued', 'ended', 'unconfirmed'].includes(peer?.state) ? peer.state : 'ended';
   for (const peer of list(snapshot.peers).slice(0, 32)) {
-    const state = ['in_progress', 'queued', 'ended'].includes(peer?.state) ? peer.state : 'ended';
+    const state = peerState(peer);
     const dependsOn = Array.isArray(peer?.dependsOn) ? peer.dependsOn.filter(id => typeof id === 'string' && id.trim()).slice(0, 12).map(identifier) : [];
     const commHint = typeof peer?.commHint === 'string' && peer.commHint.trim() ? clip(peer.commHint.trim(), 240).text : '';
     const row = {
@@ -173,7 +186,7 @@ export function projectDispatchContext(snapshot, params = {}) {
     if (bytes(projection) > DISPATCH_CONTEXT_BYTES) { projection.peers.pop(); projection.omittedPeers++; }
   }
   for (const peer of list(snapshot.crossPlanPeers).slice(0, 32)) {
-    const state = ['in_progress', 'queued', 'ended'].includes(peer?.state) ? peer.state : 'ended';
+    const state = peerState(peer);
     const commHint = typeof peer?.commHint === 'string' && peer.commHint.trim() ? clip(peer.commHint.trim(), 240).text : '';
     const row = {
       planId: peer?.planId ? identifier(peer.planId) : null,

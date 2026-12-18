@@ -241,3 +241,52 @@ test('archived sender receipts remain deliverable to the verified current parent
   await f.service().tick();
   assert.equal(f.notifications.length, 1);
 });
+
+test('tick and listFindings skip history scans for settled messages and terminal dispatch tasks', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'research-fast-tick-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let historyCalls = 0;
+  const rows = [
+    { id: 'lead', status: 'idle', cwd: scope.cwd },
+    { id: 'branch', status: 'idle', cwd: scope.cwd, researchSession: { ...scope, workflowCwd: scope.cwd, parentSessionId: 'lead', rootSessionId: 'lead', spawnToken: 'tok-branch' } },
+  ];
+  const terminalPlan = {
+    schema: 'pi-research-dispatch.v1', kind: 'plan', id: 'dispatch-term', clientPlanId: 'term',
+    parentSessionId: 'lead', rootSessionId: 'lead', ...scope, status: 'completed', concurrency: 1, revision: 1,
+    createdAt: '2026-11-13T00:00:00Z', updatedAt: '2026-11-13T00:05:00Z',
+    tasks: [{ id: 't1', role: 'worker', task: 'Done task', stage: '2-experiment', dependsOn: [], requestId: 'req-t1', status: 'completed', sessionId: 'archived-worker', spawnToken: 'tok-w', reportAttempt: 0, reportedAt: '2026-11-13T00:05:00Z' }],
+  };
+  const dispatch = createResearchDispatchService({
+    store: { readAll: () => [terminalPlan], write() {} },
+    listSessions: () => rows,
+    history: () => { historyCalls++; return [{ id: 'archived-worker', status: 'ended', archivedAt: 1, cwd: scope.cwd }]; },
+    getSession: id => rows.find(row => row.id === id) ?? null,
+    authorize: async ({ sessionId }) => ({ parent: rows.find(r => r.id === sessionId), ...scope }),
+  });
+  const msgDir = path.join(dir, 'comm');
+  const msgStore = createResearchCommunicationStore(msgDir);
+  msgStore.write({
+    schema: 'pi-research-communication.v1', id: 'msg-settled', fingerprint: 'fp-1',
+    from: 'archived-worker', to: 'lead', senderParentId: 'lead', kind: 'result', status: 'completed',
+    sourcePlanId: 'dispatch-term', sourceTaskId: 't1', reportAttempt: 0, spawnToken: 'tok-w',
+    capacityReleased: true, capacityReleaseAppliedAt: '2026-11-13T00:05:01Z', deliveredAt: '2026-11-13T00:05:01Z',
+    summary: 'Completed', evidence: [], ...scope, createdAt: '2026-11-13T00:05:00Z',
+  });
+  msgStore.write({
+    schema: 'pi-research-communication.v1', id: 'msg-progress', fingerprint: 'fp-2',
+    from: 'archived-worker', to: 'lead', senderParentId: 'lead', kind: 'progress',
+    sourcePlanId: 'dispatch-term', sourceTaskId: 't1',
+    summary: 'Progress ping', evidence: [], ...scope, createdAt: '2026-11-13T00:04:00Z',
+  });
+  const comm = createResearchCommunicationService({
+    store: msgStore, listSessions: () => rows, getSession: id => rows.find(row => row.id === id) ?? null,
+    authorize: async ({ sessionId }) => ({ parent: rows.find(r => r.id === sessionId), ...scope }),
+    notifyParent: async () => false,
+    peerTask: ({ planId, taskId }) => dispatch.getPeerTask({ planId, taskId }),
+  });
+  assert.equal(dispatch.getPeerTask({ planId: 'dispatch-term', taskId: 't1' }).state, 'ended');
+  await comm.tick();
+  comm.listFindings(scope);
+  assert.equal(historyCalls, 0);
+  comm.dispose(); dispatch.dispose();
+});

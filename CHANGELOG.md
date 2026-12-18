@@ -1,5 +1,14 @@
 # Changelog
 
+## Lattice 0.31.0 — 2026-12-18
+
+- 项目正式更名为 **Lattice**，GitHub 仓库迁移到 [`northkd/lattice`](https://github.com/northkd/lattice)。上一版 `main` 保留为 [`0.30` 分支](https://github.com/northkd/lattice/tree/0.30)，更早的历史快照仍在 `0.20` 分支。
+- 完成 Lattice 品牌迁移：新的 Logo 与图标、Dashboard 页面标题与通知、PWA manifest、登录页、落地页及文档标题统一为 Lattice。
+- 重写 README，围绕**多 Agent 合作通信的科研 harness**介绍 Plan-first DAG、独立队友会话、持久 peer mailbox、共享研究黑板、主线监督、证据账本、评审回执与人工纠偏。
+- 同步本地部署中较新的 research-host、research-loop、thinking-translator 与 Dashboard 覆盖层，接入评审回执、证据清单、确认性设计、交付评审和会话级限制等科研完整性能力。
+- 保留向后兼容：`pi-research*` CLI、`PI_RESEARCH_*` 环境变量与 `~/.local/share/pi-research-harness/agent` 默认配置目录继续沿用旧名，已有安装和历史会话不受影响。
+- 发布前通过 `scripts/check-release.py` 审计与 `scripts/check-syntax.sh` 语法检查。
+
 ## 开发中
 
 - `main` 默认安装可在浏览器打开的 Pi Research Dashboard。`0.20` 分支保留历史快照。

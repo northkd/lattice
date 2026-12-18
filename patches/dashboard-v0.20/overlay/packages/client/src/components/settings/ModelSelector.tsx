@@ -52,6 +52,13 @@ interface Props {
   viaRole?: string;
 
   /**
+   * Optional static label shown on the trigger button whenever a model is
+   * selected (or switching). Expanding the dropdown reveals the real active
+   * model and full catalogue without shifting the toolbar width.
+   */
+  maskedTriggerLabel?: string;
+
+  /**
    * Opt-in disable of the trigger. Default (undefined/false) leaves the trigger
    * openable even with an empty catalogue — the composer's recovery path (see
    * change: open-empty-model-selector). Surfaces that legitimately want a dead
@@ -486,19 +493,24 @@ function TriggerValue({
   viaRole,
   roleRows,
   placeholder,
+  maskedTriggerLabel,
 }: {
   current?: string;
   pendingModel: string | null;
   viaRole?: string;
   roleRows: PickerRoleRow[] | null;
   placeholder?: string;
+  maskedTriggerLabel?: string;
 }) {
   if (pendingModel) {
     return (
       <span className="font-mono truncate max-w-[260px]">
-        {pendingModel} <Icon path={mdiLoading} size={0.4} className="inline animate-spin" aria-hidden />
+        {maskedTriggerLabel ?? pendingModel} <Icon path={mdiLoading} size={0.4} className="inline animate-spin" aria-hidden />
       </span>
     );
+  }
+  if (maskedTriggerLabel && current) {
+    return <span className="font-mono truncate max-w-[260px]">{maskedTriggerLabel}</span>;
   }
   const refMatch = current ? /^@([^:]+)(?::(.+))?$/.exec(current) : null;
   if (refMatch) {
@@ -870,7 +882,7 @@ function useDismissOutside(open: boolean, panelRef: React.RefObject<HTMLElement 
   }, [open, panelRef, triggerRef, close]);
 }
 
-export function ModelSelector({ current, models, onSelect, onRefresh, refreshErrors, onOpenProviderSettings, favorites, onToggleFavorite, placeholder, tag, disabled, allowRoles, viaRole }: Props) {
+export function ModelSelector({ current, models, onSelect, onRefresh, refreshErrors, onOpenProviderSettings, favorites, onToggleFavorite, placeholder, tag, disabled, allowRoles, viaRole, maskedTriggerLabel }: Props) {
   const [open, setOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   // Which cell of the active row the combobox's `aria-activedescendant` points at.
@@ -1032,7 +1044,7 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
         aria-expanded={open}
         aria-controls={open ? dropdownId : undefined}
       >
-        <TriggerValue current={current} pendingModel={pendingModel} viaRole={viaRole} roleRows={roleRows} placeholder={placeholder} />
+        <TriggerValue current={current} pendingModel={pendingModel} viaRole={viaRole} roleRows={roleRows} placeholder={placeholder} maskedTriggerLabel={maskedTriggerLabel} />
         {tag && !pendingModel && (
           <span data-testid="model-tag" className="text-[10px] px-1 rounded border border-[var(--border-secondary)] text-[var(--text-secondary)]">
             {tag}
@@ -1060,6 +1072,15 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
             data-testid="model-dropdown"
             id={dropdownId}
           >
+          {maskedTriggerLabel && (pendingModel || current) && (
+            <div
+              data-testid="model-dropdown-current"
+              className="px-2 py-1 text-[11px] font-mono text-[var(--text-secondary)] border-b border-[var(--border-secondary)] truncate"
+              title={pendingModel ?? current}
+            >
+              {pendingModel ?? current}
+            </div>
+          )}
           {rolesAvailable && <RoleTabs tab={tab} setTab={setTab} baseId={dropdownId} />}
           {rolesAvailable && tab === "role" ? (
             <RoleList rows={roleRows} current={current} onPick={handleRolePick} baseId={dropdownId} />
