@@ -38,6 +38,11 @@ Dashboard 让你实时看见团队如何生长，也让你随时打开任意节�
 | “做完了”没有证据，评审只是形式 | **科研完整性链路**：主张账本、证据清单、确认性设计预注册、签名回执、独立评审与人工发表授权。 |
 | 人只能等结果，或者全程盯盘 | **可控的团队**：Plan 确认、实时拓扑、逐节点纠偏、可持久化的项目主线监督，以及只读/禁委派/禁外发的会话限制。 |
 
+<p align="center">
+  <a href="doc/images/lattice-pillars.png"><img src="doc/images/lattice-pillars.png" alt="Lattice 六个协作支柱概念示意图：先 Plan 再开工、独立队友会话、持久 peer mailbox、共享研究黑板、证据与签名回执、主线监督与人的决定"></a><br/>
+  <sub><b>六个协作支柱</b> — 原创概念示意图（非真实数据）：用一张图概括上表，把分工、通信、共享记忆、证据与人的决定画进协议</sub>
+</p>
+
 ---
 
 ## 多 Agent 合作通信
@@ -157,6 +162,11 @@ sequenceDiagram
 
 这些机制位于 `extensions/research-loop/src/`：`confirmatory-design.mjs`、`evidence-manifest.mjs`、`review-attestation-bridge.mjs`、`delivery-review.mjs`、`session-restrictions.mjs` 等。它们是 Lattice 作为“科研 harness”与普通 Agent 编排器的分水岭。
 
+<p align="center">
+  <a href="doc/images/lattice-claim-journey.png"><img src="doc/images/lattice-claim-journey.png" alt="Lattice 科研完整性链路概念示意图：主张登记、确认性设计冻结、SHA-256 证据清单、独立评审与 Ed25519 宿主回执、人工发表确认"></a><br/>
+  <sub><b>一条主张的可信旅程</b> — 原创概念示意图（非真实回执或研究数据）：从主张登记到人工发表确认，具体边界以正文与仓库机制为准</sub>
+</p>
+
 ---
 
 ## 主线监督与人的位置
@@ -184,16 +194,21 @@ sequenceDiagram
 - **明暗主题与 PWA**：可安装到桌面或手机；窄屏下仍保留嵌套协作与内联执行卡片。
 - **用量与观测**：会话用量、总额与月报使用同一套模型标识；费用不在浏览器里伪造，缺数据时明确显示缺口。
 
-以下截图使用当前 Lattice 工作台与**隔离的合成演示数据**渲染，不是真实研究记录：
+以下三张图来自当前 Lattice 部署的暗色工作台真实截图，裁去了左侧聊天栏；图中的项目路径、会话名、权限与目标绑定、巡检摘要、任务标题、节点内容、消息正文、时间戳与黑板条目等，均已用不透明隐私面板替换或遮蔽。截图不展示真实模型标识、费用或研究内容，只保留通用界面结构、协作标签与状态计数。
+
+<p align="center">
+  <a href="doc/images/lattice-topology.png"><img src="doc/images/lattice-topology.png" alt="Lattice 真实部署截图（已脱敏）：暗色拓扑视图，包含 Plan 任务节点、依赖连线、并行轨道与主线监督"></a><br/>
+  <sub><b>拓扑</b> — Plan 任务图、节点状态、依赖连线与轨道；任务标题、节点内容与巡检摘要已用不透明隐私面板脱敏</sub>
+</p>
 
 <table>
 <tr>
-<td width="50%" align="center"><a href="doc/images/lattice-collaboration.png"><img src="doc/images/lattice-collaboration.png" alt="Lattice Agent 协作：Plan 拓扑、Multi-Agent 队友与运行概览" /></a><br/><sub><b>智能体协作</b> — Plan 拓扑、独立队友与排队状态同屏展示，右侧为运行概览</sub></td>
-<td width="50%" align="center"><a href="doc/images/lattice-workbench-dark.png"><img src="doc/images/lattice-workbench-dark.png" alt="Lattice 研究工作台暗色主题：五阶段工作流与执行记录" /></a><br/><sub><b>研究工作台</b> — 五阶段工作流、Plan 队列、独立会话与主线监督记录</sub></td>
+<td width="50%" align="center"><a href="doc/images/lattice-communication.png"><img src="doc/images/lattice-communication.png" alt="Lattice 真实部署截图（已脱敏）：暗色通信视图，左侧为时间流，右侧为 Agent 之间的请求、回复与进度线程"></a><br/><sub><b>通信</b> — 左侧时间流与右侧线程；请求、回复、进度与待回复状态保留，列表项、消息正文与时间戳已脱敏</sub></td>
+<td width="50%" align="center"><a href="doc/images/lattice-blackboard.png"><img src="doc/images/lattice-blackboard.png" alt="Lattice 真实部署截图（已脱敏）：暗色共享研究黑板，双列卡片展示研究结论与分类计数"></a><br/><sub><b>黑板</b> — 双列研究结论卡片与分类计数；卡片正文、证据标签与时间戳已脱敏</sub></td>
 </tr>
 </table>
 
-> 截图来自演示模式：右下角的「本地模拟演示」浮层只在该模式出现；演示项目不包含真实接入或目标绑定，因此部分校验状态显示为「未核对」。所有记录均为合成占位，截图不会调用真实模型；正常运行时不会显示该浮层或这些演示数据。
+> 截图来自实际运行的 Lattice 暗色工作台；图中隐私面板表示原文已隐藏，并非合成演示数据。`Plan1`、`Plan2`、`Agent 协作` 等为通用界面标签，不对应任何真实项目。
 
 ---
 
