@@ -10,6 +10,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-D97757?style=flat-square" alt="License: Apache 2.0"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%E2%89%A522.19-1C1917?style=flat-square" alt="Node.js >= 22.19"></a>
+  <a href="#安装与启动"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-1C1917?style=flat-square" alt="Platform: Linux | macOS"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.31.0-78716C?style=flat-square" alt="Version 0.31.0"></a>
   <a href="docs/DEVELOPMENT.md"><img src="https://img.shields.io/badge/PRs-welcome-D97757?style=flat-square" alt="PRs welcome"></a>
   <a href="https://github.com/northkd/lattice/stargazers"><img src="https://img.shields.io/github/stars/northkd/lattice?style=flat-square&color=D97757" alt="GitHub stars"></a>
@@ -230,7 +231,7 @@ sequenceDiagram
 
 ## 安装与启动
 
-**环境要求**：Linux，Git、Python 3、Node.js **22.19+**、npm 与 **pnpm 11.15.1**。
+**环境要求**：优先适用于 **Linux 与 macOS**（原生 Windows 适配有限，建议使用 **WSL2**）；需安装 Git、Python 3、Node.js **22.19+**、npm 与 **pnpm 11.15.1**。
 
 ### 1. 安装
 
