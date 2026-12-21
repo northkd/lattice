@@ -25,6 +25,8 @@ export interface FlowNode {
   supervision?: SupervisionSnapshot | null;
   tier?: ResearchModelTier;
   sessionId?: string;
+  childSessionId?: string;
+  runCount?: number;
   planId?: string;
   taskId?: string;
   tenureId?: string;
@@ -280,6 +282,20 @@ function subagentTakeaway(sources: readonly (string | undefined)[]) {
   }
 }
 
+interface SubagentRunEntry {
+  node: FlowNode;
+  ids: string[];
+  observed: boolean;
+  childSessionId?: string;
+  at: number;
+}
+
+function observedChildSessionId(row: ResearchExecution, parentId: string): string | undefined {
+  if (!row.parentExecutionId || !row.sessionId || row.sessionId === parentId) return undefined;
+  const trimmed = row.sessionId.trim();
+  return trimmed || undefined;
+}
+
 export function directSubagents(snapshot: CollaborationSnapshot | null, executions: readonly ResearchExecution[],
   tenure: CollaborationTenure | undefined, parentId: string, parentExecution?: ResearchExecution): FlowNode[] {
   const observed = executions.filter(row => row.kind === "native-subagent"
@@ -289,33 +305,87 @@ export function directSubagents(snapshot: CollaborationSnapshot | null, executio
   const queued = (snapshot?.nativeQueue ?? []).filter(row =>
     (row.tenureId ? row.tenureId === tenure?.id : tenure?.status !== "historical")
     && (row.parentSessionId || tenure?.mainSessionId || snapshot?.currentMainSessionId) === parentId);
-  const runs = [
+  const runs: SubagentRunEntry[] = [
     ...observed.map(row => {
       const role = researchRoleLabel(row.role) || "子代理";
       const status = flowStatus(row.status, row.error);
+      const childSessionId = observedChildSessionId(row, parentId);
       const node: FlowNode = { id: `native:${row.id}`, kind: "sub", role, ...status,
         title: shortTopicHeadline(cleanTaskHeadline({ task: cleanSubagentText(row.prompt ?? "") })) || role,
         summary: subagentTakeaway([row.summary, row.error, row.output, ...(row.recentOutput?.slice().reverse() ?? [])]) || status.status,
-        detail: row.prompt, model: row.observedModel, requestedModel: row.requestedModel, tier: row.modelTier, evidence: row.evidence };
-      return { node, ids: nativeIds(row), observed: true, at: dated(row.endedAt) || dated(row.lastActivityAt) || dated(row.startedAt) };
+        detail: row.prompt, model: row.observedModel, requestedModel: row.requestedModel, tier: row.modelTier, evidence: row.evidence,
+        ...(childSessionId ? { childSessionId } : {}) };
+      return { node, ids: nativeIds(row), observed: true, childSessionId, at: dated(row.endedAt) || dated(row.lastActivityAt) || dated(row.startedAt) };
     }),
     ...queued.map((row, index) => {
       const role = researchRoleLabel(row.role) || "子代理";
       const status = flowStatus(row.status);
+      const childSessionId = row.childSessionId?.trim() || undefined;
       const node: FlowNode = { id: `native-queue:${row.id ?? row.requestId ?? row.nativeRunId ?? index}`, kind: "sub", role, ...status,
         title: shortTopicHeadline(cleanTaskHeadline({ task: cleanSubagentText(row.task ?? "") })) || role,
         summary: subagentTakeaway([row.queueReason]) || status.status,
-        detail: row.task, model: row.model };
-      return { node, ids: nativeIds(row), observed: false, at: dated(row.releasedAt) || dated(row.updatedAt) || dated(row.startedAt) || dated(row.createdAt) };
+        detail: row.task, model: row.model,
+        ...(childSessionId ? { childSessionId } : {}) };
+      return { node, ids: nativeIds(row), observed: false, childSessionId, at: dated(row.finishedAt) || dated(row.releasedAt) || dated(row.updatedAt) || dated(row.startedAt) || dated(row.createdAt) };
     }),
   ];
-  const seen = new Set<string>();
-  return runs.sort((a, b) => Number(b.observed) - Number(a.observed) || b.at - a.at)
-    .filter(({ ids }) => {
-      const duplicate = ids.some(id => seen.has(id));
-      for (const id of ids) seen.add(id);
-      return !duplicate;
-    })
+
+  // Stage A: deduplicate the same single run appearing in both observed and queued.
+  const byRunId = new Map<string, SubagentRunEntry>();
+  const dedupedRuns: SubagentRunEntry[] = [];
+  for (const entry of runs.sort((a, b) => Number(b.observed) - Number(a.observed) || b.at - a.at)) {
+    const existing = entry.ids.map(id => byRunId.get(id)).find((item): item is SubagentRunEntry => Boolean(item));
+    if (existing) {
+      if (!existing.childSessionId && entry.childSessionId) {
+        existing.childSessionId = entry.childSessionId;
+        existing.node.childSessionId = entry.childSessionId;
+      }
+      if (!existing.node.model && entry.node.model) existing.node.model = entry.node.model;
+      if (!existing.node.detail && entry.node.detail) existing.node.detail = entry.node.detail;
+      existing.at = Math.max(existing.at, entry.at);
+      for (const id of entry.ids) byRunId.set(id, existing);
+      continue;
+    }
+    dedupedRuns.push(entry);
+    for (const id of entry.ids) byRunId.set(id, entry);
+  }
+
+  // Stage B: collapse distinct resume runs belonging to the same childSessionId.
+  const groupedByChild = new Map<string, SubagentRunEntry[]>();
+  const ungrouped: SubagentRunEntry[] = [];
+  for (const entry of dedupedRuns) {
+    if (!entry.childSessionId) {
+      ungrouped.push(entry);
+      continue;
+    }
+    const group = groupedByChild.get(entry.childSessionId) ?? [];
+    group.push(entry);
+    groupedByChild.set(entry.childSessionId, group);
+  }
+
+  const collapsed: Array<{ node: FlowNode; at: number }> = ungrouped.map(entry => ({ node: entry.node, at: entry.at }));
+  for (const [childSessionId, group] of groupedByChild) {
+    group.sort((a, b) => Number(isActiveSubagent(b.node)) - Number(isActiveSubagent(a.node))
+      || b.at - a.at
+      || Number(b.observed) - Number(a.observed));
+    const primary = group[0]!;
+    const latestAt = group.reduce((max, item) => Math.max(max, item.at), 0);
+    const model = primary.node.model || group.find(item => item.node.model)?.node.model;
+    const detail = primary.node.detail || group.find(item => item.node.detail)?.node.detail;
+    collapsed.push({
+      at: latestAt,
+      node: {
+        ...primary.node,
+        id: `native-session:${childSessionId}`,
+        childSessionId,
+        runCount: group.length,
+        ...(model ? { model } : {}),
+        ...(detail ? { detail } : {}),
+      },
+    });
+  }
+
+  return collapsed
     .sort((a, b) => Number(isActiveSubagent(b.node)) - Number(isActiveSubagent(a.node)) || b.at - a.at)
     .map(({ node }) => node);
 }

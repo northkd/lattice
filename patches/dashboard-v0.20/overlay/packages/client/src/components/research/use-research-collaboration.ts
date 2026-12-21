@@ -73,6 +73,7 @@ export interface CollaborationNativeQueueItem {
   requestId?: string;
   nativeRunId?: string;
   parentSessionId?: string;
+  childSessionId?: string;
   tenureId?: string;
   role?: string;
   model?: string;
@@ -84,6 +85,7 @@ export interface CollaborationNativeQueueItem {
   startedAt?: string;
   updatedAt?: string;
   releasedAt?: string;
+  finishedAt?: string;
 }
 export interface CollaborationCommunicationItem extends Partial<Omit<ResearchCommunicationMetadata, "edgeKind">> {
   id: string;

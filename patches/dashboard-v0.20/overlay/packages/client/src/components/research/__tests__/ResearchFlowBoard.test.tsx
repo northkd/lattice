@@ -231,6 +231,48 @@ describe("ResearchFlowBoard", () => {
     expect(within(screen.getByRole("dialog")).getByText("等待 Subagent 槽位")).toBeTruthy();
   });
 
+  it("collapses resumed runs sharing childSessionId into one subagent node without conflating parent-scoped observations", () => {
+    const nativeQueue: CollaborationSnapshot["nativeQueue"] = [
+      { id: "n1", requestId: "run-1", parentSessionId: "main", childSessionId: "courier-session-1", role: "hpc-mail-courier", task: "首次查信", status: "released", finishedAt: "2026-12-02T01:00:00Z" },
+      { id: "n2", requestId: "run-2", parentSessionId: "main", childSessionId: "courier-session-1", role: "hpc-mail-courier", task: "续接查信 2", status: "released", finishedAt: "2026-12-02T02:00:00Z" },
+      { id: "n3", requestId: "run-3", parentSessionId: "main", childSessionId: "courier-session-1", role: "hpc-mail-courier", task: "续接查信 3", status: "released", finishedAt: "2026-12-02T03:00:00Z" },
+      { id: "n4", requestId: "run-4", parentSessionId: "main", childSessionId: "courier-session-1", role: "hpc-mail-courier", task: "最新监听任务", status: "running", startedAt: "2026-12-02T04:00:00Z" },
+      { id: "n5", requestId: "run-5", parentSessionId: "main", childSessionId: "reviewer-session-2", role: "reviewer", task: "独立审稿", status: "released", finishedAt: "2026-12-02T05:00:00Z" },
+    ];
+    const executions: ResearchExecution[] = [
+      {
+        id: "obs-courier-4", nativeRunId: "run-4", kind: "native-subagent",
+        parentExecutionId: "session-main", sessionId: "courier-session-1", role: "hpc-mail-courier",
+        prompt: "最新监听任务", status: "running", summary: "正在监听最新回信。",
+        startedAt: "2026-12-02T04:00:00Z", source: "observation", evidence: [],
+      },
+      {
+        id: "legacy-a", kind: "native-subagent", sessionId: "main", role: "reviewer",
+        prompt: "历史观测 A", status: "completed", startedAt: "2026-12-02T00:10:00Z", source: "observation", evidence: [],
+      },
+      {
+        id: "legacy-b", kind: "native-subagent", sessionId: "main", role: "reviewer",
+        prompt: "历史观测 B", status: "completed", startedAt: "2026-12-02T00:20:00Z", source: "observation", evidence: [],
+      },
+    ];
+    const { container } = renderBoard({ ...snapshot, nativeQueue }, executions);
+    expect(within(card("Plan2 · 主控 · 研究主线")).getByRole("button", { name: "subagent ×4" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "显示 Subagent (4)" }));
+    const cards = [...container.querySelectorAll<HTMLElement>('article[data-kind="sub"]')];
+    expect(cards).toHaveLength(4);
+    const courierCard = cards.find(node => node.textContent?.includes("最新监听任务"))!;
+    expect(courierCard).toBeTruthy();
+    expect(within(courierCard).getByText("运行 4 次")).toBeTruthy();
+    expect(cards.some(node => node.textContent?.includes("历史观测 A"))).toBe(true);
+    expect(cards.some(node => node.textContent?.includes("历史观测 B"))).toBe(true);
+    fireEvent.click(within(courierCard).getByRole("button"));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("正在监听最新回信。")).toBeTruthy();
+    expect(dialog.getByText("复用运行").nextElementSibling?.textContent).toBe("4 次");
+    expect(dialog.getByText("会话 ID").nextElementSibling?.textContent).toBe("courier-session-1");
+    expect(dialog.queryByRole("button", { name: "进入会话 ↗" })).toBeNull();
+  });
+
   it("opens the anchored checklist on demand, supports Escape and outside dismissal, and focuses the exact task", () => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1000, 570));
     const { container, onOpenTodo } = renderBoard();

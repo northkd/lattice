@@ -88,6 +88,9 @@ export function FlowAgentCard({ agent, point, cost, billing, language, highlight
     <div className="flow-card-line">
       <TypeTag kind={kind} />
       <div className="flow-attached-controls">
+        {kind === "sub" && agent.runCount && agent.runCount > 1 && (
+          <span className="flow-type" title={`该子代理共复用运行 ${agent.runCount} 次`}>运行 {agent.runCount} 次</span>
+        )}
         {childCount > 0 && <button type="button" className="flow-attached" aria-expanded={childrenOpen} onClick={() => onToggleChildren(id)}>+{childCount} 下级</button>}
         {subagentCount > 0 && <button type="button" className="flow-attached" aria-expanded={subagentsOpen} onClick={() => onToggleSubagents(id)}>subagent ×{subagentCount}</button>}
         {peerCount > 0 && <button type="button" className="flow-attached flow-peer-label" title="查看同级通信" onClick={() => onOpenComms(id)}>⇄{peerCount}</button>}
@@ -192,7 +195,8 @@ export function FlowDetail({ agent, cost, billing, language, close, children, su
               )}
             </> : costLabel(cost)}
           </dd>
-          <dt>会话 ID</dt><dd>{sessionId ?? "—"}</dd>
+          {agent.runCount && agent.runCount > 1 && <><dt>复用运行</dt><dd>{agent.runCount} 次</dd></>}
+          <dt>会话 ID</dt><dd>{sessionId ?? agent.childSessionId ?? "—"}</dd>
           {planId && <><dt>计划记录</dt><dd>{planId}</dd></>}
           {taskId && <><dt>任务记录</dt><dd>{taskId}</dd></>}
         </dl></section>
