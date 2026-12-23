@@ -73,6 +73,7 @@ import {
 import { type CwdPolicyRegistry, mergeCwdPolicy } from "./cwd-policy.js";
 import { applyHeapArgsToPiArgv, recordHeapArgvFallback } from "./heap-args.js";
 import { applySpawnEnvContributors, type ContributorMechanism } from "./spawn-env-contributors.js";
+import { normalizeCwdKey } from "./spawn-register-watchdog.js";
 
 // ── Resolver seam (injectable for tests) ────────────────────────────────────
 
@@ -298,6 +299,16 @@ export function buildSpawnEnv(
   opts?: {
     spawnToken?: string;
     /**
+     * The spawn cwd. When given (non-empty), `PWD` is set to its canonical
+     * physical path (`normalizeCwdKey(path.resolve(cwd))`: realpath, else the
+     * absolute lexical form), replacing the server's own stale `PWD` so
+     * PWD-reading tools (context-mode) resolve the session's project, not the
+     * dashboard's launch dir (#1079). Host-owned: contributors cannot touch
+     * it. Absent / empty ⇒ env byte-identical. See change:
+     * fix-spawned-session-pwd (D1, D4).
+     */
+    cwd?: string;
+    /**
      * The node-wrapped `argv[0]` this env will spawn (e.g. `piCmd[0]`).
      * When it is the Electron GUI binary (`execpath-fallback` topology),
      * re-add `ELECTRON_RUN_AS_NODE=1` that `resolver.buildSpawnEnv` strips.
@@ -361,6 +372,12 @@ export function buildSpawnEnv(
   // non-blocking finding — grandchild marker leak).
   delete env.PI_DASHBOARD_ELECTRON;
   delete env.PI_DASHBOARD_RESOURCES_PATH;
+  // Same class: the Electron runtime-overlay identity (D8). A leaked set makes
+  // a server started from inside a session (e.g. a checkout dev server) claim
+  // the Electron runtime, re-register ITS extension in settings.json and
+  // /reload every session on another extension. Electron re-stamps these on
+  // its own server spawns; no pi session reads them.
+  for (const k of RUNTIME_OVERLAY_ENV) delete env[k];
   // context-mode's bridge-internal recursion guard / idle reaper vars. A server
   // started from inside a context-mode sandbox would otherwise hand them to
   // every session, where context-mode silently disables its `ctx_*` tools.
@@ -431,6 +448,10 @@ export function buildSpawnEnv(
     // See change: spawn-correlation-token.
     env.PI_DASHBOARD_SPAWN_TOKEN = opts.spawnToken;
   }
+  // The child's `PWD` names ITS cwd, not the server's. Host shaping, before
+  // the contributors (PWD is on their deny list). See change:
+  // fix-spawned-session-pwd (D1, D4).
+  if (opts?.cwd) env.PWD = normalizeCwdKey(path.resolve(opts.cwd));
   if (opts?.mechanism) {
     const applied = applySpawnEnvContributors(env, opts.mechanism);
     if (opts.contributedOut) Object.assign(opts.contributedOut, applied);
@@ -557,7 +578,7 @@ export function applySpawnRuntimeToPiArgv(
  * Escape a string for safe use inside a POSIX shell command.
  * Used by buildTmuxCommand for tmux/wsl-tmux argv construction.
  */
-export function shellEscape(s: string): string {
+function shellEscape(s: string): string {
   if (/^[a-zA-Z0-9_./:=@-]+$/.test(s)) return s;
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
@@ -593,6 +614,18 @@ export function buildInteractivePiArgs(options?: SessionOptions): string[] {
  * shell of its own, so `shellEscape` is still applied to the pane tokens (pi
  * invocation + session flags). Do not strip it.
  */
+/**
+ * Electron runtime-overlay identity (D8): owned by the server Electron spawned,
+ * never by its sessions. Stripped from every session env (and `env -u`'d in
+ * tmux panes, whose env comes from the long-lived tmux server).
+ */
+const RUNTIME_OVERLAY_ENV = [
+  "PI_DASHBOARD_ELECTRON_INSTANCE",
+  "PI_DASHBOARD_RUNTIME_ID",
+  "PI_DASHBOARD_RUNTIME_ORIGIN",
+  "PI_DASHBOARD_EXTENSION_DIR",
+] as const;
+
 export function buildTmuxCommand(
   cwd: string,
   sessionExists: boolean,
@@ -612,6 +645,7 @@ export function buildTmuxCommand(
     "CONTEXT_MODE_BRIDGE_DEPTH",
     "-u",
     "CONTEXT_MODE_BRIDGE_IDLE_MS",
+    ...RUNTIME_OVERLAY_ENV.flatMap((k) => ["-u", k]),
     ...piInvocation.map(shellEscape),
     ...sessionFlagsToArgv(options ?? {}).map(shellEscape),
   ].join(" ");
@@ -926,6 +960,7 @@ export function spawnTmux(cwd: string, options?: SessionOptions): SpawnResult {
   const contributed: Record<string, string> = {};
   const env = buildSpawnEnv(process.env, {
     spawnToken: options?.spawnToken,
+    cwd,
     argv0: piCmd[0],
     spawnRuntime: rt,
     mechanism: "tmux",
@@ -956,6 +991,7 @@ export function spawnWslTmux(cwd: string, options?: SessionOptions): SpawnResult
     const contributed: Record<string, string> = {};
     const env = buildSpawnEnv(process.env, {
       spawnToken: options?.spawnToken,
+      cwd,
       spawnRuntime: spawnRuntimeForSession(),
       mechanism: "wsl-tmux",
       contributedOut: contributed,
@@ -987,6 +1023,7 @@ async function spawnWt(cwd: string, options?: SessionOptions): Promise<SpawnResu
   const args = buildWtArgs({ cwd, title: path.basename(cwd) || "pi", piArgv });
   const wtEnv = buildSpawnEnv(process.env, {
     spawnToken: options?.spawnToken,
+    cwd,
     argv0: piCmd[0],
     spawnRuntime: rt,
     mechanism: "wt",
@@ -1047,6 +1084,7 @@ async function spawnHeadless(cwd: string, options?: SessionOptions): Promise<Spa
   // the keeper's base env, so the forwarded pi child inherits the flag too.
   const env = buildSpawnEnv(process.env, {
     spawnToken: options?.spawnToken,
+    cwd,
     argv0: piCmd[0],
     extensionConfig: options?.extensionConfig,
     spawnRuntime: rt,
@@ -1071,7 +1109,7 @@ async function spawnHeadless(cwd: string, options?: SessionOptions): Promise<Spa
  */
 function spawnChildCmdViaKeeper(cwd: string, childCmd: string[], spawnToken?: string): Promise<SpawnResult> {
   const [argv0, ...rest] = childCmd as [string, ...string[]];
-  const env = buildSpawnEnv(process.env, { spawnToken, argv0, mechanism: "headless" });
+  const env = buildSpawnEnv(process.env, { spawnToken, cwd, argv0, mechanism: "headless" });
   return spawnHeadlessViaKeeper(cwd, env, rest, [argv0]);
 }
 
@@ -1111,10 +1149,20 @@ async function spawnHeadlessViaKeeper(
   // config flag (default OFF). Read at spawn time so toggling takes effect on
   // the next spawn without a server restart. The keeper reads this env var to
   // pick its pi-child stdio sink. See change: add-keeper-output-capture-toggle.
+  //
+  // The config toggle is the ONLY switch: it gates all keeper log output
+  // (keeper-<id>.log + keeper-launch-<id>.log), and an inherited value from
+  // the server's own env must not turn logging on behind it. Delete every
+  // case-insensitive match (Windows child env lookup is case-insensitive) on a
+  // fresh copy — buildSpawnEnv may hand back process.env itself.
+  // See change: keeper-log-toggle-gates-all-output (D1).
   const keeperLog = loadConfig().keeperLog;
-  if (keeperLog.capturePiOutput) {
-    env = { ...env, PI_KEEPER_CAPTURE_PI_OUTPUT: "1" };
+  const captureEnabled = keeperLog.capturePiOutput === true;
+  env = { ...env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === "PI_KEEPER_CAPTURE_PI_OUTPUT") delete env[key];
   }
+  if (captureEnabled) env.PI_KEEPER_CAPTURE_PI_OUTPUT = "1";
   // The keeper is CJS-pure and cannot import the shared config, so the cap and
   // check interval ride the same env path as capturePiOutput. Read at spawn
   // time (per D7: the keeper's cap is a spawn-time value; keepers started
@@ -1157,12 +1205,19 @@ async function spawnHeadlessViaKeeper(
   // within the window.
   const gate = await waitForNoCrash({ child: result.process, windowMs: 300 });
   if (!gate.ok) {
+    // The message follows the capture value placed in the keeper env above
+    // (D5): with capture on, name both files (startup errors raised before the
+    // keeper opens its own log land only in the launch log); with it off,
+    // there are no files — give the remedy instead.
+    const remedy = captureEnabled
+      ? `Check ~/.pi/dashboard/sessions/keeper-${transportId}.log and ` +
+        `~/.pi/dashboard/sessions/keeper-launch-${transportId}.log for details.`
+      : `No keeper log was written. To capture one, enable "Capture pi session output (debug)" ` +
+        `in Settings > Developer and start a new session.`;
     return {
       success: false,
       code: "PI_CRASHED",
-      message:
-        `RPC keeper exited within crash window (code ${gate.exitCode}). ` +
-        `Check ~/.pi/dashboard/sessions/keeper-${transportId}.log for details.`,
+      message: `RPC keeper exited within crash window (code ${gate.exitCode}). ${remedy}`,
     };
   }
 

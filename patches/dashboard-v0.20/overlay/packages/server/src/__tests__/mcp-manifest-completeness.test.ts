@@ -10,6 +10,7 @@
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readWorkspaceDeclarations } from "@blackbelt-technology/dashboard-plugin-runtime/server";
 import {
   ALLOWLISTED_CONTEXT_MEMBERS,
   DENYLIST,
@@ -20,6 +21,7 @@ import {
 import {
   hasRouteTier,
   ROUTE_TIERS,
+  routeTier,
 } from "@blackbelt-technology/pi-dashboard-shared/route-tiers.js";
 import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -217,9 +219,28 @@ describe("E20 — /api/file/digest is registered, observe-tier and denylisted", 
   });
 });
 
+// See change: package-registered-provider-loading (task 9.3, test-plan #E34).
+describe("E34 — package-provider routes are registered, operate-tier and denylisted", () => {
+  it.each([
+    ["GET", "/api/package-providers"],
+    ["POST", "/api/package-providers/refresh"],
+    // See change: settings-fixes-r2 (task 12.15, test-plan #E67): credential-writing sign-in route.
+    ["POST", "/api/package-providers/:id/sign-in"],
+  ])("%s %s", (method, path) => {
+    expect(apiRoutes().some((r) => r.method === method && r.path === path)).toBe(true);
+    // The gmail rows are manifest-declared; the booted server registered them at plugin load.
+    expect(hasRouteTier(method, path)).toBe(true);
+    expect(routeTier(method, path)).toBe("operate");
+    expect(isDenylisted(path)).toBe(true);
+    expect(GENERATED_TOOLS.some((t) => t.name.includes("package_providers"))).toBe(false);
+  });
+});
+
 describe("generated rows resolve to a manifest row", () => {
   it("counts and names line up", () => {
-    expect(GENERATED_TOOLS.map((t) => t.name).sort()).toEqual(MANIFEST.map((r) => r.name).sort());
+    // Plugin-declared tools (manifest `mcpTools`, e.g. flows_control) join the generated table without a host MANIFEST row.
+    const declared = readWorkspaceDeclarations(REPO_ROOT).mcpTools.map((t) => t.name);
+    expect(GENERATED_TOOLS.map((t) => t.name).sort()).toEqual([...MANIFEST.map((r) => r.name), ...declared].sort());
   });
 });
 
@@ -246,5 +267,70 @@ describe("X8 — /api/questions routes are tiered and denylisted", () => {
   it("each is actually registered on the real server", () => {
     const registered = new Set(apiRoutes().map((r) => `${r.method} ${r.path}`));
     for (const r of QUESTION_ROUTES) expect(registered.has(`${r.method} ${r.path}`), `${r.method} ${r.path}`).toBe(true);
+  });
+});
+
+describe("improve-gmail-plugin-setup-ux E29 — gmail setup + filters routes are triaged", () => {
+  it.each([
+    ["PUT", "/api/plugins/gmail/setup"],
+    ["POST", "/api/plugins/gmail/accounts/:sub/filters"],
+    // add-gmail-auto-setup: the automatic setup run routes.
+    ["POST", "/api/plugins/gmail/setup/run"],
+    ["GET", "/api/plugins/gmail/setup/run/:id"],
+    ["POST", "/api/plugins/gmail/setup/run/:id/continue"],
+    ["POST", "/api/plugins/gmail/setup/run/:id/takeover"],
+    ["DELETE", "/api/plugins/gmail/setup/run/:id"],
+  ])("%s %s is an operate route covered by the gmail denylist prefix", (method, path) => {
+    // The gmail rows are manifest-declared; the booted server registered them at plugin load.
+    expect(hasRouteTier(method, path)).toBe(true);
+    expect(routeTier(method, path)).toBe("operate");
+    expect(isDenylisted(path)).toBe(true);
+  });
+});
+
+// See change: close-security-map-high-findings (D2, test-plan #E46, #E51): the answer
+// tools leave the MCP surface, the REST route stays registered + tiered for the browser.
+describe("E46/E51 — prompt-answer tools are denylisted; the REST route stays", () => {
+  const REASON = "agent prompt answers stay human-in-the-loop";
+  const ROUTE = "/api/session/:id/extension-ui-response";
+
+  it("three denylist entries carry the human-in-the-loop reason; the old duplicate-of reason is gone", () => {
+    for (const pattern of ["prompt_response", "extension_ui_response", ROUTE]) {
+      const entry = DENYLIST.find((e) => e.pattern === pattern);
+      expect(entry, pattern).toBeDefined();
+      expect(entry?.reason, pattern).toContain(REASON);
+    }
+    expect(DENYLIST.some((e) => e.reason === "duplicate-of:extension_ui_response")).toBe(false);
+  });
+
+  it("no manifest row binds them and neither name is a generated tool", () => {
+    for (const row of MANIFEST) {
+      expect(["prompt_response", "extension_ui_response"], row.name).not.toContain(row.name);
+      if (row.bind.kind === "rest") expect(row.bind.path).not.toBe(ROUTE);
+      if (row.bind.kind === "session") expect(row.bind.message).not.toBe("prompt_response");
+    }
+    const names = GENERATED_TOOLS.map((t) => t.name);
+    expect(names).not.toContain("prompt_response");
+    expect(names).not.toContain("extension_ui_response");
+    expect(isDenylisted("prompt_response")).toBe(true);
+    expect(isDenylisted(ROUTE)).toBe(true);
+  });
+
+  it("the REST route is still registered on the real server and tiered control", () => {
+    expect(apiRoutes().some((r) => r.method === "POST" && r.path === ROUTE)).toBe(true);
+    expect(ROUTE_TIERS.find((e) => e.method === "POST" && e.path === ROUTE)?.tier).toBe("control");
+    expect(hasRouteTier("POST", ROUTE)).toBe(true);
+  });
+});
+
+describe("#E10 addons-queue-strip-and-result-banners — held-reload answer route is triaged", () => {
+  const ROUTE = "/api/packages/queue/reload";
+
+  it("is registered, tiered operate, denylisted with a reason, and bound by no manifest row", () => {
+    expect(apiRoutes().some((r) => r.method === "POST" && r.path === ROUTE)).toBe(true);
+    expect(ROUTE_TIERS.find((e) => e.method === "POST" && e.path === ROUTE)?.tier).toBe("operate");
+    expect(DENYLIST.find((d) => d.pattern === ROUTE)?.reason).toMatch(/human decision/);
+    expect(isDenylisted(ROUTE)).toBe(true);
+    expect(MANIFEST.some((r) => r.bind.kind === "rest" && (r.bind as { path: string }).path === ROUTE)).toBe(false);
   });
 });

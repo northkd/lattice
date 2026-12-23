@@ -19,7 +19,7 @@ const { liveState } = vi.hoisted(() => ({ liveState: {
 vi.mock("../use-research-loop-live.js", () => ({ useResearchLoopLive: () => liveState }));
 vi.mock("@blackbelt-technology/dashboard-plugin-runtime", async importOriginal => ({
   ...await importOriginal<typeof import("@blackbelt-technology/dashboard-plugin-runtime")>(),
-  useSessionSubagents: () => new Map(), randomUuid: () => "test-request",
+  useSessionPluginState: () => new Map(), randomUuid: () => "test-request",
   usePluginSocket: () => liveState.socket, useShellConnectionStatus: () => "connected",
 }));
 

@@ -1,4 +1,5 @@
-import { __resetSlotClaimsVersionForTests, createSlotRegistry, PluginContextProvider } from "@blackbelt-technology/dashboard-plugin-runtime";
+import { createSlotRegistry, PluginContextProvider } from "@blackbelt-technology/dashboard-plugin-runtime/host";
+import { __resetSlotClaimsVersionForTests } from "@blackbelt-technology/dashboard-plugin-runtime/test-support";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";

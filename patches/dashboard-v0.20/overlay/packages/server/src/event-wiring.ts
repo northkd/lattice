@@ -3,7 +3,6 @@
  * Extracted from server.ts for clarity.
  */
 
-import { VAULT_DELIVERY_FEATURE } from "@blackbelt-technology/pi-dashboard-shared/vault-delivery.js";
 import type { BrowserNotifyMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
 import { loadConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import { canonPath } from "@blackbelt-technology/pi-dashboard-shared/cwd-guard.js";
@@ -13,65 +12,81 @@ import { detectOpenSpecActivity, isValidOpenSpecChangeSlug } from "@blackbelt-te
 import type { ExtensionToServerMessage, PluginRequestMessage } from "@blackbelt-technology/pi-dashboard-shared/protocol.js";
 import { mergeSessionMeta, readSessionMeta, type SessionMeta, writeSessionMeta } from "@blackbelt-technology/pi-dashboard-shared/session-meta.js";
 import { extractTurnStats, type StatsData } from "@blackbelt-technology/pi-dashboard-shared/stats-extractor.js";
-import { usageToTotals } from "@blackbelt-technology/pi-dashboard-shared/usage-totals.js";
+import { SUDO_CREDENTIAL_FEATURE } from "@blackbelt-technology/pi-dashboard-shared/sudo-credential.js";
 import type { DashboardSession, NotifyLogEntry } from "@blackbelt-technology/pi-dashboard-shared/types.js";
+import { usageToTotals } from "@blackbelt-technology/pi-dashboard-shared/usage-totals.js";
+import { VAULT_DELIVERY_FEATURE } from "@blackbelt-technology/pi-dashboard-shared/vault-delivery.js";
 import { createAgentConfirmRegistry } from "./access/agent-confirm-registry.js";
-import { handlePathGateRefusal } from "./access/agent-yolo.js";
-import { recordRefusal } from "./access/refusal-ledger.js";
 import { handleResearchTaskPathRequest } from "./res-workflow/research-task-path-handler.js";
 import { createResearchRegistrationBarrier } from "./res-workflow/research-registration-barrier.mjs";
 import { handlePathGrantRequest } from "./access/agent-grant.js";
+import { handlePathGateRefusal, handlePathYoloRequest } from "./access/agent-yolo.js";
 import { announceableGrantStoreId } from "./access/grant-store-id.js";
+import { recordRefusal } from "./access/refusal-ledger.js";
 import { type PendingAttachment, prepareEventForIngest } from "./attachments/attachment-ingest.js";
 import { createAttachmentResolver } from "./attachments/attachment-resolver.js";
 import { AUTO_NAME_OUTCOMES, autoNameOutcomes } from "./auto-name-outcome-store.js";
+import { choiceToSpawnOptions, resolveSpawnChoice } from "./browser-handlers/spawn-choice.js";
+import { sendPromptExplainingBtwRefusal as sendPromptWithBtwGate } from "./btw-gate.js";
 import { createCanvasAccumulator } from "./canvas/canvas-accumulator.js";
+import { handleCanvasServerDeclare } from "./canvas/canvas-server-declare.js";
 import { readEffectiveCanvasTypes } from "./canvas/canvas-settings.js";
 import type { DirectoryService } from "./directory-service.js";
 import { captureLifecycleTimestamp } from "./embed-lifecycle/lifecycle-event-capture.js";
+import { noteBridgeClosed, noteBridgeConnected, noteHeartbeat, noteLiveLifecycle } from "./rpc-keeper/reload-liveness.js";
 import { composeWorktreePayload } from "./git-worktree/git-worktree-compose.js";
 import { decideDashboardSource } from "./lifecycle/dashboard-source-decision.js";
+import { bridgeReserverKey, handlePreviewPathRelease, handlePreviewPathRequest } from "./live-server/preview-path-bridge.js";
 import { attachRenameTarget, isNameAutoSetFromAttachment } from "./openspec/proposal-attach-naming.js";
-import { buildAutoNameRestore, guardBridgeNameClaim, systemRenameUpdates } from "./session/name-provenance.js";
-import { invalidateCatalogue, setCatalogueForSession } from "./package/provider-catalogue-cache.js";
+import {
+  dropCatalogueForSession,
+  invalidateCatalogue,
+  setCatalogueForSession,
+  setModelsForSession,
+} from "./package/provider-catalogue-cache.js";
 import type { BrowserGateway } from "./pairing/browser-gateway.js";
 import { fromLegacyPromptRequest } from "./pairing/notify-log.js";
 import type { PendingForkRegistry } from "./pending/pending-fork-registry.js";
 import type { EventStore } from "./persistence/memory-event-store.js";
 import type { PreferencesStore } from "./persistence/preferences-store.js";
-import type { PiGateway } from "./pi/pi-gateway.js";
+import type { GatewayConn, PiGateway } from "./pi/pi-gateway.js";
 import { computePiBelowFloor, serverPiMinimum } from "./pi/pi-version-skew.js";
 import { sessionCommandRegistry } from "./pi/session-skill-registry.js";
+import { createPluginOwnership, type PluginOwnership } from "./plugin-ownership.js";
+import { getPluginPolicyRegistry } from "./plugin-policy-registry.js";
+import { buildPreferencesUpdate } from "./preferences-relay.js";
+import { scheduleProjectSeed } from "./project-seed.js";
 import { routeReloadFeedback } from "./rpc-keeper/dispatch-reload.js";
+import { normalizeWindow, reconcileWindow, type WindowFields, windowFieldsOf } from "./session/context-window.js";
 import {
   customEventTypeOfEvent,
   isGroupableCustomEvent,
   stampEventGroup,
 } from "./session/custom-event-group-annotation.js";
 import type { UnreadTriggerSnapshot } from "./session/event-status-extraction.js";
-import { extractSessionUpdates, isActivityEvent, isUnreadTrigger, reconcileAgentLiveness } from "./session/event-status-extraction.js";
+import { classifyUnreadReason, extractSessionUpdates, isActivityEvent, isUnreadTrigger, reconcileAgentLiveness } from "./session/event-status-extraction.js";
+import { createReplayState, decideSkipWipe, type ReplayState, validLeafEntryId } from "./session/hydration-state.js";
 import { createInFlightToolCalls, type InFlightToolCalls } from "./session/in-flight-tool-calls.js";
 import type { SessionManager } from "./session/memory-session-manager.js";
-import { applyPluginRef } from "./session/plugin-refs.js";
-import {
-  findOpenSubagents,
-  findOpenToolCalls,
-  synthesizeSessionEndedEnd,
-  synthesizeSessionEndedSubagentFail,
-} from "./session/open-tool-calls.js";
+import { buildAutoNameRestore, guardBridgeNameClaim, systemRenameUpdates } from "./session/name-provenance.js";
+import { findOpenToolCalls, synthesizeSessionEndedEnd } from "./session/open-tool-calls.js";
 import {
   attachedStillExistsInCandidateRoots,
   localityGateAllows,
 } from "./session/openspec-locality.js";
+import { resolvePidTarget, sanitizePidNamespace } from "./session/pid-target.js";
+import { applyPluginRef } from "./session/plugin-refs.js";
 import type { RemoteTranscriptStore } from "./session/remote-transcript-store.js";
+import type { ReplayExitCause } from "./session/replay-exit-controller.js";
 import { resolveOrderKey } from "./session/resolve-order-key.js";
+import { seedDiscoveredHistory } from "./session/seed-discovered-history.js";
+import { getServerPidContext } from "./session/server-pid-context.js";
 import type { SessionOrderManager } from "./session/session-order-manager.js";
 import type { ViewedSessionTracker } from "./session/viewed-session-tracker.js";
 import { keeperOptsFromSpawnResult } from "./spawn-process/headless-pid-registry.js";
+import { linkRegisterToSpawn } from "./spawn-process/link-register.js";
 import { buildPidIndex, classifyProcesses } from "./spawn-process/process-classifier.js";
 import { spawnPiSession } from "./spawn-process/process-manager.js";
-import { createReplayState, decideSkipWipe, type ReplayState, validLeafEntryId } from "./session/hydration-state.js";
-import type { ReplayExitCause } from "./session/replay-exit-controller.js";
 import { armSpawnWatchdog } from "./spawn-process/spawn-register-watchdog.js";
 import {
   buildEmptyActionableLogLine,
@@ -254,8 +269,10 @@ export interface EventWiringDeps {
    * See change: add-goal-continuation-plugin.
    */
   dispatchPluginPiMessage?: (messageType: string, msg: unknown, sessionId: string) => void;
+  /** Bridge reserve-path pair (D9); absent ⇒ a request is answered "no reservation". */
+  previewPathBridge?: () => import("./live-server/preview-path-bridge.js").PreviewPathBridgeDeps | undefined;
   /** Private plugin request lane. See change: expose-plugin-credential-and-oauth-seams (D7). */
-  dispatchPluginRequest?: (sessionId: string, msg: PluginRequestMessage) => void;
+  dispatchPluginRequest?: (sessionId: string, msg: PluginRequestMessage, conn?: GatewayConn) => void;
   /**
    * Optional raw pi-event fan-out. When provided, every forwarded
    * `event_forward` event is delivered to plugin-server subscribers
@@ -264,12 +281,30 @@ export interface EventWiringDeps {
    */
   dispatchPluginRawEvent?: (sessionId: string, event: unknown) => void;
   /**
+   * Manifest-derived plugin ownership (event types + claimed tools); `server.ts`
+   * passes the loaded plugin manifests. Absent ⇒ nothing is owned (unit rigs).
+   * See change: move-subagents-to-plugin (D1).
+   */
+  pluginOwnership?: PluginOwnership;
+  /**
    * Fan a session-end (unregister) out to plugin
    * `ServerPluginContext.onSessionEnded` subscribers. Fired from
    * `sessionManager.onUnregister` — the transport-independent death signal.
    * See change: finalize-automation-run-on-session-death.
    */
   dispatchPluginSessionEnded?: (sessionId: string) => void;
+  /**
+   * Fan EVERY end transition of `sessionManager.onEnded` (unregister, status set
+   * to ended, end-reason re-fire; never a `movedTo` relocation) out to plugin
+   * `ServerPluginContext.onSessionStatusEnded` subscribers. Handlers are
+   * idempotent. See change: move-subagents-to-plugin (D4).
+   */
+  dispatchPluginSessionStatusEnded?: (sessionId: string) => void;
+  /**
+   * A session's bridge registered with `cwd` — drives local-scope plugin detection for a cwd not
+   * yet scanned. See change: decouple-plugins-from-core (task 5.9).
+   */
+  dispatchSessionRegisteredCwd?: (cwd: string) => void;
   /**
    * Optional eager liveness stamping. When both provided, the wiring stamps
    * `{ live:true, liveEpoch }` into a session's `.meta.json` once per
@@ -314,6 +349,7 @@ export interface EventWiringDeps {
   onBridgeRegister?: (
     sessionId: string,
     identity: import("@blackbelt-technology/pi-dashboard-shared/protocol.js").BridgeExtensionIdentity | undefined,
+    sessionFile?: string,
   ) => void;
   /**
    * Hub half of credential-vault env delivery. Absent in minimal wirings: the
@@ -321,6 +357,12 @@ export interface EventWiringDeps {
    * See change: add-credential-vault.
    */
   vaultDelivery?: import("./vault/vault-delivery-hub.js").VaultDeliveryHub;
+  /**
+   * In-memory sudo credential relay. Absent in minimal wirings: a helper
+   * request is then refused at once (never left to wait out its timeout).
+   * See change: add-sudo-credential-prompt.
+   */
+  sudoCredential?: import("./sudo-credential/relay.js").SudoCredentialRelay;
 }
 
 /** A bridge-supplied notify `ts` is kept only when finite and > 0. See change: collapse-and-order-notify-rows. */
@@ -333,6 +375,8 @@ function isValidNotifyTs(ts: unknown): ts is number {
  * Sets piGateway.onEvent and sessionManager.onUnregister.
  */
 
+const NO_PLUGINS: readonly never[] = [];
+
 export function wireEvents(deps: EventWiringDeps): void {
   const {
     sessionManager,
@@ -340,6 +384,8 @@ export function wireEvents(deps: EventWiringDeps): void {
     eventStore,
     fitWorkerPool,
     dispatchPluginSessionEnded,
+    dispatchPluginSessionStatusEnded,
+    dispatchSessionRegisteredCwd,
     piGateway,
     browserGateway,
     sessionOrderManager,
@@ -374,6 +420,7 @@ export function wireEvents(deps: EventWiringDeps): void {
   } = deps;
   const inFlightToolCalls = deps.inFlightToolCalls ?? createInFlightToolCalls();
   const researchRegistrationBarrier = createResearchRegistrationBarrier();
+  const pluginOwnership = deps.pluginOwnership ?? createPluginOwnership(() => NO_PLUGINS);
   const replayState = deps.replayState ?? createReplayState();
   const replayController = replayState.controller;
   const hydration = replayState.hydration;
@@ -382,6 +429,7 @@ export function wireEvents(deps: EventWiringDeps): void {
     inFlightToolCalls.clear(sessionId);
     replayController.release(sessionId);
     hydration.forget(sessionId);
+    browserGateway.breakdownRelay.forget(sessionId);
   };
 
   // Once-per-activation guard for the eager liveness marker: maps sessionId
@@ -493,14 +541,37 @@ export function wireEvents(deps: EventWiringDeps): void {
   // so a closed socket stops counting even while its reconnect-grace session
   // is still registered. One session remaining keeps the snapshot.
   // See change: redesign-providers-settings-page.
+  // Catalogues are held per connection: a disconnect drops that connection's
+  // entry (the reconnect state sync restores it). See change:
+  // package-registered-provider-loading (D6).
   piGateway.onDisconnect = (disconnectedSessionId) => {
     if (disconnectedSessionId) deps.thinkingTranslationService?.forget(disconnectedSessionId);
-    if (piGateway.getConnectedSessionIds().length === 0) {
+    const remaining = piGateway.getConnectedSessionIds();
+    if (remaining.length === 0) {
       invalidateCatalogue();
+    } else if (disconnectedSessionId) {
+      dropCatalogueForSession(disconnectedSessionId, remaining);
+    }
+    // Arm the side-thread bridge-lost grace (10 s, then the in-flight turn is
+    // marked interrupted). See change: add-btw-side-thread (D8).
+    if (disconnectedSessionId) browserGateway.btwRelay.onBridgeLost(disconnectedSessionId);
+    // Observed socket close: the 120 s disconnected-busy window of the reload
+    // busy rule is measured from here. See change: fix-reload-during-run (D4).
+    if (disconnectedSessionId) {
+      noteBridgeClosed(
+        disconnectedSessionId,
+        Date.now(),
+        browserGateway.headlessPidRegistry.getPid(disconnectedSessionId) !== undefined,
+      );
     }
     // A gate prompt cannot be answered through a closed bridge: drop the derived
     // flag now; the replay exit re-derives it from the replayed prompts.
     // See change: ask-agent-file-access-in-chat (D7).
+    // The prompt cannot be answered through a closed bridge: dismiss it on every
+    // browser and clear the cache metadata. See change: add-sudo-credential-prompt (D9).
+    if (disconnectedSessionId) deps.sudoCredential?.onBridgeDisconnect(disconnectedSessionId);
+    // An unbound base reservation dies with its bridge session (D9).
+    if (disconnectedSessionId) deps.previewPathBridge?.()?.reserve.store.dropReservationsBy(bridgeReserverKey(disconnectedSessionId));
     if (disconnectedSessionId && sessionManager.get(disconnectedSessionId)?.awaitingFileAccess) {
       sessionManager.update(disconnectedSessionId, { awaitingFileAccess: false });
       browserGateway.broadcastSessionUpdated(disconnectedSessionId, { awaitingFileAccess: false });
@@ -512,6 +583,12 @@ export function wireEvents(deps: EventWiringDeps): void {
     // drops its index row + broadcasts the decremented count before the live
     // registration is reflected. See change: archive-sessions-lazy-load.
     sessionArchive?.onBridgeRegister(sessionId);
+    dispatchSessionRegisteredCwd?.(cwd);
+    // A session's cwd is a project the dashboard now knows about: seed the pi
+    // project defaults it lacks (deferred, gap-fill only, memoized per config
+    // root). Local registrations only: a remote bridge's cwd names a path on
+    // ANOTHER host. See change: auto-seed-project-defaults.
+    if (!sessionManager.get(sessionId)?.originDeviceId) scheduleProjectSeed(cwd);
     // ── attachProposal arm ───────────────────────────────────────────────
     let attachConsumed = false;
     if (pendingAttachRegistry) {
@@ -597,10 +674,9 @@ export function wireEvents(deps: EventWiringDeps): void {
     // so it gates naming on the right value from its first turn (config push,
     // register arm). Change arm is the PATCH route broadcast.
     // See change: add-auto-session-naming.
-    piGateway.sendToSession(sessionId, {
-      type: "preferences_update",
-      autoNameSessions: preferencesStore.getAutoNameSessions(),
-    });
+    // Full snapshot (auto-naming + Claude subscription compat).
+    // See change: retire-anthropic-messages-bridge (design D3).
+    piGateway.sendToSession(sessionId, buildPreferencesUpdate(preferencesStore));
 
     // Announce which grant store this dashboard writes (re-read every time, never
     // cached) so the bridge's path gate can decide whether "Always allow" is
@@ -612,7 +688,7 @@ export function wireEvents(deps: EventWiringDeps): void {
       piGateway.sendToSession(sessionId, {
         type: "dashboard_identity",
         ...(grantStoreId ? { grantStoreId } : {}),
-        features: deps.vaultDelivery ? ["path-yolo", "workspace-full-access", VAULT_DELIVERY_FEATURE] : ["path-yolo", "workspace-full-access"],
+        features: deps.vaultDelivery ? ["path-yolo", "workspace-full-access", VAULT_DELIVERY_FEATURE, SUDO_CREDENTIAL_FEATURE] : ["path-yolo", "workspace-full-access", SUDO_CREDENTIAL_FEATURE],
       });
     }
 
@@ -671,11 +747,14 @@ export function wireEvents(deps: EventWiringDeps): void {
       });
     }
 
-    // Terminate every tool card + subagent the dying session left open, by
-    // writing synthesized terminal events into its own stream (design D1): the
+    // Terminate every tool card the dying session left open, by writing
+    // synthesized terminal events into its own stream (design D1): the
     // reducer's existing arms then heal live AND on every replay, and a second
     // `onEnded` (a later `closedReason` change) finds nothing open, so
-    // idempotence comes from the store rather than a flag.
+    // idempotence comes from the store rather than a flag. A claimed tool's
+    // identity fields come from its plugin's store policy; open background
+    // work of a plugin is healed by that plugin through
+    // `ctx.onSessionStatusEnded` below (move-subagents-to-plugin D3/D4).
     //
     // A relocation is not a death: `movedTo` means the calls are still running
     // on the destination instance, which could never correct the lie.
@@ -683,16 +762,19 @@ export function wireEvents(deps: EventWiringDeps): void {
     if (session && session.movedTo === undefined) {
       const stored = eventStore.getEvents(sessionId, 1);
       const now = Date.now();
-      const healEvents = [
-        ...findOpenToolCalls(stored).map((call) => synthesizeSessionEndedEnd(call, now)),
-        ...findOpenSubagents(stored).map((id) => synthesizeSessionEndedSubagentFail(id, now)),
-      ];
+      const healEvents = findOpenToolCalls(stored, (toolName, update) =>
+        getPluginPolicyRegistry().resolveToolStorePolicy(toolName)?.identity?.(update),
+      ).map((call) => synthesizeSessionEndedEnd(call, now));
       for (const healEvent of healEvents) {
         const seq = eventStore.insertEvent(sessionId, healEvent);
         if (!replayingSessions.has(sessionId)) {
           browserGateway.broadcastEvent(sessionId, seq, healEvent);
         }
       }
+      // Every end transition of this seam (also status-ended, reason re-fire):
+      // plugins heal their own open work. Skipped for a relocation (movedTo).
+      // See change: move-subagents-to-plugin (D4).
+      dispatchPluginSessionStatusEnded?.(sessionId);
     }
     // Nothing is running in an ended session. See change:
     // distinguish-tool-result-pending-vs-gone (D2).
@@ -708,6 +790,7 @@ export function wireEvents(deps: EventWiringDeps): void {
     researchRegistrationBarrier.clear(sessionId);
     // A dead session has no env to withdraw from and must not receive pushes.
     deps.vaultDelivery?.forget(sessionId);
+    deps.sudoCredential?.forgetSession(sessionId);
     // Turn-boundary reset (change: auto-canvas): a terminated session must not
     // leave stale candidates behind. No settle broadcast on termination.
     canvasAccumulator.resetTurn(sessionId);
@@ -717,6 +800,10 @@ export function wireEvents(deps: EventWiringDeps): void {
     // reap) that never produce an inbound `session_unregister` message.
     // See change: fix-spawn-correlation-ttl-coupling (D7).
     pendingPromptAcks?.evictSession(sessionId);
+    // The side-thread cache (and its grace timer) dies with the session.
+    // See change: add-btw-side-thread (D8).
+    browserGateway.btwRelay.forget(sessionId);
+    browserGateway.breakdownRelay.forget(sessionId);
     const session = sessionManager.get(sessionId);
     if (session) {
       // Liveness + the death reason are written eagerly by `onEnded` above (the
@@ -786,7 +873,7 @@ export function wireEvents(deps: EventWiringDeps): void {
   // browser fan-out; settings are read fresh per detect (no cache).
   const canvasAccumulator = createCanvasAccumulator({
     readCanvasTypes: (cwd) => readEffectiveCanvasTypes(cwd),
-    broadcastIntent: (sessionId, phase, target, mode, title) => {
+    broadcastIntent: (sessionId, phase, target, mode, title, sourceCallId) => {
       browserGateway.broadcastToAll({
         type: "canvas_intent",
         sessionId,
@@ -794,14 +881,17 @@ export function wireEvents(deps: EventWiringDeps): void {
         target,
         ...(mode ? { mode } : {}),
         ...(title ? { title } : {}),
+        ...(sourceCallId ? { sourceCallId } : {}),
       });
     },
-    broadcastServerChip: (sessionId, port, title) => {
+    broadcastServerChip: (sessionId, port, title, extra) => {
       browserGateway.broadcastToAll({
         type: "canvas_server_chip",
         sessionId,
         port,
         ...(title ? { title } : {}),
+        ...(extra?.path ? { path: extra.path } : {}),
+        ...(extra?.declarationId ? { declarationId: extra.declarationId } : {}),
       });
     },
     broadcastServerChipExpire: (sessionId, port) => {
@@ -839,9 +929,14 @@ export function wireEvents(deps: EventWiringDeps): void {
     if (viewedSessionTracker.isViewedByAnyone(sessionId)) return;
     const session = sessionManager.get(sessionId);
     const unreadEdge = !!session && !session.unread;
-    if (unreadEdge) {
-      sessionManager.update(sessionId, { unread: true });
-      browserGateway.broadcastSessionUpdated(sessionId, { unread: true });
+    if (session) {
+      // Reason + time ride along with EVERY qualifying unviewed trigger; one
+      // broadcast either way. See change: add-review-rows-to-question-stack (D1).
+      const unreadReason = classifyUnreadReason(eventType, after, payload);
+      const unreadAt = Date.now();
+      const updates = unreadEdge ? { unread: true, unreadReason, unreadAt } : { unreadReason, unreadAt };
+      sessionManager.update(sessionId, updates);
+      browserGateway.broadcastSessionUpdated(sessionId, updates);
     }
     // Single push hook: fire-and-forget, the dispatcher applies the hybrid
     // cadence. See change: add-server-push-notifications (Decision 10).
@@ -956,6 +1051,13 @@ export function wireEvents(deps: EventWiringDeps): void {
           currentTool: session.currentTool ?? null,
           openspecPhase: null,
           openspecChange: null,
+          // A live (unmarked) model_select inside the replay window updated the
+          // record without a broadcast; publish it here, since clients prefer
+          // live session metadata over the transcript.
+          model: session.model,
+          thinkingLevel: session.thinkingLevel,
+          // The same live selection may also have re-resolved the window (D3).
+          ...windowFieldsOf(session),
         });
       }
     }
@@ -1033,6 +1135,25 @@ export function wireEvents(deps: EventWiringDeps): void {
   const LAST_ACTIVITY_BROADCAST_INTERVAL_MS = 30_000;
 
   /**
+   * THE one write path for a session's context window. Called after every register,
+   * `model_update`, `model_select` and non-replayed `turn_end`. It reads the session's
+   * CURRENT model (whoever wrote it first), applies a validated bridge/live window as
+   * a bridge-tier candidate, and otherwise re-resolves a stale or empty binding from the
+   * registry then the name heuristic. Persists only on change and returns the current
+   * window fields so the caller can add them to its `session_updated` broadcast.
+   * See change: authoritative-context-window (design D3).
+   */
+  function reconcileSessionWindow(sessionId: string, liveWindow?: unknown): { fields: WindowFields; changed: boolean } {
+    const session = sessionManager.get(sessionId);
+    const stored = windowFieldsOf(session);
+    const next = session ? reconcileWindow(stored, session.model, liveWindow) : null;
+    if (!next) return { fields: stored, changed: false };
+    // Persisted by the session manager's change hook (`sessionToMeta`).
+    sessionManager.update(sessionId, next);
+    return { fields: next, changed: true };
+  }
+
+  /**
    * One accumulator for every live usage source (assistant `turn_end`,
    * tool-result `message_end`, bridge-drained `usage_recorded`): adds all five
    * totals to the session record, then synthesizes a `stats_update` (stored +
@@ -1049,11 +1170,19 @@ export function wireEvents(deps: EventWiringDeps): void {
       cacheWrite: (session?.cacheWrite ?? 0) + (stats.turnUsage?.cacheWrite ?? 0),
       cost: (session?.cost ?? 0) + stats.cost,
     };
+    // The window is NOT copied from the event: a live value is validated and reconciled
+    // below; a replayed `turn_end` (ACP reconnect) never sets it. Tokens still apply.
     if (stats.contextUsage) {
       statsUpdates.contextTokens = stats.contextUsage.tokens;
-      statsUpdates.contextWindow = stats.contextUsage.contextWindow;
     }
     sessionManager.update(sessionId, statsUpdates);
+    let resolvedWindow: number | undefined;
+    if (stats.contextUsage) {
+      const live = replayedForward ? undefined : normalizeWindow(stats.contextUsage.contextWindow);
+      const { fields } = reconcileSessionWindow(sessionId, live);
+      Object.assign(statsUpdates, fields);
+      resolvedWindow = live ?? fields.contextWindow;
+    }
 
     // Synthesize a stats_update event for client replay compatibility
     const statsEvent = {
@@ -1065,7 +1194,11 @@ export function wireEvents(deps: EventWiringDeps): void {
         tokensOut: stats.tokensOut,
         cost: stats.cost,
         turnUsage: stats.turnUsage,
-        ...(usageKind ? {} : { contextUsage: stats.contextUsage }),
+        // The validated live window, else the resolved one; no window → no gauge
+        // (never a malformed or heuristic-only guess from the wire).
+        ...(usageKind || !stats.contextUsage || resolvedWindow === undefined
+          ? {}
+          : { contextUsage: { tokens: stats.contextUsage.tokens, contextWindow: resolvedWindow } }),
       },
     };
     const statsSeq = eventStore.insertEvent(sessionId, statsEvent);
@@ -1086,7 +1219,23 @@ export function wireEvents(deps: EventWiringDeps): void {
     };
   }
 
-  const coreGatewayEventHandler = (sessionId: string, msg: ExtensionToServerMessage): void => {
+  /**
+   * Registration-time `send_prompt` (initial prompt, pending resume): a `/btw`
+   * prompt for a session without the capability is explained in its chat
+   * instead of being dropped silently. See change: add-btw-side-thread (D2).
+   */
+  const sendPromptExplainingBtwRefusal = (
+    sessionId: string,
+    msg: Extract<import("@blackbelt-technology/pi-dashboard-shared/protocol.js").ServerToExtensionMessage, { type: "send_prompt" }>,
+  ): void => {
+    sendPromptWithBtwGate(
+      { sessionManager, piGateway, eventStore, broadcastEvent: (sid, seq, ev) => browserGateway.broadcastEvent(sid, seq, ev) },
+      sessionId,
+      msg,
+    );
+  };
+
+  const coreGatewayEventHandler = (sessionId: string, msg: ExtensionToServerMessage, conn?: GatewayConn): void => {
     if (msg.type === "thinking_translation") {
       deps.thinkingTranslationService?.handle(sessionId, msg);
       return;
@@ -1110,13 +1259,65 @@ export function wireEvents(deps: EventWiringDeps): void {
     // Private request/reply lane: answered with `plugin_reply` on this socket.
     // See change: expose-plugin-credential-and-oauth-seams (D7).
     if (msg.type === "plugin_request") {
-      dispatchPluginRequest?.(sessionId, msg);
+      // `conn` is the SENDING socket's own origin + channel (never the session record's).
+      // See change: harden-bridge-session-claim (D3).
+      dispatchPluginRequest?.(sessionId, msg, conn);
+      return;
+    }
+
+    // Side thread (D8): cache + fan out, never stored as chat events. Early
+    // and allocation-light — one frame per streamed delta.
+    // See change: add-btw-side-thread.
+    if (msg.type === "btw_delta") {
+      browserGateway.btwRelay.onDelta(msg);
+      return;
+    }
+    if (msg.type === "btw_state") {
+      browserGateway.btwRelay.onState(sessionId, msg.state);
+      return;
+    }
+    // Context breakdown: the gateway already bound/validated it; cache + fan
+    // out under the connection's own session, never stored.
+    // See change: add-context-breakdown-view (D8).
+    if (msg.type === "context_breakdown") {
+      browserGateway.breakdownRelay.set(sessionId, msg);
       return;
     }
 
     // Agent path gate: persist an "Always allow" grant bound to a raised confirm
     // prompt of THIS connection's session. `sessionId` is the gateway's socket key.
     // See change: ask-agent-file-access-in-chat (D3).
+    // Bridge reserve-path pair: the server decides (control tier, a tier-5 viewer, bounds); the bridge forwards.
+    // See change: serve-live-previews-on-capability-origin (D9).
+    if (msg.type === "preview_path_request") {
+      const bridge = deps.previewPathBridge?.();
+      piGateway.sendToSession(
+        sessionId,
+        bridge
+          ? handlePreviewPathRequest(sessionId, msg, conn, bridge)
+          : { type: "preview_path_result", requestId: String(msg.requestId ?? ""), path: null, tier5Viewers: false },
+      );
+      return;
+    }
+    if (msg.type === "preview_path_release") {
+      const bridge = deps.previewPathBridge?.();
+      if (bridge) handlePreviewPathRelease(sessionId, msg, bridge);
+      return;
+    }
+    // Serve-tool announcement (R4): the bridge forwards `mockup:served`; the session is the CONNECTION's `sessionId`
+    // (the gateway's ownership gate already refuses a frame naming another session), the port is checked against the
+    // dashboard-own / pool set, and the SAME confirm chip as a `canvas` server declare surfaces — no probe before the tap.
+    // See change: enable-remote-preview-origins-by-default (D5).
+    if (msg.type === "canvas_server_declare") {
+      piGateway.sendToSession(
+        sessionId,
+        handleCanvasServerDeclare(sessionId, msg, {
+          portRefusal: deps.previewPathBridge?.()?.reserve.portRefusal,
+          declareServer: canvasAccumulator.declareServer,
+        }),
+      );
+      return;
+    }
     if (msg.type === "path_grant_request") {
       piGateway.sendToSession(sessionId, handlePathGrantRequest(sessionId, msg, { registry: agentConfirmRegistry }));
       return;
@@ -1133,6 +1334,27 @@ export function wireEvents(deps: EventWiringDeps): void {
     }
     if (msg.type === "vault_report") {
       deps.vaultDelivery?.handleReport(sessionId, msg);
+      return;
+    }
+
+    // Sudo credential prompt: explicit branches for a dedicated in-memory road.
+    // Never the event store, `QuestionStore` or `prompt_*` replay; keyed by the
+    // gateway's socket key, never by a `sessionId` the frame claims. A relay-less
+    // wiring refuses the request so the helper exits 1 at once.
+    // See change: add-sudo-credential-prompt (D6, D9).
+    if (msg.type === "sudo_credential_request") {
+      if (deps.sudoCredential) deps.sudoCredential.handleRequest(sessionId, msg);
+      else if (typeof msg.callId === "string") {
+        piGateway.sendToSession(sessionId, { type: "sudo_credential_cancel", sessionId, callId: msg.callId, reason: "unanswerable" });
+      }
+      return;
+    }
+    if (msg.type === "sudo_credential_cache") {
+      deps.sudoCredential?.handleCache(sessionId, msg);
+      return;
+    }
+    if (msg.type === "sudo_credential_dismiss") {
+      deps.sudoCredential?.handleDismiss(sessionId, msg);
       return;
     }
 
@@ -1157,6 +1379,10 @@ export function wireEvents(deps: EventWiringDeps): void {
     }
 
     if (msg.type === "event_forward") {
+      // An event of a manifest-owned type must carry the owning pluginId (the
+      // bridge registry stamps it); a mis-stamped one is dropped and counted.
+      // See change: move-subagents-to-plugin (D1).
+      if (!pluginOwnership.acceptForward(msg.event.eventType, msg.pluginId)) return;
       // A marked event after the replay exited (early idle/cap, slow link)
       // re-enters replay mode so the next exit flushes it; it is replayed
       // whatever the timers say. See change: fix-large-session-resume-replay (D1).
@@ -1187,9 +1413,12 @@ export function wireEvents(deps: EventWiringDeps): void {
       // don't insert replayed events again (would cause exponential duplication)
       if (replayed && replayController.isSkipped(sessionId)) {
         // Still process status updates so session state stays accurate
-        const updates = extractSessionUpdates(msg.event);
+        const updates = extractSessionUpdates(msg.event, false, msg.replay === true);
         if (updates) {
           sessionManager.update(sessionId, updates as Partial<DashboardSession>);
+          // A live model_select inside the skip window still re-resolves the window;
+          // the replay-exit broadcast publishes it. See change: authoritative-context-window.
+          if (updates.model !== undefined) reconcileSessionWindow(sessionId);
         }
         // Skip insert + broadcast — events are already in store
         // Still need to continue to the rest of the handler for openspec/stats
@@ -1287,13 +1516,18 @@ export function wireEvents(deps: EventWiringDeps): void {
       const hasPendingPrompt =
         !replayed &&
         browserGateway.hasPendingPromptOtherThan(sessionId, FILE_ACCESS_KINDS);
-      const updates = extractSessionUpdates(msg.event, hasPendingPrompt);
+      // The replay window can also contain live model selections. Only the
+      // bridge's explicit marker makes a selection historical.
+      const updates = extractSessionUpdates(msg.event, hasPendingPrompt, msg.replay === true);
       if (updates) {
         sessionManager.update(sessionId, updates as Partial<DashboardSession>);
+        // A model_select changes the window's model binding: re-resolve and publish it
+        // with the same broadcast. See change: authoritative-context-window.
+        const windowFields = updates.model !== undefined ? reconcileSessionWindow(sessionId).fields : {};
         // During replay, accumulate in sessionManager but don't broadcast
         // to avoid rapid status flickers on the session card
         if (!replayed) {
-          browserGateway.broadcastSessionUpdated(sessionId, updates);
+          browserGateway.broadcastSessionUpdated(sessionId, { ...updates, ...windowFields });
         }
       }
 
@@ -1372,6 +1606,9 @@ export function wireEvents(deps: EventWiringDeps): void {
       if (!replayed) {
         const lifecycleTs = captureLifecycleTimestamp(msg.event.eventType, Date.now());
         if (lifecycleTs) sessionManager.update(sessionId, lifecycleTs);
+        // Reload busy rule: settling + last settle (bridge clock) from LIVE
+        // events only. See change: fix-reload-during-run (D2).
+        noteLiveLifecycle(sessionId, msg.event.eventType, msg.event.timestamp ?? Date.now());
         // A turn started: the session is alive, so a pending idle-alive archive
         // intent must be discarded (spec: turn start clears the intent).
         // See change: archive-sessions-lazy-load.
@@ -1560,6 +1797,10 @@ export function wireEvents(deps: EventWiringDeps): void {
     //
     // See change: fix-stuck-streaming-status-latch.
     if (msg.type === "session_heartbeat") {
+      // Reload liveness (settling / backgroundWork / sampledAt) is recorded
+      // OUTSIDE the replay guard: it is the bridge's current truth, not history.
+      // See change: fix-reload-during-run (D2/D3).
+      noteHeartbeat(sessionId, msg);
       // `typeof === "boolean"`, not `!== undefined`: this arrives off a socket,
       // so a `null` would falsely settle a streaming session and a truthy
       // `"false"` string would falsely set an idle one to `streaming`. Anything
@@ -1613,7 +1854,16 @@ export function wireEvents(deps: EventWiringDeps): void {
     }
 
     if (msg.type === "session_register") {
-      if (!msg.provisional) deps.onBridgeRegister?.(sessionId, msg.extensionIdentity);
+      // A live bridge again: ends the disconnected window. Does NOT clear a
+      // settling run (reconnect during retry backoff). See change: fix-reload-during-run (D2/D4).
+      noteBridgeConnected(sessionId);
+      if (!msg.provisional) deps.onBridgeRegister?.(sessionId, msg.extensionIdentity, msg.sessionFile);
+      // A bridge back within the grace cancels the side-thread interruption; its
+      // follow-up `btw_state` resynchronizes. See change: add-btw-side-thread (D8).
+      if (!msg.provisional) browserGateway.btwRelay.onBridgeBack(sessionId);
+      // Release the bridge's held plugin declarations: manifest ownership table.
+      // See change: move-subagents-to-plugin (D1).
+      piGateway.sendToSession(sessionId, pluginOwnership.table());
       // Reset the once-per-activation liveness guard on every (re)register so
       // a resumed session re-stamps `{ live:true, liveEpoch }` on its next
       // activity event. Without this, a session manually closed (sidecar
@@ -1666,6 +1916,14 @@ export function wireEvents(deps: EventWiringDeps): void {
       // both defeat the auto-hide heuristic and wipe a manual hide on reattach.
       // See change: auto-hide-headless-worker-sessions.
       sessionManager.update(sessionId, { dataUnavailable: false });
+
+      // The register carries the model (and, from a new bridge, its real window): reconcile
+      // the window against it, whoever wrote `model` first. Provisional registers carry no model.
+      // See change: authoritative-context-window.
+      if (!msg.provisional && msg.model) {
+        const { fields, changed } = reconcileSessionWindow(sessionId, msg.contextWindow);
+        if (changed) browserGateway.broadcastSessionUpdated(sessionId, fields);
+      }
 
       // Apply + persist the tri-state git-repo signal carried on register.
       // Register is the authority (arrival-independent, no git_info_update
@@ -1731,21 +1989,18 @@ export function wireEvents(deps: EventWiringDeps): void {
       // `spawn-correlation-token`. cwd-FIFO is the legacy fallback for old
       // bridges that send neither token nor pid (and is logged so we can see
       // when it actually triggers).
-      let linked = false;
-      if (msg.spawnToken) {
-        linked = browserGateway.headlessPidRegistry.linkByToken(msg.spawnToken, sessionId, msg.pid);
-      }
-      if (!linked && msg.pid !== undefined) {
-        linked = browserGateway.headlessPidRegistry.linkByPid(sessionId, msg.pid);
-      }
-      if (!linked) {
-        if (msg.spawnToken || msg.pid !== undefined) {
-          console.error(
-            `[event-wiring] cwd-FIFO fallback for session ${sessionId} — token=${msg.spawnToken ?? ""} pid=${msg.pid ?? ""} cwd=${msg.cwd}`,
-          );
-        }
-        browserGateway.headlessPidRegistry.linkSession(sessionId, msg.cwd);
-      }
+      // Tiers 2–3 are gated by the register's pid target, resolved WITHOUT
+      // own-entry evidence (never circular). See change: scope-pids-to-namespace.
+      const registered = sessionManager.get(sessionId) ?? {
+        pid: msg.pid,
+        cwd: msg.cwd,
+        pidNamespace: sanitizePidNamespace(msg.pidNamespace),
+      };
+      linkRegisterToSpawn(
+        browserGateway.headlessPidRegistry,
+        { sessionId, spawnToken: msg.spawnToken, pid: msg.pid, cwd: msg.cwd },
+        msg.pid !== undefined ? resolvePidTarget(registered, getServerPidContext()) : undefined,
+      );
 
       // A provisional id is not the user's chosen real session. Leave BOTH
       // token bindings pending without extending their TTL or changing other plugins.
@@ -1986,7 +2241,7 @@ export function wireEvents(deps: EventWiringDeps): void {
             prompt = pendingInitialPromptRegistry.consume(msg.cwd);
           }
           if (prompt) {
-            piGateway.sendToSession(sessionId, { type: "send_prompt", sessionId, text: prompt });
+            sendPromptExplainingBtwRefusal(sessionId, { type: "send_prompt", sessionId, text: prompt });
           }
         }
       };
@@ -2108,25 +2363,10 @@ export function wireEvents(deps: EventWiringDeps): void {
       );
       if (isNewCwd) {
         directoryService.onDirectoryAdded(msg.cwd).then(({ sessions, openspecData }) => {
-          for (const hist of sessions) {
-            if (!sessionManager.get(hist.id)) {
-              sessionManager.register({
-                id: hist.id,
-                cwd: hist.cwd,
-                name: hist.name,
-                source: "tui",
-                sessionFile: hist.sessionFile,
-                sessionDir: hist.sessionDir,
-                firstMessage: hist.firstMessage,
-                startedAt: hist.startedAt,
-              });
-              // Not a witnessed ending — these are history records seeded into
-              // the map. See change: fix-ended-session-missing-endedat.
-              sessionManager.unregister(hist.id, { witnessed: false });
-              sessionManager.update(hist.id, { hidden: true });
-              const s = sessionManager.get(hist.id);
-              if (s) browserGateway.broadcastSessionAdded(s);
-            }
+          // Shared guard + `restore()` seed: never resurrects an archived id,
+          // never writes a sidecar. See change: fix-discovery-resurrects-archived.
+          for (const s of seedDiscoveredHistory(sessions, { sessionManager, sessionArchive })) {
+            browserGateway.broadcastSessionAdded(s);
           }
           browserGateway.broadcastToAll({
             type: "openspec_update",
@@ -2138,7 +2378,7 @@ export function wireEvents(deps: EventWiringDeps): void {
 
       const pendingResume = browserGateway.pendingResumeRegistry.consume(msg.cwd);
       if (pendingResume) {
-        piGateway.sendToSession(sessionId, {
+        sendPromptExplainingBtwRefusal(sessionId, {
           type: "send_prompt",
           sessionId,
           text: pendingResume.text,
@@ -2295,30 +2535,9 @@ export function wireEvents(deps: EventWiringDeps): void {
       });
     }
 
-    if (msg.type === "flows_list") {
-      browserGateway.sendToSubscribers(sessionId, {
-        type: "flows_list",
-        sessionId,
-        flows: msg.flows,
-      });
-
-      // Tell other connected sessions in the same cwd to rediscover flows
-      // (debounced to avoid infinite loop: A→refresh B→B sends flows→refresh A→...)
-      if (!recentFlowsRefresh.has(sessionId)) {
-        recentFlowsRefresh.add(sessionId);
-        setTimeout(() => recentFlowsRefresh.delete(sessionId), 5_000);
-        const session = sessionManager.get(sessionId);
-        if (session) {
-          for (const sid of piGateway.getConnectedSessionIds()) {
-            if (sid === sessionId || recentFlowsRefresh.has(sid)) continue;
-            const other = sessionManager.get(sid);
-            if (other && other.cwd === session.cwd) {
-              piGateway.sendToSession(sid, { type: "request_flows_refresh", sessionId: sid });
-            }
-          }
-        }
-      }
-    }
+    // An older bridge's legacy flow-list message falls through unhandled: the
+    // flow list is plugin-owned (flows plugin catalog event). See change:
+    // flows-dock-chip-and-panel-actions (D8).
 
     if (msg.type === "git_info_update") {
       // Compose live worktree state from bridge + server-cached base ref
@@ -2442,6 +2661,9 @@ export function wireEvents(deps: EventWiringDeps): void {
     }
 
     if (msg.type === "models_list") {
+      // Kept per connection: the models a session-reported (folder) provider lists.
+      // See change: package-registered-provider-loading (D6).
+      setModelsForSession(sessionId, msg.models);
       // Broadcast to all browsers (not just subscribers) so model selector
       // is available even before the user opens the session
       browserGateway.broadcastToAll({
@@ -2473,22 +2695,12 @@ export function wireEvents(deps: EventWiringDeps): void {
       // See changes: replace-hardcoded-provider-lists,
       //              fix-providers-list-spurious-models-refreshed,
       //              simplify-model-selection-channels.
-      setCatalogueForSession(sessionId, msg.providers);
-    }
-
-    if (msg.type === "roles_list") {
-      browserGateway.broadcastToAll({
-        type: "roles_list",
-        sessionId,
-        roles: (msg as any).roles,
-        presets: (msg as any).presets,
-        activePreset: (msg as any).activePreset,
-        // Forward the built-in role-name set so the Roles panel can render the
-        // Built-in/Custom split + "＋ Add custom role". Dropping it here (the
-        // original defect) collapsed the panel to its flat back-compat render.
-        // See change: fix-builtin-role-names-relay.
-        builtinRoleNames: (msg as any).builtinRoleNames,
-      } as any);
+      // Per connection, with the session's folder (origin `session` providers).
+      // See change: package-registered-provider-loading (D6).
+      setCatalogueForSession(sessionId, msg.providers, {
+        cwd: sessionManager.get(sessionId)?.cwd,
+        connected: piGateway.getConnectedSessionIds(),
+      });
     }
 
     if (msg.type === "model_update") {
@@ -2499,7 +2711,11 @@ export function wireEvents(deps: EventWiringDeps): void {
         modelUpdates.thinkingLevel = msg.thinkingLevel;
       }
       sessionManager.update(sessionId, modelUpdates);
-      browserGateway.broadcastSessionUpdated(sessionId, modelUpdates);
+      // `model` is bound to the window: re-resolve it (the bridge value wins, else the
+      // registry, else the heuristic) and publish it in the same broadcast.
+      // See change: authoritative-context-window.
+      const { fields: windowFields } = reconcileSessionWindow(sessionId, msg.contextWindow);
+      browserGateway.broadcastSessionUpdated(sessionId, { ...modelUpdates, ...windowFields });
     }
 
     // Legacy extension_ui_request/dismiss removed — replaced by PromptBus protocol.
@@ -2803,8 +3019,16 @@ export function wireEvents(deps: EventWiringDeps): void {
     }
 
     if (msg.type === "spawn_new_session") {
-      const spawnStrategy = loadConfig().spawnStrategy;
-      spawnPiSession(msg.cwd, { strategy: spawnStrategy }).then((result) => {
+      const bridgeConfig = loadConfig();
+      const spawnStrategy = bridgeConfig.spawnStrategy;
+      // Inherit the requesting session's model/thinking through the shared
+      // resolver. No reply channel, so a drop is log-only (the resolver warns).
+      // See change: add-spawn-model-choice (D2, D5).
+      const { choice: bridgeChoice } = resolveSpawnChoice(
+        { model: msg.model, thinkingLevel: msg.thinkingLevel },
+        { defaultModel: bridgeConfig.defaultModel || undefined },
+      );
+      spawnPiSession(msg.cwd, { strategy: spawnStrategy, ...choiceToSpawnOptions(bridgeChoice) }).then((result) => {
         // Bridge-initiated spawn is a spawn entry point too: without the arm, a
         // duplicate refused for contention here is never reclaimed.
         // See change: fix-duplicate-bridge-registration (D0/D2).
@@ -2828,11 +3052,15 @@ export function wireEvents(deps: EventWiringDeps): void {
     }
 
     if (msg.type === "sessions_list") {
-      for (const piSession of msg.sessions) {
+      // Origin binding (D1): a history record is bound to the REPORTING socket's origin.
+      // Without `conn` (a hop that dropped it) nothing is seeded or rewritten.
+      for (const piSession of conn ? msg.sessions : []) {
         const existing = sessionManager.get(piSession.id);
         if (!existing) {
           sessionManager.register({
             id: piSession.id,
+            // Hub-local stays undefined; a remote reporter's origin is recorded.
+            originDeviceId: conn?.originDeviceId,
             cwd: piSession.cwd,
             name: piSession.name,
             source: "unknown",
@@ -2843,7 +3071,8 @@ export function wireEvents(deps: EventWiringDeps): void {
           // Historical sessions pi reported; their endings were never observed.
           // See change: fix-ended-session-missing-endedat.
           sessionManager.unregister(piSession.id, { witnessed: false });
-        } else if (existing.sessionFile !== piSession.path) {
+        } else if (existing.sessionFile !== piSession.path && existing.originDeviceId === conn?.originDeviceId) {
+          // Rewritten only by a reporter of the SAME origin as the record.
           sessionManager.update(piSession.id, {
             sessionFile: piSession.path,
             sessionDir: piSession.cwd,
@@ -2861,7 +3090,7 @@ export function wireEvents(deps: EventWiringDeps): void {
     // Forward process list from bridge to subscribed browsers, enriched with
     // per-entry classification. See change: classify-process-list-entries.
     if (msg.type === "process_list") {
-      const pidIndex = buildPidIndex(sessionManager.listActive());
+      const pidIndex = buildPidIndex(sessionManager.listActive(), getServerPidContext());
       const enriched = classifyProcesses(msg.processes, pidIndex);
       // Store enriched entries so late subscribers replay with classification.
       sessionManager.update(sessionId, { processes: enriched });
@@ -2917,7 +3146,7 @@ export function wireEvents(deps: EventWiringDeps): void {
   // Ordering trade-off (D3): events ingested during a first-sight round trip
   // take lower store sequences — bounded at once per distinct customType per
   // process (~a dozen types), and only near a server's first sight of each.
-  piGateway.onEvent = (sessionId, msg) => {
+  piGateway.onEvent = (sessionId, msg, conn) => {
     if (
       customEventGroupResolver &&
       msg.type === "event_forward" &&
@@ -2934,13 +3163,13 @@ export function wireEvents(deps: EventWiringDeps): void {
         // Exactly once, and OUTSIDE the try: the ingest tail is not
         // re-entrant — a throw after insertEvent must never re-run the
         // insert on the same (half-handled) event.
-        coreGatewayEventHandler(sessionId, msg);
+        coreGatewayEventHandler(sessionId, msg, conn);
       };
       void annotateAndIngest().catch((err) => {
         console.error(`[custom-event-groups] ingest failed for session ${sessionId}:`, err);
       });
       return;
     }
-    coreGatewayEventHandler(sessionId, msg);
+    coreGatewayEventHandler(sessionId, msg, conn);
   };
 }

@@ -1,7 +1,11 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { DashboardEvent } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import { describe, expect, it } from "vitest";
-import { addInteractiveRequest, applyPromptReceived, applyPromptTimeout, type ChatMessage, carryInteractiveRequests, carryPendingPrompt, createInitialState, deriveBannerState, dismissInteractiveRequest, extractAgentEndError, findLastUserPrompt, isCleanAgentEnd, type PendingPrompt, reduceEvent, resolveInteractiveRequest, retailPendingInteractiveRows, type SessionState, toDisplayString } from "../chat/event-reducer.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { addInteractiveRequest, applyPromptReceived, applyPromptTimeout, type ChatMessage, carryInteractiveRequests, carryPendingPrompt, createInitialState, deriveBannerState, dismissInteractiveRequest, extractAgentEndError, findLastUserPrompt, isCleanAgentEnd, type PendingPrompt, reduceEvent, regroupOwnedEvents, resolveInteractiveRequest, retailPendingInteractiveRows, type SessionState, toDisplayString } from "../chat/event-reducer.js";
 import { derivePendingFreeFloating } from "../chat/pending-free-floating.js";
+import { setEventTypeOwners } from "../plugins/event-type-owners.js";
 
 function applyEvents(events: DashboardEvent[]): SessionState {
   return events.reduce((s, e) => reduceEvent(s, e), createInitialState());
@@ -1097,6 +1101,19 @@ describe("pendingPrompt", () => {
     expect(state.pendingPrompt).toBeUndefined();
   });
 
+  // #F4 — a REST steer's hand-off ack (`prompt_received{fresh:false,promptId}`)
+  // can land while a browser idle-send bubble is still `sending`: the bubble is
+  // dropped (accepted, transient); settled bubbles are untouched.
+  // See change: add-rest-prompt-delivery-mode.
+  it("hand-off ack drops a sending bubble (accepted transient) but never a settled one", () => {
+    const sending: SessionState = { ...createInitialState(), pendingPrompt: { status: "sending", text: "idle send" } };
+    expect(applyPromptReceived(sending, false).pendingPrompt).toBeUndefined();
+    for (const status of ["sent", "failed"] as const) {
+      const settled: SessionState = { ...createInitialState(), pendingPrompt: { status, text: "done" } };
+      expect(applyPromptReceived(settled, false)).toBe(settled);
+    }
+  });
+
   it("should store delivery field on pendingPrompt", () => {
     const pending: PendingPrompt = { status: "sending", text: "Focus", delivery: "steer" };
     let state = createInitialState();
@@ -1650,899 +1667,6 @@ describe("command_feedback events", () => {
       ]);
       // turn_end is handled but doesn't produce a message
       expect(state.messages.filter(m => m.role === "rawEvent")).toHaveLength(0);
-    });
-  });
-
-  describe("Agent tool calls", () => {
-    it("should track Agent tool_execution_start with subagent args", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            args: { prompt: "Explore the codebase", subagent_type: "Explore", description: "Codebase exploration" },
-          },
-        },
-      ]);
-
-      expect(state.messages).toHaveLength(1);
-      expect(state.messages[0].toolName).toBe("Agent");
-      expect(state.messages[0].toolCallId).toBe("agent-1");
-      expect(state.messages[0].toolStatus).toBe("running");
-      expect(state.messages[0].args).toEqual({
-        prompt: "Explore the codebase",
-        subagent_type: "Explore",
-        description: "Codebase exploration",
-      });
-      expect(state.currentTool).toBe("Agent");
-    });
-
-    it("should update Agent tool with structured partialResult (details + content)", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "agent-1", toolName: "Agent", args: { prompt: "Fix it" } },
-        },
-        {
-          eventType: "tool_execution_update",
-          timestamp: 2000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            partialResult: {
-              content: [{ type: "text", text: "Investigating files..." }],
-              details: { displayName: "Explore", status: "running", toolUses: 2, durationMs: 1000 },
-            },
-          },
-        },
-      ]);
-
-      expect(state.messages).toHaveLength(1);
-      expect(state.messages[0].result).toBe("Investigating files...");
-      expect(state.messages[0].toolDetails).toEqual({
-        displayName: "Explore",
-        status: "running",
-        toolUses: 2,
-        durationMs: 1000,
-      });
-    });
-
-    // A running Agent's partial `details` ride the DURABLE message channel and
-    // carry the full snapshot (agentId + entries[]). The inspector map must be
-    // hydrated live from this channel — not only at tool_execution_end — so
-    // expand/popout does not show "Subagent not found" for the whole run when
-    // the ephemeral subagent_* event_forward frames are lost under
-    // back-pressure. See change: fix-subagent-live-detail-durable-hydration.
-    it("hydrates the subagents map live from a running Agent partialResult (agentId + entries)", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "agent-1", toolName: "Agent", args: { prompt: "Review" } },
-        },
-        {
-          eventType: "tool_execution_update",
-          timestamp: 2000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            partialResult: {
-              content: [{ type: "text", text: "Working..." }],
-              details: {
-                agentId: "a4-agent-id",
-                agentSessionId: "v7-runner-id",
-                subagentType: "Explore",
-                displayName: "Explore",
-                description: "Cross-model review",
-                status: "running",
-                entries: [{ kind: "text", text: "first step", ts: 1500 }],
-              },
-            },
-          },
-        },
-      ]);
-
-      const byAgentId = state.subagents.get("a4-agent-id");
-      expect(byAgentId).toBeDefined();
-      expect(byAgentId?.status).toBe("running");
-      expect(byAgentId?.entries).toHaveLength(1);
-      // Dual-indexed: a v7 runner-id deep-link resolves the SAME state.
-      expect(state.subagents.get("v7-runner-id")).toBe(byAgentId);
-    });
-
-    // A late/reordered running partial must not regress a terminal state that a
-    // completion (or ephemeral subagent_completed) already recorded.
-    it("does not regress a completed subagent to running on a late partial", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "agent-1", toolName: "Agent", args: { prompt: "Review" } },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 3000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            result: "Done",
-            isError: false,
-            details: { agentId: "a4-agent-id", subagentType: "Explore", status: "completed" },
-          },
-        },
-        {
-          eventType: "tool_execution_update",
-          timestamp: 4000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            partialResult: {
-              content: [{ type: "text", text: "stale" }],
-              details: { agentId: "a4-agent-id", subagentType: "Explore", status: "running" },
-            },
-          },
-        },
-      ]);
-
-      expect(state.subagents.get("a4-agent-id")?.status).toBe("completed");
-    });
-
-    it("should complete Agent tool with duration", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "agent-1", toolName: "Agent", args: { prompt: "Plan changes" } },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 5000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            result: "Done: 3 files analyzed",
-            isError: false,
-          },
-        },
-      ]);
-
-      expect(state.messages).toHaveLength(1);
-      expect(state.messages[0].toolStatus).toBe("complete");
-      expect(state.messages[0].result).toBe("Done: 3 files analyzed");
-      expect(state.messages[0].duration).toBe(4000);
-      expect(state.currentTool).toBeUndefined();
-    });
-
-    it("should update toolDetails.status to completed when tool_execution_end has no details (live events)", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "agent-1", toolName: "Agent", args: { prompt: "Explore" } },
-        },
-        {
-          eventType: "tool_execution_update",
-          timestamp: 2000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            partialResult: {
-              content: [{ type: "text", text: "Working..." }],
-              details: { displayName: "Explore", status: "running", toolUses: 1, durationMs: 1000 },
-            },
-          },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 5000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            result: "Done",
-            isError: false,
-            // No details field — this is what pi core sends for live events
-          },
-        },
-      ]);
-
-      expect(state.messages).toHaveLength(1);
-      expect(state.messages[0].toolStatus).toBe("complete");
-      // toolDetails.status should be updated to "completed", not stuck on "running"
-      expect(state.messages[0].toolDetails?.status).toBe("completed");
-    });
-
-    it("should update toolDetails.status to error when tool_execution_end has isError and no details", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "agent-1", toolName: "Agent", args: { prompt: "Explore" } },
-        },
-        {
-          eventType: "tool_execution_update",
-          timestamp: 2000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            partialResult: {
-              content: [{ type: "text", text: "Working..." }],
-              details: { displayName: "Explore", status: "running", toolUses: 1 },
-            },
-          },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 5000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            result: "Error occurred",
-            isError: true,
-          },
-        },
-      ]);
-
-      expect(state.messages[0].toolStatus).toBe("error");
-      expect(state.messages[0].toolDetails?.status).toBe("error");
-    });
-
-    it("should handle Agent tool error", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "agent-1", toolName: "Agent", args: { prompt: "Do something" } },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 3000,
-          data: {
-            toolCallId: "agent-1",
-            toolName: "Agent",
-            result: "Agent failed: timeout",
-            isError: true,
-          },
-        },
-      ]);
-
-      expect(state.messages).toHaveLength(1);
-      expect(state.messages[0].toolStatus).toBe("error");
-      expect(state.messages[0].result).toBe("Agent failed: timeout");
-    });
-
-    it("should handle multiple sequential Agent calls", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "agent-1", toolName: "Agent", args: { prompt: "Explore" } },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 2000,
-          data: { toolCallId: "agent-1", toolName: "Agent", result: "Done", isError: false },
-        },
-        {
-          eventType: "tool_execution_start",
-          timestamp: 3000,
-          data: { toolCallId: "agent-2", toolName: "Agent", args: { prompt: "Implement" } },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 4000,
-          data: { toolCallId: "agent-2", toolName: "Agent", result: "Implemented", isError: false },
-        },
-      ]);
-
-      const agentMessages = state.messages.filter(m => m.toolName === "Agent");
-      expect(agentMessages).toHaveLength(2);
-      expect(agentMessages[0].toolCallId).toBe("agent-1");
-      expect(agentMessages[1].toolCallId).toBe("agent-2");
-      expect(agentMessages.every(m => m.toolStatus === "complete")).toBe(true);
-    });
-  });
-
-  describe("subagent lifecycle events", () => {
-    it("should track subagent_created", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_created",
-          timestamp: 1000,
-          data: { id: "sub-1", type: "Explore", description: "Search codebase" },
-        },
-      ]);
-
-      expect(state.subagents.size).toBe(1);
-      const sub = state.subagents.get("sub-1")!;
-      expect(sub.id).toBe("sub-1");
-      expect(sub.type).toBe("Explore");
-      expect(sub.description).toBe("Search codebase");
-      expect(sub.status).toBe("created");
-    });
-
-    it("should transition subagent to running on subagent_started", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_created",
-          timestamp: 1000,
-          data: { id: "sub-1", type: "Explore", description: "Search codebase" },
-        },
-        {
-          eventType: "subagent_started",
-          timestamp: 2000,
-          data: { id: "sub-1" },
-        },
-      ]);
-
-      expect(state.subagents.get("sub-1")!.status).toBe("running");
-      // Preserves original fields
-      expect(state.subagents.get("sub-1")!.type).toBe("Explore");
-      expect(state.subagents.get("sub-1")!.description).toBe("Search codebase");
-    });
-
-    it("should handle subagent_started without prior created event", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "sub-1", type: "Plan", description: "Plan architecture" },
-        },
-      ]);
-
-      const sub = state.subagents.get("sub-1")!;
-      expect(sub.status).toBe("running");
-      expect(sub.type).toBe("Plan");
-    });
-
-    it("should mark subagent as completed with result metadata", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_created",
-          timestamp: 1000,
-          data: { id: "sub-1", type: "Explore", description: "Search" },
-        },
-        {
-          eventType: "subagent_started",
-          timestamp: 2000,
-          data: { id: "sub-1" },
-        },
-        {
-          eventType: "subagent_completed",
-          timestamp: 5000,
-          data: {
-            id: "sub-1",
-            result: "Found 5 relevant files",
-            durationMs: 3000,
-            tokens: { input: 1000, output: 500, total: 1500 },
-            toolUses: 4,
-          },
-        },
-      ]);
-
-      const sub = state.subagents.get("sub-1")!;
-      expect(sub.status).toBe("completed");
-      expect(sub.result).toBe("Found 5 relevant files");
-      expect(sub.durationMs).toBe(3000);
-      expect(sub.tokens).toEqual({ input: 1000, output: 500, total: 1500 });
-      expect(sub.toolUses).toBe(4);
-    });
-
-    it("should mark subagent as failed with error", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_created",
-          timestamp: 1000,
-          data: { id: "sub-1", type: "general-purpose", description: "Fix bug" },
-        },
-        {
-          eventType: "subagent_started",
-          timestamp: 2000,
-          data: { id: "sub-1" },
-        },
-        {
-          eventType: "subagent_failed",
-          timestamp: 4000,
-          data: {
-            id: "sub-1",
-            error: "Max turns exceeded",
-            durationMs: 2000,
-          },
-        },
-      ]);
-
-      const sub = state.subagents.get("sub-1")!;
-      expect(sub.status).toBe("failed");
-      expect(sub.error).toBe("Max turns exceeded");
-      expect(sub.durationMs).toBe(2000);
-    });
-
-    it("should track multiple concurrent subagents", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_created",
-          timestamp: 1000,
-          data: { id: "sub-1", type: "Explore", description: "Search files" },
-        },
-        {
-          eventType: "subagent_created",
-          timestamp: 1000,
-          data: { id: "sub-2", type: "Plan", description: "Plan changes" },
-        },
-        {
-          eventType: "subagent_started",
-          timestamp: 1500,
-          data: { id: "sub-1" },
-        },
-        {
-          eventType: "subagent_started",
-          timestamp: 1500,
-          data: { id: "sub-2" },
-        },
-        {
-          eventType: "subagent_completed",
-          timestamp: 3000,
-          data: { id: "sub-1", result: "Done exploring", durationMs: 1500 },
-        },
-        {
-          eventType: "subagent_failed",
-          timestamp: 4000,
-          data: { id: "sub-2", error: "Timeout", durationMs: 2500 },
-        },
-      ]);
-
-      expect(state.subagents.size).toBe(2);
-      expect(state.subagents.get("sub-1")!.status).toBe("completed");
-      expect(state.subagents.get("sub-2")!.status).toBe("failed");
-    });
-
-    it("should default type and description when missing", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_created",
-          timestamp: 1000,
-          data: { id: "sub-1" },
-        },
-      ]);
-
-      const sub = state.subagents.get("sub-1")!;
-      expect(sub.type).toBe("unknown");
-      expect(sub.description).toBe("");
-    });
-
-    // --- Phase-1 forward-compat fields (add-subagent-inspector) ---
-
-    it("subagent_started without `entries` leaves field undefined", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "sub-1", type: "Explore", description: "" },
-        },
-      ]);
-      const sub = state.subagents.get("sub-1")!;
-      expect(sub.entries).toBeUndefined();
-      expect(sub.activity).toBeUndefined();
-    });
-
-    it("subagent_started with `details.entries` stores the array", () => {
-      const entries = [
-        { kind: "tool" as const, toolName: "Read", input: { path: "/x" }, output: "...", ts: 1 },
-        { kind: "text" as const, text: "Done.", ts: 2 },
-      ];
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: {
-            id: "sub-1",
-            type: "Explore",
-            description: "",
-            details: { entries, activity: "reading /x", displayName: "my-agent" },
-          },
-        },
-      ]);
-      const sub = state.subagents.get("sub-1")!;
-      expect(sub.entries).toEqual(entries);
-      expect(sub.activity).toBe("reading /x");
-      expect(sub.displayName).toBe("my-agent");
-    });
-
-    it("consecutive subagent_started events REPLACE entries (cumulative semantic)", () => {
-      const first = [{ kind: "tool" as const, toolName: "Read", input: {}, ts: 1 }];
-      const second = [
-        { kind: "tool" as const, toolName: "Read", input: {}, ts: 1 },
-        { kind: "tool" as const, toolName: "Bash", input: {}, ts: 2 },
-        { kind: "text" as const, text: "hi", ts: 3 },
-      ];
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "s", type: "x", description: "", details: { entries: first } },
-        },
-        {
-          eventType: "subagent_started",
-          timestamp: 2000,
-          data: { id: "s", type: "x", description: "", details: { entries: second } },
-        },
-      ]);
-      const sub = state.subagents.get("s")!;
-      expect(sub.entries).toEqual(second);
-      expect(sub.entries!.length).toBe(3);
-    });
-
-    it("records `startedAt` from event.timestamp on subagent_started", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1234,
-          data: { id: "s", type: "x", description: "" },
-        },
-      ]);
-      expect(state.subagents.get("s")!.startedAt).toBe(1234);
-    });
-
-    // --- D3: empty-array overwrite guard (fix-subagent-live-detail-reliability) ---
-
-    it("empty-array frame does NOT clobber a populated timeline", () => {
-      const three = [
-        { kind: "tool" as const, toolName: "Read", input: {}, ts: 1 },
-        { kind: "tool" as const, toolName: "Bash", input: {}, ts: 2 },
-        { kind: "text" as const, text: "hi", ts: 3 },
-      ];
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "s", type: "x", description: "", details: { entries: three } },
-        },
-        {
-          eventType: "subagent_started",
-          timestamp: 2000,
-          data: { id: "s", type: "x", description: "", details: { entries: [] } },
-        },
-      ]);
-      const sub = state.subagents.get("s")!;
-      expect(sub.entries).toEqual(three);
-      expect(sub.entries!.length).toBe(3);
-    });
-
-    it("non-empty frame replaces the timeline wholesale", () => {
-      const three = [
-        { kind: "tool" as const, toolName: "Read", input: {}, ts: 1 },
-        { kind: "tool" as const, toolName: "Bash", input: {}, ts: 2 },
-        { kind: "text" as const, text: "hi", ts: 3 },
-      ];
-      const five = [
-        ...three,
-        { kind: "tool" as const, toolName: "Grep", input: {}, ts: 4 },
-        { kind: "text" as const, text: "done", ts: 5 },
-      ];
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "s", type: "x", description: "", details: { entries: three } },
-        },
-        {
-          eventType: "subagent_started",
-          timestamp: 2000,
-          data: { id: "s", type: "x", description: "", details: { entries: five } },
-        },
-      ]);
-      const sub = state.subagents.get("s")!;
-      expect(sub.entries).toEqual(five);
-      expect(sub.entries!.length).toBe(5);
-    });
-  });
-
-  // §12: tool_execution_end backfills the subagents map for replayed/refreshed
-  // sessions. The producer persists full AgentDetails inside ToolResultMessage.
-  // details; state-replay.ts threads that into a tool_execution_end event;
-  // this branch in the reducer writes the subagent state back into the map.
-  describe("§12 tool_execution_end subagent backfill", () => {
-    it("replayed completed Agent run populates the subagents map", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "tc1", toolName: "Agent", args: { prompt: "do work" } },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 5000,
-          data: {
-            toolCallId: "tc1",
-            toolName: "Agent",
-            isError: false,
-            result: "Done.",
-            details: {
-              agentId: "sub_abc",
-              displayName: "explorer",
-              entries: [{ kind: "text", text: "hi", ts: 1 }],
-              durationMs: 4200,
-              tokensUsage: { input: 500, output: 200, total: 700 },
-              toolUses: 7,
-              agentMdPath: "/home/u/.pi/agent/agents/Explore.md",
-            },
-          },
-        },
-      ]);
-
-      const sub = state.subagents.get("sub_abc");
-      expect(sub).toBeDefined();
-      expect(sub!.status).toBe("completed");
-      expect(sub!.result).toBe("Done.");
-      expect(sub!.entries).toEqual([{ kind: "text", text: "hi", ts: 1 }]);
-      expect(sub!.durationMs).toBe(4200);
-      expect(sub!.tokens).toEqual({ input: 500, output: 200, total: 700 });
-      expect(sub!.toolUses).toBe(7);
-      expect(sub!.displayName).toBe("explorer");
-      expect(sub!.agentMdPath).toBe("/home/u/.pi/agent/agents/Explore.md");
-    });
-
-    it("replayed failed Agent run populates with status=failed and error from data.result", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "tc1", toolName: "Agent", args: {} },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 2000,
-          data: {
-            toolCallId: "tc1",
-            toolName: "Agent",
-            isError: true,
-            result: "aborted by user",
-            details: { agentId: "sub_xyz" },
-          },
-        },
-      ]);
-      const sub = state.subagents.get("sub_xyz");
-      expect(sub).toBeDefined();
-      expect(sub!.status).toBe("failed");
-      expect(sub!.error).toBe("aborted by user");
-    });
-
-    it("backfill merges with prior live state without overwriting non-undefined fields", () => {
-      // Live subagent_started arrives first with displayName "liveName"
-      // Then a tool_execution_end backfill arrives with displayName undefined.
-      // The merged state should keep "liveName".
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "sub_abc", type: "general", description: "d", details: { displayName: "liveName" } },
-        },
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1500,
-          data: { toolCallId: "tc1", toolName: "Agent", args: {} },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 2000,
-          data: {
-            toolCallId: "tc1",
-            toolName: "Agent",
-            isError: false,
-            result: "ok",
-            // displayName intentionally absent in this details payload
-            details: { agentId: "sub_abc", durationMs: 1234 },
-          },
-        },
-      ]);
-      const sub = state.subagents.get("sub_abc")!;
-      expect(sub.displayName).toBe("liveName"); // not clobbered
-      expect(sub.durationMs).toBe(1234); // updated
-      expect(sub.status).toBe("completed"); // updated by backfill
-    });
-
-    it("backfill is a no-op for non-Agent tools", () => {
-      const before = createInitialState();
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "tc1", toolName: "bash", args: { command: "ls" } },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 2000,
-          data: {
-            toolCallId: "tc1",
-            toolName: "bash",
-            isError: false,
-            result: "file1\nfile2",
-            details: { foo: "bar" },
-          },
-        },
-      ]);
-      expect(state.subagents.size).toBe(before.subagents.size); // unchanged
-    });
-
-    it("backfill is a no-op when details.agentId is missing", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "tc1", toolName: "Agent", args: {} },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 2000,
-          data: {
-            toolCallId: "tc1",
-            toolName: "Agent",
-            isError: false,
-            result: "done",
-            details: { somethingElse: "yes" }, // no agentId
-          },
-        },
-      ]);
-      expect(state.subagents.size).toBe(0);
-    });
-
-    it("existing toolDetails write path remains intact (regression guard)", () => {
-      // The pre-existing tool_execution_end behavior writes data.details to
-      // next.messages[idx].toolDetails. Verify backfill does not break that.
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "tc1", toolName: "Agent", args: { prompt: "p" } },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 2000,
-          data: {
-            toolCallId: "tc1",
-            toolName: "Agent",
-            isError: false,
-            result: "ok",
-            details: { agentId: "sub_abc", displayName: "explorer" },
-          },
-        },
-      ]);
-      const toolMsg = state.messages.find((m) => m.toolCallId === "tc1");
-      expect(toolMsg?.toolDetails).toBeDefined();
-      expect((toolMsg?.toolDetails as Record<string, unknown> | undefined)?.agentId).toBe("sub_abc");
-      expect(state.subagents.get("sub_abc")?.displayName).toBe("explorer");
-    });
-  });
-
-  // Change: resolve-subagent-inspector-by-session-id — dual-index the reduced
-  // SubagentState under both the v4 agentId and the v7 runner agentSessionId so
-  // the inspector resolves a deep-link by either id.
-  describe("agentSessionId dual-index", () => {
-    it("E1: dual-indexes a started frame under both ids (same ref; id stays canonical)", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "A", type: "Explore", description: "d", details: { agentSessionId: "S" } },
-        },
-      ]);
-      const byAgentId = state.subagents.get("A");
-      const bySession = state.subagents.get("S");
-      expect(byAgentId).toBeDefined();
-      expect(bySession).toBe(byAgentId); // SAME reference
-      expect(byAgentId!.id).toBe("A"); // canonical v4 id, even via the v7 key
-      expect(byAgentId!.agentSessionId).toBe("S");
-    });
-
-    it("E1b: a later update via one key is visible via the other (paired ref)", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_created",
-          timestamp: 1000,
-          data: { id: "A", type: "Explore", description: "d", details: { agentSessionId: "S" } },
-        },
-        {
-          eventType: "subagent_completed",
-          timestamp: 2000,
-          data: { id: "A", result: "ok", details: { agentSessionId: "S" } },
-        },
-      ]);
-      expect(state.subagents.get("A")!.status).toBe("completed");
-      expect(state.subagents.get("S")!.status).toBe("completed");
-      expect(state.subagents.get("S")).toBe(state.subagents.get("A"));
-    });
-
-    it("E2: single-key when the frame carries no agentSessionId (no alias)", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "A", type: "Explore", description: "d" },
-        },
-      ]);
-      expect(state.subagents.get("A")).toBeDefined();
-      expect(state.subagents.get("A")!.agentSessionId).toBeUndefined();
-      expect(state.subagents.size).toBe(1); // exactly one key for the run
-    });
-
-    it("E3: backfill dual-indexes a completed Agent run under both ids", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "tc1", toolName: "Agent", args: {} },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 2000,
-          data: {
-            toolCallId: "tc1",
-            toolName: "Agent",
-            isError: false,
-            result: "done",
-            details: { agentId: "A", agentSessionId: "S" },
-          },
-        },
-      ]);
-      const byAgentId = state.subagents.get("A");
-      const bySession = state.subagents.get("S");
-      expect(byAgentId).toBeDefined();
-      expect(bySession).toBe(byAgentId);
-      expect(byAgentId!.id).toBe("A");
-      expect(byAgentId!.agentSessionId).toBe("S");
-    });
-
-    it("E4: backfill single-key when the end details carry no agentSessionId", () => {
-      const state = applyEvents([
-        {
-          eventType: "tool_execution_start",
-          timestamp: 1000,
-          data: { toolCallId: "tc1", toolName: "Agent", args: {} },
-        },
-        {
-          eventType: "tool_execution_end",
-          timestamp: 2000,
-          data: {
-            toolCallId: "tc1",
-            toolName: "Agent",
-            isError: false,
-            result: "done",
-            details: { agentId: "A" },
-          },
-        },
-      ]);
-      expect(state.subagents.get("A")).toBeDefined();
-      expect(state.subagents.size).toBe(1);
-    });
-
-    it("E6: an unknown id (neither agentId nor agentSessionId) resolves to undefined", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "A", type: "Explore", description: "d", details: { agentSessionId: "S" } },
-        },
-      ]);
-      expect(state.subagents.get("unknown-id")).toBeUndefined();
-    });
-
-    it("X1: graceful degrade — no agentSessionId anywhere → reducer creates no alias key", () => {
-      const state = applyEvents([
-        {
-          eventType: "subagent_started",
-          timestamp: 1000,
-          data: { id: "A", type: "Explore", description: "d" },
-        },
-        {
-          eventType: "subagent_completed",
-          timestamp: 2000,
-          data: { id: "A", result: "ok" },
-        },
-      ]);
-      expect(state.subagents.get("A")).toBeDefined();
-      expect(state.subagents.size).toBe(1); // no S alias
     });
   });
 });
@@ -3900,5 +3024,224 @@ describe("carryInteractiveRequests (fix-pending-prompt-lost-on-replay)", () => {
       | undefined;
     expect(rowArgs?.requestId).toBe("p1");
     expect(rowArgs?.status).toBe("resolved");
+  });
+});
+
+// Plugin-owned event groups. See change: decouple-plugins-from-core (test-plan #E17–#E19).
+describe("plugin-owned events in the default branch", () => {
+  const OWNERS = [
+    { ownerId: "flows", displayName: "Flows", eventTypes: ["flow_*"] },
+    { ownerId: "quota", displayName: "Quota", eventTypes: ["quota_tick"] },
+    { ownerId: "subagents", displayName: "Subagents", eventTypes: ["subagent_*"] },
+  ];
+  const ev = (eventType: string, timestamp: number, data: Record<string, unknown> = {}): DashboardEvent => ({
+    eventType,
+    timestamp,
+    data,
+  });
+  const groups = (s: SessionState) => s.messages.filter((m) => m.role === "rawEvent" && m.ownedGroup);
+
+  beforeEach(() => setEventTypeOwners(OWNERS));
+  afterEach(() => setEventTypeOwners([]));
+
+  it("#E17 groups owned types by manifest; unowned and near-miss types keep the raw row", () => {
+    // `subagent_custom` stands in for `subagent_entry`: core still reduces
+    // `subagent_entry` in its own arm until the Phase 3 extraction.
+    const state = applyEvents([
+      ev("flow_step", 1, { i: 1 }),
+      ev("quota_tick", 2),
+      ev("quota_tick2", 3),
+      ev("subagent_custom", 4),
+      ev("subagentx", 5),
+      ev("mystery_evt", 6),
+    ]);
+    const g = groups(state);
+    expect(g.map((m) => [m.toolName, m.ownedGroup?.ownerId])).toEqual([
+      ["flow_step", "flows"],
+      ["quota_tick", "quota"],
+      ["subagent_custom", "subagents"],
+    ]);
+    const plain = state.messages.filter((m) => m.role === "rawEvent" && !m.ownedGroup);
+    expect(plain.map((m) => m.toolName)).toEqual(["quota_tick2", "subagentx", "mystery_evt"]);
+    const src = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../chat/event-reducer.ts"), "utf8");
+    expect(src).not.toContain('"flow_');
+  });
+
+  it("#E18 the count updates in place; the row sits at the type's first event", () => {
+    const A = (n: number) => ev("flow_a", n);
+    const B = (n: number) => ev("flow_b", n);
+    const user = { eventType: "message_start", timestamp: 4, data: { message: { role: "user", content: [{ type: "text", text: "hi" }] } } } as DashboardEvent;
+    let state = applyEvents([A(1), B(2), A(3), user, B(5)]);
+    expect(state.messages.map((m) => m.role)).toEqual(["rawEvent", "rawEvent", "user"]);
+    expect(groups(state).map((m) => [m.toolName, m.ownedGroup?.count])).toEqual([
+      ["flow_a", 2],
+      ["flow_b", 2],
+    ]);
+    const len = state.messages.length;
+    state = reduceEvent(state, A(6));
+    expect(state.messages).toHaveLength(len);
+    expect(groups(state)[0].ownedGroup?.count).toBe(3);
+  });
+
+  it("#E19 payloads are bounded to the last 50 while the count keeps growing", () => {
+    for (const n of [49, 50, 51, 60]) {
+      const state = applyEvents(Array.from({ length: n }, (_, i) => ev("flow_step", i + 1, { i: i + 1 })));
+      const g = groups(state);
+      expect(g).toHaveLength(1);
+      expect(g[0].ownedGroup?.count).toBe(n);
+      expect(g[0].ownedGroup?.payloads).toHaveLength(Math.min(n, 50));
+    }
+    const state = applyEvents(Array.from({ length: 60 }, (_, i) => ev("flow_step", i + 1, { i: i + 1 })));
+    const payloads = groups(state)[0].ownedGroup?.payloads as Array<{ i: number }>;
+    expect(payloads[0].i).toBe(11);
+    expect(payloads[payloads.length - 1].i).toBe(60);
+  });
+
+  it("#P1 10,000 owned events collapse into one bounded group row (memory)", () => {
+    const base = applyEvents([ev("flow_step", 0, { i: 0 })]);
+    const before = base.messages.length;
+    let state = base;
+    for (let i = 1; i < 10_000; i++) state = reduceEvent(state, ev("flow_step", i + 1, { i }));
+    const g = groups(state);
+    expect(g).toHaveLength(1);
+    expect(g[0].ownedGroup?.count).toBe(10_000);
+    expect(g[0].ownedGroup?.payloads).toHaveLength(50);
+    expect(state.messages).toHaveLength(before); // the message array grew by exactly the one group row
+    const empty = applyEvents([]);
+    expect(state.messages.length - empty.messages.length).toBe(1);
+  });
+
+  it("does not mutate the previous state's group row", () => {
+    const s1 = applyEvents([ev("flow_step", 1, { i: 1 })]);
+    const row = groups(s1)[0];
+    reduceEvent(s1, ev("flow_step", 2, { i: 2 }));
+    expect(row.ownedGroup?.count).toBe(1);
+    expect(row.ownedGroup?.payloads).toHaveLength(1);
+  });
+
+  it("with no owners registered every unknown type keeps today's raw row", () => {
+    setEventTypeOwners([]);
+    const state = applyEvents([ev("flow_step", 1, { i: 1 })]);
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0].ownedGroup).toBeUndefined();
+    expect(JSON.parse(state.messages[0].content)).toEqual({ i: 1 });
+  });
+});
+
+describe("regroupOwnedEvents", () => {
+  const raw = (type: string, ts: number): ChatMessage => ({
+    id: `raw-${type}-${ts}`,
+    role: "rawEvent",
+    content: JSON.stringify({ ts }),
+    timestamp: ts,
+    toolName: type,
+  });
+
+  it("replaces raw rows of a newly owned type with one group row at the first row's position", () => {
+    const state = createInitialState();
+    state.messages = [
+      { id: "u", role: "user", content: "hi", timestamp: 0 },
+      raw("quota_tick", 1),
+      { id: "a", role: "assistant", content: "x", timestamp: 2 },
+      raw("quota_tick", 3),
+      raw("other_evt", 4),
+    ];
+    const next = regroupOwnedEvents(state, [{ ownerId: "quota-ui", displayName: "Quota", eventTypes: ["quota_*"] }]);
+    expect(next.messages.map((m) => m.id === "u" || m.id === "a" ? m.role : `${m.role}:${m.toolName}`)).toEqual([
+      "user",
+      "rawEvent:quota_tick",
+      "assistant",
+      "rawEvent:other_evt",
+    ]);
+    const g = next.messages[1];
+    expect(g.ownedGroup).toMatchObject({ ownerId: "quota-ui", count: 2 });
+    expect(g.ownedGroup?.payloads).toEqual([{ ts: 1 }, { ts: 3 }]);
+  });
+
+  it("returns the same state when nothing matches", () => {
+    const state = createInitialState();
+    state.messages = [raw("other_evt", 1)];
+    expect(regroupOwnedEvents(state, [{ ownerId: "x", displayName: "X", eventTypes: ["quota_*"] }])).toBe(state);
+  });
+});
+
+// See change: harden-bridge-inbound-and-discovery (test-plan BF1): a bridge-refused
+// (rate-limited) command settles the optimistic bubble and shows the limit inline.
+describe("BF1: inbound-limit refusal settles the optimistic bubble", () => {
+  for (const command of ["send_prompt", "retry_session", "git_commit_draft"]) {
+    it(`${command}: prompt_received then command_feedback error → no pending bubble, inline error carries the limit`, () => {
+      let state = createInitialState();
+      state = { ...state, pendingPrompt: { status: "sending", text: "hello" } };
+      state = applyPromptReceived(state, false); // bridge ack (fresh:false) arrives first
+      state = reduceEvent(state, {
+        eventType: "command_feedback",
+        timestamp: 2000,
+        data: {
+          command,
+          status: "error",
+          message: `${command} refused: inbound command rate limit reached (burst 30, refill 10/s) — retry shortly`,
+        },
+      });
+      expect(state.pendingPrompt).toBeUndefined(); // no permanent spinner
+      const fb = state.messages.at(-1)!;
+      expect(fb.role).toBe("commandFeedback");
+      expect((fb.args as any).status).toBe("error");
+      expect((fb.args as any).command).toBe(command);
+      expect(fb.content).toContain("burst 30");
+    });
+  }
+
+  it("a still-sending bubble is also settled by the error alone (ack lost)", () => {
+    let state = createInitialState();
+    state = { ...state, pendingPrompt: { status: "sending", text: "x" } };
+    state = reduceEvent(state, {
+      eventType: "command_feedback",
+      timestamp: 1,
+      data: { command: "send_prompt", status: "error", message: "rate limit" },
+    });
+    expect(state.pendingPrompt).toBeUndefined();
+  });
+});
+
+// `/reload` deferred → terminal. See change: fix-reload-during-run (test-plan #F3).
+describe("command_feedback /reload deferred → terminal (F3)", () => {
+  const fb = (status: string, message?: string): DashboardEvent =>
+    ({ eventType: "command_feedback", timestamp: Date.now(), data: { command: "/reload", status, message } }) as unknown as DashboardEvent;
+  const rows = (s: SessionState) => s.messages.filter((m) => (m as any).role === "commandFeedback");
+
+  it("one pending row naming the reason, replaced in place by one completed row", () => {
+    let s = reduceEvent(createInitialState(), fb("deferred", "Reload waits until the session is idle (running flow batch:apply)."));
+    expect(rows(s)).toHaveLength(1);
+    expect((rows(s)[0] as any).args).toEqual({ command: "/reload", status: "deferred" });
+    expect(rows(s)[0].content).toContain("running flow batch:apply");
+
+    s = reduceEvent(s, fb("completed", "Reloaded"));
+    expect(rows(s)).toHaveLength(1);
+    expect((rows(s)[0] as any).args.status).toBe("completed");
+  });
+
+  it("deferred → started → completed walks ONE row (a queued headless respawn)", () => {
+    let s = reduceEvent(createInitialState(), fb("deferred", "waiting"));
+    s = reduceEvent(s, fb("started"));
+    expect(rows(s)).toHaveLength(1);
+    s = reduceEvent(s, fb("completed"));
+    expect(rows(s)).toHaveLength(1);
+    expect((rows(s)[0] as any).args.status).toBe("completed");
+  });
+
+  it("terminal error also replaces the deferred row", () => {
+    let s = reduceEvent(createInitialState(), fb("deferred", "waiting"));
+    s = reduceEvent(s, fb("error", "boom"));
+    expect(rows(s)).toHaveLength(1);
+    expect((rows(s)[0] as any).args.status).toBe("error");
+  });
+
+  it("i18n keys for the deferred row and counts exist in every locale", async () => {
+    const keys = ["chat.commandFeedback.deferred", "piSettings.savedDeferred", "retry.savedDeferred", "providers.radiusMcpDoneDeferred", "addons.reload.doneDeferred"];
+    const dir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "i18n");
+    for (const f of ["i18n-zh-CN.ts", "i18n-hu.ts"]) {
+      const src = readFileSync(resolve(dir, f), "utf8");
+      for (const k of keys) expect(src, `${f} ${k}`).toContain(`"${k}"`);
+    }
   });
 });

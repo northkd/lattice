@@ -108,7 +108,7 @@ export function SplitWorkspace({
   const isFull = mode === "full";
   const isDesktop = orientation === "h";
 
-  if (replaceChat && !isClosed && !keepMounted) {
+  if (replaceChat && !isClosed) {
     // Tablet: the canvas replaces chat — full-width editor, chat pane omitted.
     return (
       <div

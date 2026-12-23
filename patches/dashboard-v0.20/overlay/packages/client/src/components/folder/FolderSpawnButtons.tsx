@@ -29,8 +29,12 @@ interface Props {
    * `isGitRepo && gitWorktreeEnabled && !!onSpawnWorktree`.
    */
   showWorktree: boolean;
-  /** `agent` = configured ACP agent id; absent → pi (today's call, byte-identical). */
-  onSpawnSession: (agent?: string) => void;
+  /**
+   * `agent` = configured ACP agent id; absent → pi. `choice` = the folder's
+   * effective model · thinking for a pi spawn (omitted when empty).
+   * See change: add-spawn-model-choice.
+   */
+  onSpawnSession: (agent?: string, choice?: { model?: string; thinkingLevel?: string }) => void;
   onSpawnWorktree?: () => void;
 }
 

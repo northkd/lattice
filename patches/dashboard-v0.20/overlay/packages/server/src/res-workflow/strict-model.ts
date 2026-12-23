@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { findPackageJSON } from "node:module";
@@ -8,7 +9,6 @@ import { modelInScope } from "@blackbelt-technology/pi-dashboard-shared/enabled-
 import { pkgDirForEntry } from "@blackbelt-technology/pi-dashboard-shared/pi-installs/index.js";
 import { getDefaultRegistry } from "@blackbelt-technology/pi-dashboard-shared/tool-registry/index.js";
 import type { ModelInfo } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import { openVerifiedRegularFile } from "../access/verified-read.js";
 
 interface NativeModel {
   provider: string;
@@ -132,11 +132,19 @@ export function createStrictModelResolver(load: () => Promise<LoadedRuntime>) {
 async function configText(file: string): Promise<string> {
   let handle;
   try {
-    handle = await openVerifiedRegularFile(file);
-    if ((await handle.stat()).size > 512 * 1024) throw new Error("Global model configuration too large");
+    // This is a trusted server-internal config read (the agent dir is resolved
+    // by the host, not by a grant-admitted request). `openVerifiedRegularFile`
+    // intentionally refuses `models.json` as an always-refused state file; it
+    // must not be reused here or the restricted research model resolver cannot
+    // read the model catalogue. Keep the regular-file/no-follow and size checks.
+    handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = await handle.stat();
+    if (!st.isFile()) throw new Error("Global model configuration unavailable");
+    if (st.size > 512 * 1024) throw new Error("Global model configuration too large");
     return await handle.readFile("utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return "{}";
+    if (err instanceof Error && err.message.startsWith("Global model configuration")) throw err;
     throw new Error("Global model configuration unavailable");
   } finally { await handle?.close(); }
 }

@@ -1,15 +1,15 @@
-import { configDefaults, defineConfig } from "vitest/config";
 import path from "node:path";
-import { PARALLEL_MAX_WORKERS } from "../../vitest.workers";
+import { configDefaults, defineConfig } from "vitest/config";
+import { BUDGET_TEST_EXCLUDE, PARALLEL_MAX_WORKERS } from "../../vitest.workers";
 import { NODE_ENV_TESTS } from "./vitest.node-tests";
 
 export default defineConfig({
   test: {
     include: ["src/**/__tests__/**/*.test.{ts,tsx}"],
     // Pure tests run under node in the sibling project (vitest.node.config.ts); never in both.
-    exclude: [...configDefaults.exclude, ...NODE_ENV_TESTS],
+    exclude: [...configDefaults.exclude, ...NODE_ENV_TESTS, ...BUDGET_TEST_EXCLUDE],
     environment: "jsdom",
-    pool: "forks",
+    pool: "threads",
     maxWorkers: PARALLEL_MAX_WORKERS,
     // isolate gate (change: test-trust-audit): `isolate` stays at its default `true`. Measured on
     // 639 files: isolated 48s wall, 0 failing; `--no-isolate` 170-220s wall and 65-72 failing files
@@ -28,7 +28,7 @@ export default defineConfig({
     // jsdom has no layout/ResizeObserver → TanStack Virtual renders 0 rows.
     // This shim gives the ChatView scroll container a tall viewport so windowed
     // rows mount for content assertions. See change: virtualize-chat-transcript-tanstack.
-    setupFiles: ["./src/test-support/virtualizer-jsdom.ts", "./src/test-support/eager-lazy-dialogs.ts", "./src/test-support/restore-globals.ts"],
+    setupFiles: ["./src/test-support/virtualizer-jsdom.ts", "./src/test-support/eager-lazy-dialogs.ts", "./src/test-support/fixture-plugin-slice.ts"],
   },
   resolve: {
     dedupe: ["react", "react-dom"],
@@ -64,6 +64,18 @@ export default defineConfig({
       "@blackbelt-technology/dashboard-plugin-runtime/test-support": path.resolve(
         __dirname,
         "../dashboard-plugin-runtime/src/test-support/index.ts",
+      ),
+      "@blackbelt-technology/dashboard-plugin-runtime/host": path.resolve(
+        __dirname,
+        "../dashboard-plugin-runtime/src/host.ts",
+      ),
+      "@blackbelt-technology/dashboard-plugin-runtime/sdk": path.resolve(
+        __dirname,
+        "../dashboard-plugin-runtime/src/sdk.ts",
+      ),
+      "@blackbelt-technology/dashboard-plugin-runtime/specimens": path.resolve(
+        __dirname,
+        "../dashboard-plugin-runtime/src/specimens.ts",
       ),
       "@blackbelt-technology/dashboard-plugin-runtime": path.resolve(
         __dirname,

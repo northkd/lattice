@@ -1,5 +1,7 @@
 import { RoleRef, type RoleRefLabels } from "@blackbelt-technology/dashboard-plugin-runtime";
+import { useAliasList, useAliasResolution, useAliasTabVisible } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { LayerPortal } from "@blackbelt-technology/pi-dashboard-client-utils/LayerPortal";
+import { splitCanonicalLevel } from "@blackbelt-technology/pi-dashboard-shared/model-ref.js";
 import type { ProviderRefreshError } from "@blackbelt-technology/pi-dashboard-shared/protocol.js";
 import type { ModelInfo, RoleInfo } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { mdiAlertOutline, mdiBrain, mdiCheck, mdiChevronDown, mdiCog, mdiEye, mdiLoading, mdiStar, mdiStarOutline } from "@mdi/js";
@@ -9,6 +11,16 @@ import { LIST_POPOVER_MIN_HEIGHT, usePopoverFlip } from "../../hooks/usePopoverF
 import { t as i18nT } from "../../lib/i18n/i18n.js";
 import { useModelConfigOptional } from "../../lib/state/ModelConfigContext.js";
 import { usePopoverBoundary } from "../../lib/state/PopoverBoundaryContext.js";
+import { thinkingLevelsFor } from "./ThinkingLevelSelector.js";
+
+/**
+ * Upper bound of the panel's fixed parts (header, filters, level tabs),
+ * measured in a real browser: 191px desktop, 238px below `sm`, +44px for the
+ * role tabs → 282px. See change: fix-model-selector-flip-threshold.
+ */
+const MODEL_PANEL_CHROME_MAX = 282;
+/** Below-space under which the panel flips up: chrome plus a usable list. */
+export const MODEL_PANEL_FLIP_THRESHOLD = MODEL_PANEL_CHROME_MAX + LIST_POPOVER_MIN_HEIGHT;
 
 // Per-browser view-state persistence (NOT favorites — those persist server-side).
 // See change: enrich-model-selector-capabilities-favorites.
@@ -38,10 +50,10 @@ interface Props {
   tag?: string;
 
   /**
-   * Opt-in Model | Role switch. The Role tab lists built-in + custom roles
-   * (from `GET /api/roles`) and emits `@role` via `onSelect`. Renders only
-   * when the roles plugin answers 2xx; otherwise the picker is unchanged.
-   * See change: add-role-aware-model-refs.
+   * Opt-in Model | Role switch. The Role tab lists the `@` aliases of the
+   * browser alias registry and emits `@name` via `onSelect`. Renders only
+   * when an `@` alias provider registered; otherwise the picker is unchanged.
+   * See changes: add-role-aware-model-refs, extract-roles-from-core (D3).
    */
   allowRoles?: boolean;
 
@@ -57,6 +69,32 @@ interface Props {
    * model and full catalogue without shifting the toolbar width.
    */
   maskedTriggerLabel?: string;
+
+  /**
+   * Merged model · thinking chip (composer). When `onSelectLevel` is set the
+   * trigger appends `· <level>` (hidden below 26.25rem, kept in the accessible
+   * name) and the popover appends a single-choice thinking-level group filtered
+   * by `supportedLevels`. Absent → the selector is the plain model picker.
+   * See change: add-composer-dock (D8).
+   */
+  level?: string;
+  /** Face text when the model is set but `level` is not. Default `off`. */
+  levelPlaceholder?: string;
+  /** Small badge beside the level on the face (e.g. `default`). */
+  levelTag?: string;
+  /** Levels the current model supports; undefined/empty → the six fallback levels. */
+  supportedLevels?: string[];
+  /** Pick a thinking level (`set_thinking_level`). Enables the merged chip. */
+  onSelectLevel?: (level: string) => void;
+
+  /**
+   * Opt-in slots (spawn-choice chips put their `default` entries here): content
+   * at the top of the panel, and leading the thinking-level radiogroup. `close`
+   * closes the popover and refocuses the trigger. Rendered by the host so the
+   * markup stays off this eager module. See change: add-spawn-model-choice (D6).
+   */
+  renderPanelHeader?: (close: () => void) => React.ReactNode;
+  renderLevelPrefix?: (close: () => void) => React.ReactNode;
 
   /**
    * Opt-in disable of the trigger. Default (undefined/false) leaves the trigger
@@ -441,7 +479,7 @@ function PopulatedCatalogueBody({
   );
 }
 
-/** One role row from `GET /api/roles` (live group) — only the fields the picker reads. */
+/** One alias row of the Role tab (from the browser alias registry) — only the fields the picker reads. */
 export interface PickerRoleRow {
   role: string;
   assigned: boolean;
@@ -450,31 +488,25 @@ export interface PickerRoleRow {
 }
 
 /**
- * Roles for the Role tab. `rows === null` → roles plugin absent/unreachable
- * (no tab). Fetches on mount and again on every open so a preset switch made
- * elsewhere is never stale. See change: add-role-aware-model-refs (D8).
+ * Role-tab rows from the browser alias registry (live: a provider change
+ * re-renders through `useSyncExternalStore`). `null` → no alias tab: roles not
+ * allowed here, or no alias provider once client plugins finished loading.
+ * A registered provider whose first snapshot is pending lists `[]`.
+ * See changes: add-role-aware-model-refs (D8), extract-roles-from-core (D3).
  */
-function useRoleRows(enabled: boolean, open: boolean): PickerRoleRow[] | null {
-  const [rows, setRows] = useState<PickerRoleRow[] | null>(null);
-  useEffect(() => {
-    if (!enabled) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch("/api/roles");
-        if (!res.ok) throw new Error(String(res.status));
-        const body = (await res.json()) as { data?: Array<{ preset: string | null; roles: PickerRoleRow[] }> };
-        const live = body.data?.find((g) => g.preset === null) ?? body.data?.[0];
-        if (!cancelled) setRows(live?.roles ?? []);
-      } catch {
-        if (!cancelled) setRows(null);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [enabled, open]);
-  return enabled ? rows : null;
+function useAliasRows(enabled: boolean): PickerRoleRow[] | null {
+  const list = useAliasList();
+  const visible = useAliasTabVisible("@");
+  const rows = useMemo(
+    () =>
+      list.map((e): PickerRoleRow => {
+        if (!e.literal) return { role: e.name, assigned: false };
+        const { base, level } = splitCanonicalLevel(e.literal);
+        return { role: e.name, assigned: true, model: base, ...(level ? { thinkingLevel: level } : {}) };
+      }),
+    [list],
+  );
+  return enabled && visible ? rows : null;
 }
 
 /** Visible strings `RoleRef` takes from its host (translated here). */
@@ -486,19 +518,42 @@ function roleRefLabels(): RoleRefLabels {
   };
 }
 
+/**
+ * A followed alias ref (`@name[:level]`) as the closed trigger shows it, read
+ * live from the browser alias registry (re-renders on a provider change).
+ * The ref's own `:<suffix>` wins over the alias level.
+ */
+function AliasTriggerRef({ role, suffix }: { role: string; suffix?: string }) {
+  const res = useAliasResolution(`@${role}`);
+  const visible = useAliasTabVisible("@");
+  const resolved = res?.state === "resolved" ? res : undefined;
+  const resolving = res?.state === "resolving" || (res?.state === "no-provider" && visible);
+  return (
+    <span className="min-w-0 max-w-[280px] inline-flex" data-testid="model-trigger-role-ref">
+      <RoleRef
+        role={`@${role}`}
+        model={resolved?.model}
+        level={suffix ?? resolved?.level}
+        resolving={resolving}
+        labels={roleRefLabels()}
+      />
+    </span>
+  );
+}
+
 /** Trigger content: a pending spinner, a followed role ref, a one-shot "from @role", or the plain model. */
 function TriggerValue({
   current,
   pendingModel,
   viaRole,
-  roleRows,
   placeholder,
+  models,
   maskedTriggerLabel,
 }: {
+  models?: ModelInfo[];
   current?: string;
   pendingModel: string | null;
   viaRole?: string;
-  roleRows: PickerRoleRow[] | null;
   placeholder?: string;
   maskedTriggerLabel?: string;
 }) {
@@ -513,21 +568,7 @@ function TriggerValue({
     return <span className="font-mono truncate max-w-[260px]">{maskedTriggerLabel}</span>;
   }
   const refMatch = current ? /^@([^:]+)(?::(.+))?$/.exec(current) : null;
-  if (refMatch) {
-    const row = roleRows?.find((r) => r.role === refMatch[1]);
-    const model = row?.assigned ? row.model : undefined;
-    return (
-      <span className="min-w-0 max-w-[280px] inline-flex" data-testid="model-trigger-role-ref">
-        <RoleRef
-          role={`@${refMatch[1]}`}
-          model={model}
-          level={refMatch[2] ?? row?.thinkingLevel}
-          resolving={roleRows === null}
-          labels={roleRefLabels()}
-        />
-      </span>
-    );
-  }
+  if (refMatch) return <AliasTriggerRef role={refMatch[1] as string} suffix={refMatch[2]} />;
   if (current && viaRole) {
     return (
       <span className="min-w-0 max-w-[280px] inline-flex">
@@ -535,7 +576,13 @@ function TriggerValue({
       </span>
     );
   }
-  return <span className="font-mono truncate max-w-[260px]">{current ?? placeholder ?? "no model"}</span>;
+  // Closed trigger shows the friendly `name` (provider/id kept as the tooltip) when the catalogue carries one.
+  const named = current ? models?.find((m) => labelOf(m) === current)?.name : undefined;
+  return (
+    <span className="font-mono truncate min-w-[8ch] max-w-[260px]" title={named ? current : undefined}>
+      {named ?? current ?? placeholder ?? "no model"}
+    </span>
+  );
 }
 
 function RoleTabs({ tab, setTab, baseId }: { tab: "model" | "role"; setTab: (t: "model" | "role") => void; baseId: string }) {
@@ -676,8 +723,8 @@ function ModelRow({
         {isCurrent && <Icon path={mdiCheck} size={0.55} />}
       </span>
       <div role="gridcell" className="flex-1 min-w-0">
-        <div className="font-mono truncate">{display}</div>
-        {m.name && <div className="font-mono text-[11px] text-[var(--text-secondary)] truncate">{label}</div>}
+        <div className="font-mono break-all">{display}</div>
+        {m.name && <div className="font-mono text-[11px] text-[var(--text-secondary)] break-all">{label}</div>}
       </div>
       <div role="gridcell" className="flex items-center gap-1 flex-shrink-0 text-[11px] leading-none">
         <CapBadges m={m} />
@@ -793,15 +840,68 @@ function useGridKeyboard({
   };
 }
 
+/** Single-choice thinking-level group appended to the popover (arrows move focus; Enter/Space picks). */
+function LevelRadioGroup({
+  levels,
+  current,
+  onPick,
+  prefix,
+}: {
+  levels: readonly string[];
+  current?: string;
+  onPick: (level: string) => void;
+  /** Host content leading the radios (e.g. a `default` radio). See change: add-spawn-model-choice. */
+  prefix?: React.ReactNode;
+}) {
+  const headingId = `${useId()}-level-h`;
+  const onKey = (e: React.KeyboardEvent) => {
+    if (!["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"].includes(e.key)) return;
+    e.preventDefault();
+    const radios = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]'));
+    const at = radios.indexOf(document.activeElement as HTMLElement);
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
+    radios[(at + step + radios.length) % radios.length]?.focus();
+  };
+  const focusable = current && levels.includes(current) ? current : levels[0];
+  return (
+    <div className="flex-none border-t border-[var(--border-secondary)] px-2 py-1.5" data-testid="model-level-group">
+      <div id={headingId} className="px-1 pb-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+        {i18nT("thinking.level", undefined, "Thinking level")}
+      </div>
+      <div role="radiogroup" aria-labelledby={headingId} className="flex flex-wrap gap-1" onKeyDown={onKey}>
+        {prefix}
+        {levels.map((l) => (
+          <button
+            key={l}
+            type="button"
+            role="radio"
+            aria-checked={l === current}
+            tabIndex={l === focusable ? 0 : -1}
+            data-level={l}
+            onClick={() => onPick(l)}
+            className={`focus-ring tap-target px-2.5 rounded-md border text-xs font-mono ${
+              l === current
+                ? "bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--text-primary)]"
+                : "border-[var(--border-secondary)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+            }`}
+          >
+            {l}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** Fixed-position style for the portaled panel, from the flip hook's measurements. */
 function panelStyle(
   pos: Pick<ReturnType<typeof usePopoverFlip>, "flipUp" | "maxHeight" | "minHeight" | "anchorRight" | "maxWidth" | "triggerRect">,
 ): React.CSSProperties {
   const { flipUp, maxHeight, minHeight, anchorRight, maxWidth, triggerRect } = pos;
   const style: React.CSSProperties = {
-    // Natural width 320px, capped by the pane-aware `maxWidth` (the hook flips
+    // Natural width 420px (long model ids), capped by the pane-aware `maxWidth` (the hook flips
     // before it would squish below `minContentWidth`).
-    width: Math.min(320, maxWidth),
+    width: Math.min(420, maxWidth),
     maxHeight,
     minHeight,
     visibility: triggerRect ? "visible" : "hidden",
@@ -882,7 +982,7 @@ function useDismissOutside(open: boolean, panelRef: React.RefObject<HTMLElement 
   }, [open, panelRef, triggerRef, close]);
 }
 
-export function ModelSelector({ current, models, onSelect, onRefresh, refreshErrors, onOpenProviderSettings, favorites, onToggleFavorite, placeholder, tag, disabled, allowRoles, viaRole, maskedTriggerLabel }: Props) {
+export function ModelSelector({ current, models, onSelect, onRefresh, refreshErrors, onOpenProviderSettings, favorites, onToggleFavorite, placeholder, tag, disabled, allowRoles, viaRole, maskedTriggerLabel, level, levelPlaceholder, levelTag, supportedLevels, onSelectLevel, renderPanelHeader, renderLevelPrefix }: Props) {
   const [open, setOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   // Which cell of the active row the combobox's `aria-activedescendant` points at.
@@ -895,7 +995,7 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
   const panelRef = useRef<HTMLDivElement>(null);
   const dropdownId = useId();
   const listId = `${dropdownId}-grid`;
-  const roleRows = useRoleRows(allowRoles === true, open);
+  const roleRows = useAliasRows(allowRoles === true);
   const rolesAvailable = roleRows !== null;
   const [tab, setTab] = useState<"model" | "role">("model");
   // Opt into the horizontal axis, left-preserving: this `left-0` 320px dropdown
@@ -906,7 +1006,7 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
   const boundaryRef = usePopoverBoundary();
   const { flipUp, maxHeight, minHeight, anchorRight, maxWidth, triggerRect } = usePopoverFlip(triggerRef, {
     open,
-    estimatedWidth: 320, // 20rem natural width
+    estimatedWidth: 420, // natural width; fits long provider/model ids
     minContentWidth: 280, // readable floor for the provider/model grid
     preferredAnchor: "left",
     boundaryRef,
@@ -914,6 +1014,7 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
     // generous floor rather than collapsing to a sliver.
     // See change: fix-popover-pane-bounded-height.
     minPopoverHeight: LIST_POPOVER_MIN_HEIGHT,
+    threshold: MODEL_PANEL_FLIP_THRESHOLD,
   });
 
   const { favSet, toggle: effectiveToggle, favoritesEnabled } = useFavoritesSource(favorites, onToggleFavorite);
@@ -962,6 +1063,20 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
     },
     [onSelect, setPendingModel],
   );
+
+  const handleLevelPick = useCallback(
+    (picked: string) => {
+      onSelectLevel?.(picked);
+      setOpen(false);
+      requestAnimationFrame(() => triggerRef.current?.focus());
+    },
+    [onSelectLevel],
+  );
+
+  const closeAndFocus = useCallback(() => {
+    setOpen(false);
+    requestAnimationFrame(() => triggerRef.current?.focus());
+  }, []);
 
   const handleRolePick = useCallback(
     (role: string) => {
@@ -1031,26 +1146,53 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
     ? "text-[var(--text-muted)]"
     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]";
 
+  // Merged chip: `· level` after the model. Omitted when neither is set (the
+  // placeholder already reads "pi default"). Its name carries both values.
+  const merged = onSelectLevel !== undefined;
+  const levelRaw = merged ? (level ?? (current === undefined ? undefined : (levelPlaceholder ?? "off"))) : undefined;
+  // An empty placeholder means "no level to show" (e.g. a role default whose level is unknown).
+  const levelText = levelRaw === "" ? undefined : levelRaw;
+  const chipName =
+    levelText === undefined
+      ? undefined
+      : i18nT(
+          "command.modelChipName",
+          { model: pendingModel ?? current ?? placeholder ?? "", level: levelText },
+          `Model ${pendingModel ?? current ?? placeholder ?? ""}, thinking ${levelText}`,
+        );
+
   return (
-    <div ref={containerRef} className="relative" data-testid="model-selector">
+    <div ref={containerRef} className="relative min-w-0" data-testid="model-selector">
       <button
         ref={triggerRef}
         type="button"
         onClick={() => !disabled && setOpen(!open)}
-        className={`focus-ring flex items-center gap-1 text-xs px-2 tap-target rounded ${triggerClass}`}
+        className={`focus-ring flex items-center gap-1 max-w-full min-w-0 text-xs px-2 tap-target rounded ${triggerClass}`}
         disabled={disabled}
         data-testid="model-selector-button"
+        aria-label={chipName}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? dropdownId : undefined}
       >
-        <TriggerValue current={current} pendingModel={pendingModel} viaRole={viaRole} roleRows={roleRows} placeholder={placeholder} maskedTriggerLabel={maskedTriggerLabel} />
+        <TriggerValue current={current} pendingModel={pendingModel} viaRole={viaRole} placeholder={placeholder} models={models} maskedTriggerLabel={maskedTriggerLabel} />
         {tag && !pendingModel && (
-          <span data-testid="model-tag" className="text-[10px] px-1 rounded border border-[var(--border-secondary)] text-[var(--text-secondary)]">
+          <span data-testid="model-tag" className="flex-none text-[10px] px-1 rounded border border-[var(--border-secondary)] text-[var(--text-secondary)]">
             {tag}
           </span>
         )}
-        {!pendingModel && !disabled && <Icon path={mdiChevronDown} size={0.5} aria-hidden />}
+        {levelText !== undefined && (
+          <span data-testid="model-chip-level" className="hidden @[26.25rem]:inline-flex flex-none items-center gap-1 whitespace-nowrap text-[var(--text-secondary)]">
+            <span aria-hidden="true">·</span>
+            <span className="font-mono">{levelText}</span>
+            {levelTag && (
+              <span data-testid="thinking-tag" className="text-[10px] px-1 rounded border border-[var(--border-secondary)] text-[var(--text-secondary)]">
+                {levelTag}
+              </span>
+            )}
+          </span>
+        )}
+        {!pendingModel && !disabled && <Icon path={mdiChevronDown} size={0.5} className="flex-none" aria-hidden />}
       </button>
 
       {open && (
@@ -1072,6 +1214,7 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
             data-testid="model-dropdown"
             id={dropdownId}
           >
+          {renderPanelHeader?.(closeAndFocus)}
           {maskedTriggerLabel && (pendingModel || current) && (
             <div
               data-testid="model-dropdown-current"
@@ -1117,6 +1260,14 @@ export function ModelSelector({ current, models, onSelect, onRefresh, refreshErr
                 <EmptyCatalogueBody awaitingRefresh={awaitingRefresh} onOpenProviderSettings={onOpenProviderSettings} />
               )}
             </div>
+          )}
+          {merged && (
+            <LevelRadioGroup
+              levels={thinkingLevelsFor(supportedLevels)}
+              current={level}
+              onPick={handleLevelPick}
+              prefix={renderLevelPrefix?.(closeAndFocus)}
+            />
           )}
           </div>
         </LayerPortal>

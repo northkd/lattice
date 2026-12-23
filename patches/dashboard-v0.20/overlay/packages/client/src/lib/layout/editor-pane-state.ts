@@ -16,6 +16,13 @@ import { OPEN_PATH_VIEWERS, PSEUDO_TAB_VIEWERS } from "../../components/editor-p
 
 export const EDITOR_PANE_KEY_PREFIX = "pi-dashboard:editor-pane:";
 
+/**
+ * Who opened a `url:` tab, in-memory only (never persisted — a restored tab starts without it). Gates the web-page
+ * renderer's probe: only `operator-click` (a plain click on a web link, design D7) runs it without a further
+ * operator action. Distinct from the preview `Opener` (`"operator" | "agent"`). See change: rich-chat-links (D11).
+ */
+export type UrlOpener = "operator-click" | "agent";
+
 export interface OpenFile {
   /** Path relative to the session cwd. */
   path: string;
@@ -50,6 +57,24 @@ export interface OpenFile {
    * built-in view for this tab only. See change: add-editor-pane-file-handlers (D2).
    */
   handlerMode?: string;
+  /**
+   * Agent re-declared the tab's target with a higher version while the tab was
+   * NOT active: a mounted live viewer reloads (re-mints) when this changes.
+   * See change: improve-canvas-html-and-url-ux (D8).
+   */
+  reloadNonce?: number;
+  /**
+   * Agent re-declared the target of the ACTIVE tab: the viewer keeps its content
+   * and offers "Updated by the agent · Reload". Cleared by `ackUpdate`.
+   */
+  updatedByAgent?: boolean;
+  /**
+   * HTML file tabs: `"static"` seeds the viewer's existing Scripts ⇄ Static toggle at Static (the file link's
+   * "Static (no scripts)" menu entry). Policy is untouched. See change: rich-chat-links (D10).
+   */
+  htmlMode?: "static";
+  /** `url:` tabs only; in-memory (stripped on save). An operator click upgrades it, an agent open never downgrades. */
+  opener?: UrlOpener;
 }
 
 export interface EditorPaneState {
@@ -74,8 +99,20 @@ export type EditorPaneAction =
       activate?: boolean;
       /** An agent (canvas auto-open) issued this open, not the operator. */
       autoOpened?: boolean;
+      /**
+       * The canvas re-declared an already-open target at a higher version: an
+       * inactive tab reloads (`reloadNonce`), the active tab only flags
+       * `updatedByAgent`. Ignored for a tab that is not open yet.
+       */
+      bump?: boolean;
+      /** `url:` tabs: who opened it. `operator-click` upgrades an existing tab (and bumps `reloadNonce`); `agent` never downgrades. */
+      opener?: UrlOpener;
+      /** HTML file tabs: seed the Scripts ⇄ Static toggle at Static (new tab, or switch an open one). */
+      htmlMode?: "static";
     }
   | { type: "closeTab"; index: number }
+  // The viewer showed/handled the "Updated by the agent" notice. Clears `updatedByAgent`.
+  | { type: "ackUpdate"; path: string }
   // Close the tab addressed by its full path (stable across index shifts).
   // Used by the terminal-tab reconcile loop, which drops several stale
   // `term:<id>` tabs in one pass. See change: terminals-in-tabbed-panes.
@@ -83,6 +120,12 @@ export type EditorPaneAction =
   | { type: "setActive"; index: number }
   | { type: "browseFiles" }
   | { type: "toggleTreeRoot"; relPath: string }
+  // Expand-only (never collapses) merge of dir rel-paths into the open roots.
+  // See change: scope-anchor-editor-pane-controls (D11).
+  | { type: "expandTreeRoots"; relPaths: string[] }
+  // Close several tabs in ONE dispatch, keyed by path (stable across the async
+  // bulk-close dialog). See change: scope-anchor-editor-pane-controls (D5).
+  | { type: "closeTabs"; paths: string[] }
   | { type: "reorderTabs"; from: number; to: number }
   // Select (or clear, `mode: undefined`) a plugin file-handler mode on the tab
   // at `path`. See change: add-editor-pane-file-handlers (D2).
@@ -156,6 +199,40 @@ function activateAt(openFiles: OpenFile[], index: number, autoOpened: boolean): 
  * without moving `activeIndex`. See change: non-disruptive-file-open.
  */
 function reduceOpenFile(state: EditorPaneState, action: Extract<EditorPaneAction, { type: "openFile" }>): EditorPaneState {
+  const next = applyOpenOptions(state, reduceOpenFileBase(state, action), action);
+  if (!action.bump) return next;
+  const i = next.openFiles.findIndex((f) => f.path === action.path);
+  const was = state.openFiles.findIndex((f) => f.path === action.path);
+  if (i < 0 || was < 0) return next; // a brand-new tab has nothing to reload
+  const openFiles = [...next.openFiles];
+  // The tab that WAS active keeps its content and offers a reload; any other tab reloads.
+  openFiles[i] =
+    was === state.activeIndex
+      ? { ...openFiles[i], updatedByAgent: true }
+      : { ...openFiles[i], reloadNonce: (openFiles[i].reloadNonce ?? 0) + 1 };
+  return { ...next, openFiles };
+}
+
+/**
+ * Record `action.htmlMode` / `action.opener` on the tab. A new tab takes it as-is; an existing tab is upgraded by `operator-click`
+ * (which also bumps `reloadNonce` so a mounted web-page renderer re-runs its check) and never downgraded by `agent`.
+ */
+function applyOpenOptions(prev: EditorPaneState, next: EditorPaneState, action: Extract<EditorPaneAction, { type: "openFile" }>): EditorPaneState {
+  if (!action.opener && !action.htmlMode) return next;
+  const i = next.openFiles.findIndex((f) => f.path === action.path);
+  if (i < 0) return next;
+  const existed = prev.openFiles.some((f) => f.path === action.path);
+  const tab = next.openFiles[i];
+  let updated: OpenFile = action.htmlMode ? { ...tab, htmlMode: action.htmlMode } : tab;
+  if (action.opener && !existed) updated = { ...updated, opener: action.opener };
+  else if (action.opener === "operator-click") updated = { ...updated, opener: "operator-click", reloadNonce: (tab.reloadNonce ?? 0) + 1 };
+  if (updated === tab) return next;
+  const openFiles = [...next.openFiles];
+  openFiles[i] = updated;
+  return { ...next, openFiles };
+}
+
+function reduceOpenFileBase(state: EditorPaneState, action: Extract<EditorPaneAction, { type: "openFile" }>): EditorPaneState {
   // Reveal the file's row: expand its ancestor dir chain (#5).
   const treeOpenRoots = mergeRoots(state.treeOpenRoots, ancestorDirs(action.path));
   const activate = action.activate !== false; // default true (foreground)
@@ -224,6 +301,35 @@ function reduceCloseTab(state: EditorPaneState, index: number, byOperator: boole
   };
 }
 
+/**
+ * `closeTabs` reducer case (design D5). The active tab stays active when it
+ * survives; otherwise the nearest survivor right of the old active index, else
+ * left, else empty. Unknown paths are ignored (state returned by identity).
+ * An operator close that moves activation applies the same provenance and
+ * unread rules as `reduceCloseTab`.
+ */
+function reduceCloseTabs(state: EditorPaneState, paths: string[]): EditorPaneState {
+  const doomed = new Set(paths);
+  if (!state.openFiles.some((f) => doomed.has(f.path))) return state;
+  const openFiles = state.openFiles.filter((f) => !doomed.has(f.path));
+  if (openFiles.length === 0) return { ...state, openFiles, activeIndex: -1 };
+  const active = state.openFiles[state.activeIndex];
+  if (active && !doomed.has(active.path)) {
+    const activeIndex = openFiles.indexOf(active);
+    return { ...state, openFiles: clearUnreadAt(openFiles, activeIndex), activeIndex };
+  }
+  // Active tab closed: nearest survivor to the right in the ORIGINAL order, else left.
+  let survivor: OpenFile | undefined;
+  for (let i = state.activeIndex + 1; i < state.openFiles.length && !survivor; i++) {
+    if (!doomed.has(state.openFiles[i].path)) survivor = state.openFiles[i];
+  }
+  for (let i = Math.min(state.activeIndex, state.openFiles.length) - 1; i >= 0 && !survivor; i--) {
+    if (!doomed.has(state.openFiles[i].path)) survivor = state.openFiles[i];
+  }
+  const activeIndex = survivor ? openFiles.indexOf(survivor) : 0;
+  return { ...state, openFiles: activateAt(openFiles, activeIndex, false), activeIndex };
+}
+
 /** Pure reducer — the single mutation point for pane state. */
 export function editorPaneReducer(state: EditorPaneState, action: EditorPaneAction): EditorPaneState {
   switch (action.type) {
@@ -232,6 +338,14 @@ export function editorPaneReducer(state: EditorPaneState, action: EditorPaneActi
 
     case "openFile":
       return reduceOpenFile(state, action);
+
+    case "ackUpdate": {
+      const i = state.openFiles.findIndex((f) => f.path === action.path);
+      if (i < 0 || !state.openFiles[i].updatedByAgent) return state;
+      const openFiles = [...state.openFiles];
+      openFiles[i] = { ...openFiles[i], updatedByAgent: false };
+      return { ...state, openFiles };
+    }
 
     case "closeByPath": {
       const index = state.openFiles.findIndex((f) => f.path === action.path);
@@ -261,6 +375,14 @@ export function editorPaneReducer(state: EditorPaneState, action: EditorPaneActi
         : [...state.treeOpenRoots, action.relPath];
       return { ...state, treeOpenRoots };
     }
+
+    case "expandTreeRoots": {
+      const treeOpenRoots = mergeRoots(state.treeOpenRoots, action.relPaths);
+      return treeOpenRoots.length === state.treeOpenRoots.length ? state : { ...state, treeOpenRoots };
+    }
+
+    case "closeTabs":
+      return reduceCloseTabs(state, action.paths);
 
     case "reorderTabs": {
       const { from, to } = action;
@@ -392,7 +514,11 @@ export function loadEditorPaneState(sessionId: string): EditorPaneState {
     // it, so such a tab loads opted out once (design D4).
     return {
       ...parsed,
-      openFiles: parsed.openFiles.map((f) => (f.autoOpened === undefined ? { ...f, autoOpened: f.restrictCsp === true } : f)),
+      openFiles: parsed.openFiles.map((f) => {
+        // `opener` is never restored (in-memory only), even from a hand-edited blob (rich-chat-links D11).
+        const { opener: _opener, ...rest } = f;
+        return rest.autoOpened === undefined ? { ...rest, autoOpened: rest.restrictCsp === true } : rest;
+      }),
     };
   } catch (err) {
     console.error(`[editor-pane] failed to read state for session ${sessionId}`, err);
@@ -404,7 +530,8 @@ export function loadEditorPaneState(sessionId: string): EditorPaneState {
 export function saveEditorPaneState(sessionId: string, state: EditorPaneState): void {
   if (!sessionId) return;
   try {
-    globalThis.localStorage?.setItem(keyFor(sessionId), JSON.stringify(state));
+    // `opener` is in-memory only: a restored `url:` tab always starts without it (rich-chat-links D11).
+    globalThis.localStorage?.setItem(keyFor(sessionId), JSON.stringify(state, (k, v) => (k === "opener" ? undefined : v)));
   } catch (err) {
     console.warn(`[editor-pane] failed to persist state for session ${sessionId}`, err);
   }

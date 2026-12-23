@@ -5,6 +5,21 @@ import type { HostPressure } from "./host-pressure.js";
 import type { ResearchSessionProvenance } from "./research-session.js";
 
 /**
+ * The pid namespace a pi process reported with its pid (`session_register.pidNamespace`).
+ * `kind: "wsl"` carries the WSL `distro`. `nsId` is the Linux `/proc/self/ns/pid`
+ * link; `hostId` the Linux `boot_id`, else the hostname. Unreadable fields are
+ * omitted. Built by `buildPidNamespace()` (`pid-namespace.ts`).
+ * See change: scope-pids-to-namespace.
+ */
+export interface PidNamespace {
+  platform: string;
+  kind: "host" | "wsl";
+  distro?: string;
+  nsId?: string;
+  hostId?: string;
+}
+
+/**
  * The auto-namer's enumerated durable state set: carried across an extension
  * reload as VALUES (never the namer object, whose closures would hold a stale
  * connection and ctx) and persisted into `.meta.json` so a permanent stop also
@@ -187,6 +202,12 @@ export interface DashboardSession {
    * attempt budget. See change: fix-auto-naming-reasoning-model (design D7).
    */
   autoNamerState?: AutoNamerPersistedState;
+  /**
+   * Capabilities copied from `session_register.capabilities`. `btw: 1` → the
+   * side-thread lane is offered. Runtime only (not persisted).
+   * See change: add-btw-side-thread (design D2).
+   */
+  capabilities?: { btw?: 1 };
   source: SessionSource;
   /** Agent driver. Absent ≡ pi. Set from `session_register.driver`; persisted. See change: add-acp-session-driver (D12). */
   driver?: SessionDriver;
@@ -288,6 +309,18 @@ export interface DashboardSession {
    * See change: session-card-unread-stripes.
    */
   unread?: boolean;
+  /**
+   * Why the session became unread, stamped with every unviewed trigger.
+   * Server-managed; bridges SHALL NOT send. Ignore while `unread !== true`.
+   * See change: add-review-rows-to-question-stack.
+   */
+  unreadReason?: "turn_end" | "crash" | "input";
+  /**
+   * Epoch ms of the latest unviewed trigger. Server-managed; bridges SHALL NOT
+   * send. Ignore while `unread !== true`.
+   * See change: add-review-rows-to-question-stack.
+   */
+  unreadAt?: number;
   tokensIn?: number;
   tokensOut?: number;
   cacheRead?: number;
@@ -425,6 +458,10 @@ export interface DashboardSession {
   processDrawerCollapsed?: boolean;
   contextTokens?: number | null;
   contextWindow?: number;
+  /** Which tier produced `contextWindow` (bridge/live > registry > heuristic). */
+  contextWindowSource?: "bridge" | "registry" | "heuristic";
+  /** The model `contextWindow` applies to; a different current model makes it stale. */
+  contextWindowModel?: string;
   sessionFile?: string;
   sessionDir?: string;
   hidden?: boolean;
@@ -476,6 +513,15 @@ export interface DashboardSession {
    * See change: fix-session-reclaim-tmux.
    */
   pidRecordedAt?: number;
+  /**
+   * Server-only: the pid namespace the bridge reported with `pid`, stored
+   * atomically with it in memory (a register without `pid` clears both).
+   * Persisted nowhere, like `pid` (design S5, decision A); a non-enumerable
+   * property, so no browser, peer or meta payload carries it. `null` = the bridge
+   * sent a malformed report (resolves `unknown`); absent = legacy bridge.
+   * See change: scope-pids-to-namespace.
+   */
+  pidNamespace?: PidNamespace | null;
   /** Active child processes detected by bridge process scanner. Server
    *  enriches each with classification fields. See change:
    *  classify-process-list-entries. */
@@ -545,31 +591,42 @@ export interface DashboardSession {
    * `steering[]` typically empties every turn boundary (1-15 s); `followUp`
    * holds up to 20 entries (and a 32 MiB aggregate byte ceiling, both bridge-
    * enforced) and drains ONE entry per `agent_end`.
-   * `followUp` carries entry objects (text + image COUNT); `steering` stays a
-   * plain string array (pi-owned, display-only).
+   * `followUp` carries entry objects (text + image COUNT); `steering` carries
+   * bridge-held steer views `{ id, text, imageCount }` (legacy bridges still
+   * send plain strings for one release — clients normalise on read).
    * See capability `mid-turn-prompt-queue`. See change: add-followup-edit-and-steer-cancel,
-   *   fix-bridge-followup-image-drop.
+   *   fix-bridge-followup-image-drop, bridge-owned-cancellable-steer.
    */
-  pendingQueues?: { steering: string[]; followUp: FollowUpEntryView[] };
+  pendingQueues?: { steering: (SteerEntryView | string)[]; followUp: FollowUpEntryView[] };
   /**
-   * Session classification. Currently the only non-default value is
-   * `"automation"`, stamped on sessions spawned by the automation-plugin's
-   * scheduler. Plain user sessions leave this `undefined`. The board/order
-   * filter treats `kind==="automation"` runs as hidden unless their
-   * `automationRun.visibility` is `"shown"`. Persisted to `.meta.json`.
-   * See change: add-automation-plugin.
+   * Plugin-defined session classification (opaque to core), stamped by the
+   * plugin that spawned the session (e.g. a scheduler's background runs).
+   * Plain user sessions leave this `undefined`. Persisted to `.meta.json`.
+   * Board visibility is driven by {@link backgroundRun}, not by `kind`.
+   * See change: add-automation-plugin, decouple-automation-plugin-core-hooks.
    */
-  kind?: "automation";
+  kind?: string;
   /**
-   * Automation-run identity, set together with `kind==="automation"`. `name`
+   * Generic background-run marker, filed by the spawning plugin in its
+   * `pluginRef`. A session carrying it is off the board/order unless its
+   * `visibility` is `"shown"` (or the "show hidden" toggle is on). Legacy
+   * `.meta.json` files that predate it (a `kind` + `automationRun.visibility`)
+   * are normalised into it on restore by `sessionFromMeta`. Persisted.
+   * See change: decouple-automation-plugin-core-hooks.
+   */
+  backgroundRun?: { visibility?: "hidden" | "shown" };
+  /**
+   * Automation-run identity, set by the automation plugin alongside `kind`. `name`
    * is the automation's folder name; `runId` is the per-occurrence run id
    * (`<date>-<name>` store key). `visibility` carries the run's EFFECTIVE
    * board visibility (per-automation `visibility` field ?? settings default,
    * default `"hidden"`) so the board filter can decide inclusion without
    * re-reading the automation config. Persisted to `.meta.json`.
-   * See change: add-automation-plugin.
+   * `scope` names the automation scope the run belongs to; orphan Stop
+   * requires it to match the request (stamps without it are refused).
+   * See change: add-automation-plugin, polish-automation-board.
    */
-  automationRun?: { name: string; runId: string; visibility?: "hidden" | "shown" };
+  automationRun?: { name: string; runId: string; visibility?: "hidden" | "shown"; scope?: "folder" | "global" };
   /**
    * Owning goal id when this session was spawned under / linked to a
    * folder-scoped `GoalRecord`. Persisted to `.meta.json`. The session-card
@@ -799,14 +856,6 @@ export interface DashboardEvent {
   data: Record<string, unknown>;
 }
 
-/** Info about an available flow from pi-flows */
-export interface FlowInfo {
-  name: string;
-  description: string;
-  taskRequired: boolean;
-  source?: string;
-}
-
 /** Info about an available command */
 export interface CommandInfo {
   name: string;
@@ -836,6 +885,19 @@ export interface ImageContent {
  * See change: fix-bridge-followup-image-drop.
  */
 export interface FollowUpEntryView {
+  text: string;
+  imageCount: number;
+}
+
+/**
+ * Wire view of one bridge-held steer: stable `id` (`<instanceNonce>:<seq>`,
+ * never reused across bridge lifetimes), text, image COUNT. Image bytes never
+ * cross the wire. A plain `string` in a `steering` array is a legacy (pre-
+ * cancellable) bridge entry and carries no id — clients render it without a
+ * cancel control. See change: bridge-owned-cancellable-steer (D8).
+ */
+export interface SteerEntryView {
+  id: string;
   text: string;
   imageCount: number;
 }
@@ -965,6 +1027,20 @@ export interface ProviderInfo {
    * custom OAuth provider needs its login button.
    */
   custom?: boolean;
+  /**
+   * True when another extension registered this provider with `models` or
+   * `oauth.modifyModels` (the bridge's own registrations excluded); Endpoint /
+   * Models / JSON stay read-only. See change: add-provider-advanced-settings (D2).
+   */
+  modelsSetByExtension?: true;
+  /** Base provider id when this id is a `providers.json` copy (`copyOf`). */
+  copyOf?: string;
+  /**
+   * Copy-row warning. `needs_key`: base not signed in / key unresolvable in the
+   * session; `name_taken`: id now used by a pi built-in (copy not registered);
+   * `command_key`: base key is a command (server-side warning, set by the server).
+   */
+  rowWarning?: "needs_key" | "command_key" | "name_taken";
 }
 
 /** Role assignment info (from pi-flows role-manager) */
@@ -1013,6 +1089,60 @@ export interface OpenSpecChange {
    * OpenSpec actions are blocked for this change. See change: use-openspec-status-all.
    */
   error?: { code: string; message: string };
+  /**
+   * Computed change-to-change dependency graph entry (declared + inferred edges,
+   * waves, validator issues). Absent on the fallback poll path (CLI without
+   * `status --all`). See change: add-openspec-change-dependencies.
+   */
+  dependencies?: ChangeDependencies;
+}
+
+/** Where a dependency edge came from. */
+export type DependencyEdgeSource = "declared" | "inferred-text" | "inferred-capability";
+
+/** One `blocked by` edge of a change. `satisfied` = the blocker is archived. */
+export interface DependencyEdge {
+  /** The blocking change name. */
+  change: string;
+  source: DependencyEdgeSource;
+  /** Declared reason, matched proposal line (≤ 200 chars) or capability name. */
+  reason?: string;
+  state: "open" | "satisfied";
+}
+
+export type DependencyIssueCode =
+  | "invalid-file"
+  | "self-reference"
+  | "cycle"
+  | "blocked-by-cycle"
+  | "unknown-change"
+  | "conflicting-entry"
+  | "duplicate-capability";
+
+export interface DependencyIssue {
+  severity: "error" | "warning";
+  code: DependencyIssueCode;
+  message: string;
+  /** Canonical cycle path (`cycle` only), e.g. `["a", "b", "a"]`. */
+  path?: string[];
+  /** Other change names involved (`duplicate-capability`, `unknown-change`, `conflicting-entry`). */
+  with?: string[];
+}
+
+/** Computed dependency entry of one active change. See change: add-openspec-change-dependencies. */
+export interface ChangeDependencies {
+  /** Whether `dependencies.yaml` exists for the change. */
+  hasFile: boolean;
+  blockedBy: DependencyEdge[];
+  /** Active changes with an open edge to this one (computed inverse). */
+  blocks: string[];
+  /** Non-blocking references (declared `related` + backticked prose mentions). */
+  related: string[];
+  /** Active changes sharing a capability delta (undirected, never blocking). */
+  overlaps: string[];
+  /** Execution wave (1 = no open blockers); `null` for cycle members and their dependents. */
+  wave: number | null;
+  issues: DependencyIssue[];
 }
 
 /** Schema version for the per-repo OpenSpec groups file at
@@ -1355,10 +1485,13 @@ export interface OpenSpecData {
    */
   hasOpenspecDir?: boolean;
   /**
-   * Whether `<configRoot>/.pi/skills/openspec-explore/` exists — i.e. will
+   * Whether `<configRoot>/.pi/skills/openspec-explore/` OR
+   * `<configRoot>/.agents/skills/openspec-explore/` exists — i.e. will
    * `/skill:openspec-explore` resolve. Resolved at the cwd's config root
    * (main checkout for a worktree) because `.pi/skills/openspec-*` is
-   * gitignored and never checks out into a worktree.
+   * gitignored and never checks out into a worktree; the shared
+   * `.agents/skills/` layout is committed but is still answered at the config
+   * root only (no ancestor walk).
    *
    * Optional for backwards compatibility — absence means "unknown, infer
    * nothing". See change: add-openspec-init-affordances.
@@ -1415,6 +1548,18 @@ export interface OpenSpecWorkflowSchemaStatus {
    * See change: add-pi-spec-driven-schema.
    */
   projectSchemas: string[];
+  /**
+   * Members of `affectedChanges` without a regular `dependencies.yaml`; with
+   * patch v2 they stay in planning until they declare. Absent until the server
+   * computes it. See change: add-openspec-change-dependencies.
+   */
+  undeclaredChanges?: string[];
+  /**
+   * True when the pending `outdated` update lifts the installed stamp across the patch that adds the
+   * required `dependencies` artifact; gates the Update dialog's "return to planning" message.
+   * See change: add-openspec-change-dependencies.
+   */
+  raisesToDependencies?: boolean;
 }
 
 /** OpenSpec workflow phase detected from tool calls */
@@ -1507,187 +1652,19 @@ export interface InlineTerminalCloseData {
 /** Data payload for command_feedback dashboard events */
 export interface CommandFeedbackData {
   command: string;
-  status: "started" | "completed" | "error";
+  /**
+   * `deferred` is non-terminal: a `/reload` queued until its busy session is
+   * idle; its single terminal `completed`/`error` follows.
+   * See change: fix-reload-during-run.
+   */
+  status: "started" | "completed" | "error" | "deferred";
   message?: string;
-}
-
-// ── Flow Dashboard Types ────────────────────────────────────────────
-
-/** Status of a flow agent card */
-export type FlowAgentStatus = "pending" | "running" | "complete" | "error" | "blocked";
-
-/** A recent tool call displayed on an agent card */
-export interface FlowRecentTool {
-  toolName: string;
-  inputPreview: string;
-}
-
-/** Detail history entry for agent detail view */
-export type FlowDetailEntry =
-  | { kind: "tool"; toolName: string; input: unknown; output?: unknown; isError: boolean }
-  | { kind: "text"; text: string }
-  | { kind: "thinking"; text: string }
-  | { kind: "error"; text: string };
-
-/** Agent card config from pi-flows AgentConfig (minimal subset) */
-export interface FlowAgentCardConfig {
-  name: string;
-  description?: string;
-  model?: string;
-  card?: { label?: string; metric?: string; role?: string };
-  sourcePath?: string;
-}
-
-/** First-class node-kind discriminator emitted by every pi-flows executor.
- *  Decided once at the node's started event; carried on the event payload so it
- *  persists + replays. Distinct from FlowDetailEntry.kind (text|thinking|tool|error).
- *  See change: rework-flows-plugin-for-new-pi-flows (consumes pi-flows surface-node-kind). */
-export type NodeKind =
-  | "agent"
-  | "agent-decision"
-  | "code"
-  | "code-decision"
-  | "fork";
-
-/** Per-agent (per-step) state tracked in flow state */
-export interface FlowAgentState {
-  agentName: string;
-  stepId: string;
-  /** Step type from the flow config (agent, fork, agent-decision, etc.) */
-  stepType?: string;
-  /** Node-kind from the lifecycle started event; selects the card renderer. */
-  nodeKind?: NodeKind;
-  /** Failure outcome from the completion event: routed-soft vs flow-halting-hard. */
-  outcome?: "success" | "soft" | "hard";
-  /** Typed outputs from the completion event (code/agent contract). */
-  typedOutputs?: Record<string, string>;
-  /** Chosen branch label for code-decision / agent-decision nodes. */
-  branch?: string;
-  /** Resolved handler target path for code / code-decision nodes (from started). */
-  codeTarget?: string;
-  status: FlowAgentStatus;
-  label?: string;
-  model?: string;
-  resolvedModel?: string;
-  cardRole?: string;
-  blockedBy: string[];
-  tokens?: { input: number; output: number };
-  /** Accumulated per-agent USD cost from `flow_agent_complete` (`result.cost`).
-   *  Sibling of `tokens`; `undefined` when the session predates cost surfacing. */
-  cost?: number;
-  duration?: number;
-  summary?: string;
-  files?: string[];
-  recentTools: FlowRecentTool[];
-  detailHistory: FlowDetailEntry[];
-  loopIteration?: number;
-  loopMax?: number;
-  sourcePath?: string;
-  runCount?: number;
-}
-
-/** Overall flow execution status. `interrupted` = orphaned run reconciled on resume
- *  (pi-flows clear-orphaned synthesized terminal). */
-export type FlowStatus = "running" | "success" | "error" | "aborted" | "interrupted";
-
-/** Flow execution state tracked client-side by the event reducer */
-export interface FlowState {
-  flowName: string;
-  task: string;
-  status: FlowStatus;
-  autonomousMode: boolean;
-  /** Path to the flow YAML file (for YAML viewer) */
-  flowSource?: string;
-  /** Ordered map — insertion order matches step order from flow config */
-  agents: Map<string, FlowAgentState>;
-  /** All steps from the flow configuration — used for DAG graph rendering.
-   *  Includes non-agent steps (fork, agent-decision, code-decision). `branches`
-   *  carries decision routing (label → target) emitted by `flow:flow-started`. */
-  dagSteps?: Array<{ id: string; stepType: string; agent?: string; blockedBy: string[]; branches?: Record<string, string>; onComplete?: string; onError?: string }>;
-  /** Set after flow_complete event */
-  flowResult?: Record<string, unknown>;
-
-  /** Next flow to run (workflow stage resolution) */
-  nextStep?: string | null;
-  /** Pre-computed summary stats */
-  summaryStats?: {
-    agentCount: number;
-    duration: string;
-    fileCount: number;
-    perAgent: Array<{ name: string; status: string; fileCount: number }>;
-  };
-}
-
-// ── Architect Dashboard Types ───────────────────────────────────────
-
-/** Phase of the architect lifecycle */
-export type ArchitectPhase = "context" | "designing" | "preview" | "complete" | "cancelled";
-
-/** Agent entry tracked during architect design */
-export interface ArchitectAgentEntry {
-  name: string;
-  type: "built-in" | "local" | "custom";
-  status: "pending" | "creating" | "done" | "error";
-  statusText?: string;
-  /** Raw markdown source from agent_write (only for custom agents) */
-  source?: string;
-}
-
-/** Step in the designed flow DAG */
-export interface ArchitectDagStep {
-  id: string;
-  agentName?: string;
-  blockedBy: string[];
-  /** Step type — matches flow engine step types */
-  stepType?: "agent" | "fork" | "conditional" | "agent-decision" | "agent-loop-decision";
-  /** For loop steps: the step ID to loop back to */
-  loopTarget?: string;
-  /** For loop steps: the step ID to continue to after exiting the loop */
-  exitTarget?: string;
-}
-
-/** Parsed flow metadata from architect preview */
-export interface ArchitectParsedFlow {
-  name: string;
-  description: string;
-  maxConcurrent: number;
-  steps: ArchitectDagStep[];
-}
-
-/** Architect state tracked client-side by the architect reducer */
-export interface ArchitectPrompt {
-  id: string;
-  type: "select" | "input" | "confirm";
-  question: string;
-  options?: string[];
-  defaultValue?: string;
-}
-
-export interface ArchitectState {
-  phase: ArchitectPhase;
-  architectMode: "new" | "edit";
-  flowName: string;
-  /** Resolved model ID (e.g., "anthropic/claude-opus-4-6") */
-  resolvedModel?: string;
-  /** Model alias (e.g., "@planning") */
-  modelAlias?: string;
-  agents: ArchitectAgentEntry[];
-  dagSteps: ArchitectDagStep[];
-  parsedFlows: ArchitectParsedFlow[];
-  lastToolCall: { toolName: string; inputPreview: string } | null;
-  /** Rolling window of recent tool calls for card display */
-  recentTools: FlowRecentTool[];
-  /** Full detail history (tool calls, text, thinking) for detail view */
-  detailHistory: FlowDetailEntry[];
-  iteration: number;
-  catalogSummary?: string;
-  error?: string;
-  /** Pending architect prompt (Save/Replan/Cancel etc.) rendered in widget bar */
-  pendingPrompt: ArchitectPrompt | null;
-  /** Raw flow YAML content for the YAML viewer */
-  flowYamlContent?: string;
-  /** Whether the last flow_write succeeded (file written to disk) */
-  flowWriteStatus?: "written" | "validation-error";
+  /**
+   * Set by a bridge on a `/reload` `error` that pi refused because it was
+   * streaming or compacting. The server re-queues the reload instead of
+   * treating it as terminal. See change: fix-reload-during-run.
+   */
+  busy?: true;
 }
 
 /** REST API response envelope */

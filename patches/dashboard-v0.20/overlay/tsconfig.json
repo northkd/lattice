@@ -9,6 +9,7 @@
     ],
     "outDir": "dist",
     "rootDir": ".",
+    "allowImportingTsExtensions": true,
     "paths": {
       "@blackbelt-technology/pi-dashboard-speed-plugin": [
         "./extras/speed-plugin/src/index.tsx"
@@ -40,6 +41,10 @@
     "node_modules",
     "dist",
     "packages/*/dist",
-    "packages/team-app"
+    "packages/team-app",
+    "packages/openspec-pipeline",
+    "packages/docs-site",
+    "packages/dashboard-plugin-runtime/src/__tests__/fixtures/client-preset",
+    "packages/context-manager"
   ]
 }

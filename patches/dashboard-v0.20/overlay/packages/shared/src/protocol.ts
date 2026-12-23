@@ -1,7 +1,9 @@
 /**
  * Extension ↔ Server WebSocket protocol messages.
  */
-import type { AutoNamerPersistedState, CommandInfo, ContextUsage, DashboardEvent, DecoratorDescriptor, ExtensionUiModule, FileEntry, FlowInfo, FollowUpEntryView, GitPrChecks, GitPrState, ImageContent, ModelInfo, NotifyLevel, OpenSpecPhase, PiSessionInfo, ProviderInfo, RoleInfo, SessionDriver, SessionSource, TurnUsage } from "./types.js";
+
+import type { BtwHandoffMode, BtwOp, BtwStateSnapshot } from "./btw.js";
+import type { AutoNamerPersistedState, CommandInfo, ContextUsage, DashboardEvent, DecoratorDescriptor, ExtensionUiModule, FileEntry, FollowUpEntryView, GitPrChecks, GitPrState, ImageContent, ModelInfo, NotifyLevel, OpenSpecPhase, PidNamespace, PiSessionInfo, ProviderInfo, RoleInfo, SessionDriver, SessionSource, SteerEntryView, TurnUsage } from "./types.js";
 import type { UsageTotals } from "./usage-totals.js";
 import type { ThinkingTranslationFrame } from "./thinking-translation.js";
 
@@ -19,7 +21,8 @@ export type { NotifyLevel };
 export interface QueueUpdateToServerMessage {
   type: "queue_update";
   sessionId: string;
-  steering: string[];
+  /** Bridge-held steer views; a plain string is a legacy bridge entry (one release). See change: bridge-owned-cancellable-steer. */
+  steering: (SteerEntryView | string)[];
   /** Entry views: text + image COUNT. Image bytes never cross the wire (design D2). */
   followUp: FollowUpEntryView[];
 }
@@ -101,7 +104,15 @@ export type BridgeDiagnosticEvent =
    * rate-limited skipped / discarded / dropped-update counters. `detail` is
    * human text. See change: add-acp-session-driver (D5, D6).
    */
-  | "acp";
+  | "acp"
+  /**
+   * The bridge shortened or withheld an outbound frame over its 64 MiB frame
+   * cap. Aggregated per frame `type` / `eventType`; `detail` =
+   * `type=<t> eventType=<e|-> count=<n> bytes=<max|unserializable> stage=<1-5|-> sent=<n|withheld> cap=<cap>[ origin=<sessionId>]`
+   * (`origin` = the frame's own session when it differs from the routing session after a switch).
+   * See change: bound-bridge-event-payloads (D4).
+   */
+  | "frame_oversize";
 
 /**
  * Bridge -> server: how this bridge chose its endpoint, and every refusal to
@@ -149,9 +160,28 @@ export interface SessionRegisterMessage {
   cwd: string;
   name?: string;
   source: SessionSource;
+  /**
+   * Declared by a bridge that enforced TLS certificate validation on this (TLS)
+   * connection. Absent on plain `ws`, the local socket and old bridges.
+   * See change: prove-vault-bridge-tls (D7).
+   */
+  certValidation?: "enforced";
   /** Bridge extension identity (D8). Absent on pre-overlay bridges. */
   extensionIdentity?: BridgeExtensionIdentity;
+  /**
+   * Optional session capabilities. `btw: 1` = the bridge runs the side-thread
+   * controller and has rebuilt its thread (omitted until hydration finishes,
+   * and in team-confined sessions). Absent on old bridges.
+   * See change: add-btw-side-thread (design D2).
+   */
+  capabilities?: SessionCapabilities;
   model?: string;
+  /**
+   * The model's real context window as pi reports it. Only sent beside `model`
+   * (never on the provisional register). Untrusted; the server validates it.
+   * See change: authoritative-context-window.
+   */
+  contextWindow?: number;
   thinkingLevel?: string;
   sessionFile?: string;
   sessionDir?: string;
@@ -178,6 +208,12 @@ export interface SessionRegisterMessage {
   liveTailOpen?: boolean;
   /** OS process ID of the pi agent — used for force-kill escalation */
   pid?: number;
+  /**
+   * Which pid namespace `pid` belongs to (built by `buildPidNamespace()`).
+   * Absent from a legacy bridge. The server resolves the pid's target from it
+   * before any probe or signal. See change: scope-pids-to-namespace.
+   */
+  pidNamespace?: PidNamespace;
   /**
    * Server-minted spawn correlation token. Bridge populates this from
    * `process.env.PI_DASHBOARD_SPAWN_TOKEN` IFF this is the first register
@@ -315,19 +351,6 @@ export interface ProcessMetrics {
    */
   refusedInboundFrames?: number;
   /**
-   * Subagent-tick throttle counters (change: reduce-bridge-tick-bandwidth, D6).
-   * Cumulative for the bridge's lifetime. `tickForwarded`/`tickCoalesced`
-   * describe the throttle's visible work; `tickDiscardedAtTerminal` and
-   * `tickDroppedNotReady` are its ONLY two information-loss modes and are
-   * otherwise entirely invisible in production. Ride the existing heartbeat
-   * metrics transport rather than a new one, and land on `/api/health` both
-   * per-session (via `agents[]`) and summed.
-   */
-  tickForwarded?: number;
-  tickCoalesced?: number;
-  tickDiscardedAtTerminal?: number;
-  tickDroppedNotReady?: number;
-  /**
    * Plugin event-forward registry counters (change:
    * add-plugin-bridge-contributions, D3/D4). `pluginForwardDeclared` is a gauge
    * of accepted plugin channels; the rest are cumulative. `pluginForwardDropped`
@@ -339,19 +362,12 @@ export interface ProcessMetrics {
   pluginForwardRetained?: number;
   pluginForwardDropped?: number;
   /**
-   * Subagent fan-out admission counters (change:
-   * bound-subagent-fanout-under-host-pressure, D7). Cumulative for the bridge's
-   * lifetime. `fanoutAdmitted` are calls the gate admitted; `fanoutRefused` are
-   * refusals by any cause, of which `fanoutSaturationRefused` were caused by
-   * resource saturation rather than the static cap. The refusals are ALSO
-   * written to the durable session record, because the failure mode this
-   * capability addresses ends with the process gone and these live counters
-   * vanish with it. Ride the existing heartbeat metrics transport rather than a
-   * new one.
+   * Plugin tool-update filter counters (change: move-subagents-to-plugin, D5):
+   * declared filters (gauge), refused declarations and applied drops (cumulative).
    */
-  fanoutAdmitted?: number;
-  fanoutRefused?: number;
-  fanoutSaturationRefused?: number;
+  toolUpdateFilterDeclared?: number;
+  toolUpdateFilterRefused?: number;
+  toolUpdateFilterApplied?: number;
   /**
    * V8 heap ceiling of this process in bytes (`v8.getHeapStatistics()
    * .heap_size_limit`). Without it `heapUsed` is unreadable: "148 MB" means
@@ -403,6 +419,37 @@ export interface SessionHeartbeatMessage {
    * See change: fix-stuck-streaming-status-latch.
    */
   agentRunning?: boolean;
+  /**
+   * True from `agent_end` until `agent_settled` (pi's retry/settle gap).
+   * Optional: a bridge that never sends it is "old" and settling never makes
+   * its session busy. The watchdog ignores it. See change: fix-reload-during-run.
+   */
+  settling?: boolean;
+  /**
+   * Detached work still running after the parent turn (flows, background
+   * subagents), collected from the additive `dashboard:background-work`
+   * probe. `kind` is plugin-defined; core reads only `count > 0`. Absent ⇒
+   * the server keeps its stored value. See change: fix-reload-during-run.
+   */
+  backgroundWork?: BackgroundWorkEntry[];
+  /** Bridge clock (ms) when the heartbeat's state was sampled. See change: fix-reload-during-run. */
+  sampledAt?: number;
+}
+
+/**
+ * In-process `pi.events` channel the core bridge emits synchronously with a
+ * `{ entries: BackgroundWorkEntry[] }` payload; every responder PUSHES its own
+ * entry (never assigns). See change: fix-reload-during-run.
+ */
+export const BACKGROUND_WORK_PROBE = "dashboard:background-work";
+/** Emitted by a responder when its count changes; triggers an immediate heartbeat. */
+export const BACKGROUND_WORK_CHANGED = "dashboard:background-work-changed";
+
+/** One background-work report on `session_heartbeat`. See change: fix-reload-during-run. */
+export interface BackgroundWorkEntry {
+  kind: string;
+  count: number;
+  label?: string;
 }
 
 export interface EventForwardMessage {
@@ -417,6 +464,23 @@ export interface EventForwardMessage {
    * See change: fix-large-session-resume-replay (D1).
    */
   replay?: true;
+  /**
+   * Stamped by the bridge's plugin forward registry on every plugin-declared
+   * forward. The server rejects an event of a manifest-owned type whose stamp
+   * is not the owner. See change: move-subagents-to-plugin (D1).
+   */
+  pluginId?: string;
+}
+
+/**
+ * Server → bridge, on every `session_register`: the plugin ownership table built
+ * from loaded manifests (event-type pattern → pluginId, claimed tool → pluginId).
+ * See change: move-subagents-to-plugin (D1).
+ */
+export interface PluginOwnershipMessage {
+  type: "plugin_ownership";
+  eventTypes: Record<string, string>;
+  toolClaims: Record<string, string>;
 }
 
 /**
@@ -446,12 +510,6 @@ export interface CommandsListMessage {
   type: "commands_list";
   sessionId: string;
   commands: CommandInfo[];
-}
-
-export interface FlowsListMessage {
-  type: "flows_list";
-  sessionId: string;
-  flows: FlowInfo[];
 }
 
 export interface ExtensionUiRequestMessage {
@@ -487,6 +545,28 @@ export interface UsageRecordedMessage {
   model?: string;
   /** pi entry id the usage came from (diagnostics). */
   entryId?: string;
+}
+
+/**
+ * Bridge -> server -> browser: numbers-only breakdown of what fills the
+ * session's baseline context (system prompt, tools, AGENTS.md, skills).
+ * Sizes are JS string lengths (chars); the client shows `≈ceil(chars/4)`.
+ * No prompt/tool/skill text is ever carried. Top-level message (an older
+ * server ignores it). See change: add-context-breakdown-view (design D7).
+ */
+export interface ContextBreakdownMessage {
+  type: "context_breakdown";
+  sessionId: string;
+  /** Epoch ms. */
+  measuredAt: number;
+  model?: string;
+  chars: { systemPrompt: number; tools: number; projectContext: number; skills: number };
+  /** Unfolded totals. */
+  counts: { tools: number; contextFiles: number; skills: number };
+  tools: { name: string; kind: "builtin" | "sdk" | "extension" | "unknown"; package?: string; chars: number; folded?: true }[];
+  contextFiles: { path: string; chars: number; folded?: true }[];
+  skills: { name: string; chars: number; folded?: true }[];
+  systemBlocks: { label: string; kind: "content" | "section" | "other"; chars: number; folded?: true }[];
 }
 
 export interface FilesListMessage {
@@ -684,6 +764,12 @@ export interface ModelUpdateMessage {
   type: "model_update";
   sessionId: string;
   model: string;
+  /**
+   * The model's real context window as pi reports it (positive finite number).
+   * Absent on old bridges and when pi has no valid value. Untrusted: the server
+   * validates it. See change: authoritative-context-window.
+   */
+  contextWindow?: number;
   thinkingLevel?: string;
 }
 
@@ -698,21 +784,6 @@ export interface FirstMessageUpdateMessage {
   firstMessage: string;
 }
 
-export interface RolesListMessage {
-  type: "roles_list";
-  sessionId: string;
-  roles: Record<string, string>;
-  presets: Array<{ name: string; roles: Record<string, string> }>;
-  activePreset: string | null;
-  /**
-   * Built-in (seeded default) role names, sourced server-side from
-   * DEFAULT_ROLE_NAMES. The client classifies a role as custom iff its name
-   * ∉ builtinRoleNames. Additive; older clients ignore it.
-   * See change: add-custom-roles-ui (design D2).
-   */
-  builtinRoleNames?: string[];
-}
-
 export interface ExtensionUiDismissMessage {
   type: "extension_ui_dismiss";
   sessionId: string;
@@ -723,6 +794,10 @@ export interface SpawnNewSessionMessage {
   type: "spawn_new_session";
   sessionId: string;
   cwd: string;
+  /** Requesting session's current `provider/id`; omitted when unknown. See change: add-spawn-model-choice (D5). */
+  model?: string;
+  /** Requesting session's current thinking level; sent only together with `model`. */
+  thinkingLevel?: string;
 }
 
 // ── PromptBus protocol messages ─────────────────────────────────────
@@ -845,6 +920,53 @@ export interface PathGrantRequestMessage {
   subject: string;
 }
 
+/**
+ * Bridge → server: ask for a stable preview base path for a loopback `port` (D9). The bridge's authenticated
+ * socket is the principal; the server decides (`control` tier, a connected tier-5 viewer, bounds) and the bridge
+ * only forwards the answer. See change: serve-live-previews-on-capability-origin.
+ */
+export interface PreviewPathRequestMessage {
+  type: "preview_path_request";
+  requestId: string;
+  sessionId: string;
+  port: number;
+}
+/** Server → bridge: answer to a {@link PreviewPathRequestMessage}. `path: null` ⇒ no reservation was made. */
+export interface PreviewPathResultMessage {
+  type: "preview_path_result";
+  requestId: string;
+  path: string | null;
+  expiresAt?: number;
+  tier5Viewers: boolean;
+  error?: "insufficient_scope" | "reservation_limit" | "invalid_port" | "session_mismatch";
+}
+/** Bridge → server: drop the unbound reservation made for `requestId` (the tool aborted / started at root). */
+export interface PreviewPathReleaseMessage {
+  type: "preview_path_release";
+  requestId: string;
+  sessionId: string;
+}
+/**
+ * Bridge → server: a serve tool started a loopback server (`mockup:served`); ask the dashboard to surface the existing
+ * confirm chip for it (R4). The server takes the session from the connection (never this body), re-validates `port` and
+ * `path`, refuses a dashboard-own or pool port and probes nothing before the human taps.
+ * See change: enable-remote-preview-origins-by-default (D5).
+ */
+export interface CanvasServerDeclareMessage {
+  type: "canvas_server_declare";
+  requestId: string;
+  sessionId: string;
+  port: number;
+  /** URL path the tool would hand out: starts with `/`, no `?`/`#`/control characters/`..`, ≤ 256. */
+  path?: string;
+  title?: string;
+}
+/** Server → bridge: answer to a {@link CanvasServerDeclareMessage}; `ok:false` = no chip surfaced. */
+export interface CanvasServerDeclareResultMessage {
+  type: "canvas_server_declare_result";
+  requestId: string;
+  ok: boolean;
+}
 /** Server → bridge: outcome of a {@link PathGrantRequestMessage}. */
 export interface PathGrantResultMessage {
   type: "path_grant_result";
@@ -899,10 +1021,17 @@ export interface VaultSyncRequestMessage {
   type: "vault_sync_request";
   sessionId: string;
   cwd?: string;
-  /** Raw `git remote get-url origin` of `cwd`; absent when there is no readable origin. The hub normalises it. */
+  /**
+   * `git remote get-url origin` of `cwd` in its RAW shape (never normalised), with URL userinfo
+   * stripped by the bridge (`http(s)`: all userinfo; `ssh://`: password only). Absent when there is no
+   * readable origin, or the remote carries userinfo but cannot be parsed. The hub strips again on
+   * receipt (old bridges) and normalises it once. See change: harden-bridge-inbound-and-discovery (D18).
+   */
   origin?: string;
   tracked: string[];
   reason: "connect" | "startup" | "reload" | "new" | "resume" | "fork";
+  /** See `SessionRegisterMessage.certValidation`. See change: prove-vault-bridge-tls (D7). */
+  certValidation?: "enforced";
 }
 
 /**
@@ -919,6 +1048,8 @@ export interface VaultSnapshotMessage {
   /** Present only when `status === "ok"`. */
   entries: Array<{ name: string; value: string }>;
   graceHours: number;
+  /** Which proof a refused (`denied`) session is missing; never a value. See change: prove-vault-bridge-tls (D8). */
+  trustDetail?: import("./vault-delivery.js").VaultTrustDetail;
 }
 
 /** Bridge → server: how each granted name was applied (names and outcomes only). */
@@ -1092,6 +1223,64 @@ export interface PluginRequestMessage {
   payload: unknown;
 }
 
+/**
+ * Sudo credential prompt (bridge ↔ server). The password only ever rides
+ * `SudoCredentialResponseServerMessage`; it is never stored, logged or replayed.
+ * `callId` is a per-prompt unguessable random, distinct from any `toolCallId`.
+ * See change: add-sudo-credential-prompt.
+ */
+export interface SudoCredentialRequestMessage {
+  type: "sudo_credential_request";
+  sessionId: string;
+  callId: string;
+  /** Every bash/user_bash command in flight at request time, in full (never truncated). */
+  commands: string[];
+  /** sudo's prompt text, already escaped and middle-truncated by the bridge (inert text). */
+  prompt: string;
+  /** Characters removed from the middle of `prompt`; 0 when not truncated. */
+  promptTruncated?: number;
+}
+
+/** Cache metadata only (expiry), never the password. `null` = nothing cached. */
+export interface SudoCredentialCacheMessage {
+  type: "sudo_credential_cache";
+  sessionId: string;
+  expiresAt: number | null;
+}
+
+/** Bridge-side dismissal of the pending prompt (helper gone, tool call ended, timeout). */
+export interface SudoCredentialDismissMessage {
+  type: "sudo_credential_dismiss";
+  sessionId: string;
+  callId: string;
+}
+
+export interface SudoCredentialResponseServerMessage {
+  type: "sudo_credential_response";
+  sessionId: string;
+  callId: string;
+  password: string;
+  /**
+   * Optional per-answer remember window in minutes ("Remember for"). Clamped to
+   * 0..min(`cacheMinutes`, 60) by the relay and the bridge; absent = configured `cacheMinutes`; 0 = don't remember.
+   */
+  rememberMinutes?: number;
+}
+
+export interface SudoCredentialCancelServerMessage {
+  type: "sudo_credential_cancel";
+  sessionId: string;
+  callId: string;
+  /** Absent = operator Cancel (sticky for the tool calls in flight); present = non-sticky refusal. */
+  reason?: "unanswerable";
+}
+
+export interface SudoCredentialForgetServerMessage {
+  type: "sudo_credential_forget";
+  sessionId: string;
+}
+
+
 export type ExtensionToServerMessage =
   | ThinkingTranslationFrame
   | SessionMovedMessage
@@ -1101,7 +1290,6 @@ export type ExtensionToServerMessage =
   | SessionHeartbeatMessage
   | EventForwardMessage
   | CommandsListMessage
-  | FlowsListMessage
   | ExtensionUiRequestMessage
   | FilesListMessage
   | GitInfoUpdateMessage
@@ -1115,14 +1303,19 @@ export type ExtensionToServerMessage =
   | NotifyMessage
   | PromptDismissMessage
   | PromptCancelMessage
+  | SudoCredentialRequestMessage
+  | SudoCredentialCacheMessage
+  | SudoCredentialDismissMessage
   | PathGrantRequestMessage
+  | PreviewPathRequestMessage
+  | PreviewPathReleaseMessage
+  | CanvasServerDeclareMessage
   | PathYoloRequestMessage
   | VaultSyncRequestMessage
   | VaultReportMessage
   | PathGateRefusalMessage
   | ReplayCompleteMessage
   | FirstMessageUpdateMessage
-  | RolesListMessage
   | SpawnNewSessionMessage
   | ProcessListMessage
   | UiModulesListMessage
@@ -1143,7 +1336,55 @@ export type ExtensionToServerMessage =
   | InboundDropReportMessage
   | BridgeDiagnosticMessage
   | TranscriptChunkMessage
-  | UsageRecordedMessage;
+  | UsageRecordedMessage
+  | ContextBreakdownMessage
+  | BtwStateMessage
+  | BtwDeltaMessage;
+
+/** Session capabilities reported in `session_register`. See change: add-btw-side-thread. */
+export interface SessionCapabilities {
+  btw?: 1;
+}
+
+/**
+ * Side-thread command fields (browser → server → bridge). `text` = question
+ * (`ask`, `new`); `mode` + `instructions` for `handoff_prepare`; `handoffId`
+ * for `handoff_confirm`. See change: add-btw-side-thread.
+ */
+export interface BtwCommandFields {
+  op: BtwOp;
+  text?: string;
+  mode?: BtwHandoffMode;
+  instructions?: string;
+  handoffId?: string;
+}
+
+/** Server → bridge: forwarded side-thread command. */
+export interface BtwCommandToExtensionMessage extends BtwCommandFields {
+  type: "btw_command";
+  sessionId: string;
+}
+
+/**
+ * Bridge → server (and server → browser, same shape): the authoritative
+ * side-thread state, sent after every change and on every (re)connect.
+ */
+export interface BtwStateMessage {
+  type: "btw_state";
+  sessionId: string;
+  state: BtwStateSnapshot;
+}
+
+/** Bridge → server (and server → browser): one streamed answer delta. */
+export interface BtwDeltaMessage {
+  type: "btw_delta";
+  sessionId: string;
+  threadId: string;
+  turnId: string;
+  /** 1-based, per turn. */
+  seq: number;
+  delta: string;
+}
 
 
 /**
@@ -1375,12 +1616,6 @@ export interface StopAfterTurnExtensionMessage {
   sessionId: string;
 }
 
-export interface FlowControlExtensionMessage {
-  type: "flow_control";
-  sessionId: string;
-  action: "abort" | "toggle_autonomous" | "dismiss_summary";
-}
-
 // LoadSessionEventsMessage removed — server loads directly via DirectoryService
 
 export interface HeartbeatAckMessage {
@@ -1401,11 +1636,6 @@ export interface RegisterRejectedExtensionMessage {
   type: "register_rejected";
   sessionId: string;
   reason: string;
-}
-
-export interface RequestFlowsRefreshMessage {
-  type: "request_flows_refresh";
-  sessionId: string;
 }
 
 export interface CredentialsUpdatedMessage {
@@ -1439,67 +1669,6 @@ export interface McpTokenMintedExtensionMessage {
    * See change: migrate-mcp-to-pi-builtin (D1).
    */
   url?: string;
-}
-
-export interface FlowManagementExtensionMessage {
-  type: "flow_management";
-  sessionId: string;
-  action: "run" | "new" | "edit" | "delete" | "set-edit-mode";
-  flowName?: string;
-  task?: string;
-  description?: string;
-  /** For action "set-edit-mode": toggles pi-flows `flows.editFlow`. */
-  enabled?: boolean;
-}
-
-export interface ArchitectPromptResponseExtensionMessage {
-  type: "architect_prompt_response";
-  sessionId: string;
-  promptId: string;
-  answer?: string;
-  cancelled?: boolean;
-}
-
-export interface RoleSetExtensionMessage {
-  type: "role_set";
-  sessionId: string;
-  role: string;
-  modelId: string;
-}
-
-export interface RolePresetLoadExtensionMessage {
-  type: "role_preset_load";
-  sessionId: string;
-  presetName: string;
-}
-
-export interface RolePresetSaveExtensionMessage {
-  type: "role_preset_save";
-  sessionId: string;
-  presetName: string;
-}
-
-export interface RolePresetDeleteExtensionMessage {
-  type: "role_preset_delete";
-  sessionId: string;
-  presetName: string;
-}
-
-/**
- * Human-facing removal of a CUSTOM role. Routed to the `roles:remove` handler
- * which purges the name from the schema, active map, and every preset in one
- * atomic write. Built-in names are rejected server-side.
- * See change: add-custom-roles-ui (design D3).
- */
-export interface RoleRemoveExtensionMessage {
-  type: "role_remove";
-  sessionId: string;
-  role: string;
-}
-
-export interface RequestRolesMessage {
-  type: "request_roles";
-  sessionId: string;
 }
 
 export interface KillProcessMessage {
@@ -1596,6 +1765,19 @@ export interface RemoveFollowupEntryToExtensionMessage {
   index: number;
 }
 
+/** Cancel one bridge-held steer by id. See change: bridge-owned-cancellable-steer. */
+export interface RemoveSteeringEntryToExtensionMessage {
+  type: "remove_steering_entry";
+  sessionId: string;
+  id: string;
+}
+
+/** Cancel every bridge-held steer. See change: bridge-owned-cancellable-steer. */
+export interface ClearSteeringEntriesToExtensionMessage {
+  type: "clear_steering_entries";
+  sessionId: string;
+}
+
 export interface PromoteFollowupEntryToExtensionMessage {
   type: "promote_followup_entry";
   sessionId: string;
@@ -1642,11 +1824,18 @@ export interface PluginEmitEventExtensionMessage {
  * whenever the value changes (`piGateway.broadcast`). The bridge gates its
  * automatic session naming on `autoNameSessions`. See change:
  * add-auto-session-naming.
+ *
+ * Both fields are optional on the wire: senders send the full snapshot, and
+ * the bridge applies each field only when it is a boolean, so an older server
+ * or a partial message never resets the other value. See change:
+ * retire-anthropic-messages-bridge (design D3).
  */
 export interface PreferencesUpdateExtensionMessage {
   type: "preferences_update";
   /** Global auto-naming toggle; bridge attempts naming only when true. */
-  autoNameSessions: boolean;
+  autoNameSessions?: boolean;
+  /** Claude subscription compat switch; when true the docs-section rewrite applies on anthropic runs. */
+  claudeSubscriptionCompat?: boolean;
 }
 
 /**
@@ -1700,6 +1889,7 @@ export interface ThinkingTranslationSettingsChangedMessage {
 }
 
 export type ServerToExtensionMessage =
+  | PluginOwnershipMessage
   | ThinkingTranslationSettingsChangedMessage
   | ProvisionalAcceptedMessage
   | SessionMoveCommittedMessage
@@ -1722,39 +1912,36 @@ export type ServerToExtensionMessage =
   | ShutdownExtensionMessage
   | StopAfterTurnExtensionMessage
   | GitInfoRefreshExtensionMessage
-  | FlowControlExtensionMessage
   | HeartbeatAckMessage
   | RegisterRejectedExtensionMessage
   | PathGrantResultMessage
+  | PreviewPathResultMessage
+  | CanvasServerDeclareResultMessage
   | PathYoloResultMessage
   | VaultSnapshotMessage
   | DashboardIdentityMessage
-  | RequestFlowsRefreshMessage
   | CredentialsUpdatedMessage
   | McpTokenMintedExtensionMessage
   | PluginReplyMessage
-  | FlowManagementExtensionMessage
-  | ArchitectPromptResponseExtensionMessage
   | PromptResponseServerMessage
-  | RoleSetExtensionMessage
-  | RolePresetLoadExtensionMessage
-  | RolePresetSaveExtensionMessage
-  | RolePresetDeleteExtensionMessage
-  | RoleRemoveExtensionMessage
-  | RequestRolesMessage
+  | SudoCredentialResponseServerMessage
+  | SudoCredentialCancelServerMessage
+  | SudoCredentialForgetServerMessage
   | UiManagementMessage
   | KillProcessMessage
   | ServerRestartingExtensionMessage
   | ClearFollowupEntriesToExtensionMessage
   | EditFollowupEntryToExtensionMessage
   | RemoveFollowupEntryToExtensionMessage
+  | RemoveSteeringEntryToExtensionMessage
+  | ClearSteeringEntriesToExtensionMessage
   | PromoteFollowupEntryToExtensionMessage
   | AttachProposalChangedExtensionMessage
   | PluginEmitEventExtensionMessage
   | PreferencesUpdateExtensionMessage
   | GitCommitDraftMessage
-  | SubagentResyncRequestExtensionMessage
-  | PromptResyncRequestExtensionMessage;
+  | PromptResyncRequestExtensionMessage
+  | BtwCommandToExtensionMessage;
 
 /**
  * Server → extension: request an AI-drafted commit message. The bridge builds
@@ -1785,30 +1972,6 @@ export interface GitCommitDraftResultMessage {
 }
 
 /**
- * Server → extension: forward a browser resync request to the owning bridge.
- * The bridge replies with the latest retained `AgentDetails` snapshot of the
- * running subagent as a synthetic `subagent_started` `event_forward`, or no-ops
- * for an unknown/finished agent. See change: fix-subagent-live-detail-reliability (D2).
- */
-export interface SubagentResyncRequestExtensionMessage {
-  type: "subagent_resync_request";
-  sessionId: string;
-  agentId: string;
-  /**
-   * Correlation token from the requesting browser, echoed by the bridge onto
-   * the reply frame (`__resyncRequestId`) so the server can route the reply to
-   * that one connection. See change: reduce-subagent-details-payload (C5).
-   */
-  requestId?: string;
-  /**
-   * Why this resync fired — `"open"` (user opened the inspector) or
-   * `"cadence"` (the D4 v1 pull loop). Counted separately by the bridge.
-   * See change: reduce-subagent-details-payload (D6, task 9.4).
-   */
-  reason?: "open" | "cadence";
-}
-
-/**
  * Server → extension: ask the session's bridge to re-emit every prompt it is
  * still awaiting an answer for, so a dialog lost to transcript back-pressure or
  * a client state reset can be rebuilt without a page reload. The bridge replies
@@ -1826,5 +1989,4 @@ export interface PromptResyncRequestExtensionMessage {
    */
   requestId?: string;
 }
-
 

@@ -1,14 +1,19 @@
-import { ComposerPanelSlot } from "@blackbelt-technology/dashboard-plugin-runtime";
+import { ComposerPanelSlot } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { LayerPortal } from "@blackbelt-technology/pi-dashboard-client-utils/LayerPortal";
-import type { ProviderRefreshError } from "@blackbelt-technology/pi-dashboard-shared/protocol.js";
+import { useMediaQuery } from "@blackbelt-technology/pi-dashboard-client-utils/useMediaQuery";
+import { parseBtwCommand } from "@blackbelt-technology/pi-dashboard-shared/btw.js";
+import type { ContextBreakdownMessage, ProviderRefreshError } from "@blackbelt-technology/pi-dashboard-shared/protocol.js";
 import type { CommandInfo, FileEntry, ImageContent, ModelInfo, ViewTarget } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import { mdiAlertOctagon, mdiClipboardText, mdiConsole, mdiDotsHorizontal, mdiEyeOutline, mdiFile, mdiFileDocumentOutline, mdiFlag, mdiFlash, mdiFolder, mdiImageOutline, mdiPlaylistPlus, mdiPlus, mdiSendVariant, mdiStop, mdiStopCircleOutline, mdiWeb, mdiWrench } from "@mdi/js";
+import { mdiAlertOctagon, mdiClipboardText, mdiConsole, mdiEyeOutline, mdiFile, mdiFileDocumentOutline, mdiFlash, mdiFolder, mdiImageOutline, mdiLoading, mdiPlus, mdiSendVariant, mdiStop, mdiStopCircleOutline, mdiWeb, mdiWrench } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import React, { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useImagePaste } from "../../hooks/useImagePaste.js";
 import { LIST_POPOVER_MIN_HEIGHT, usePopoverFlip } from "../../hooks/usePopoverFlip.js";
-import type { ChatMessage, PendingPrompt } from "../../lib/chat/event-reducer.js";
 import { isComposerWorking } from "../../lib/chat/composer-liveness.js";
+import { resolveReturn } from "../../lib/chat/enter-key.js";
+import type { ChatMessage, PendingPrompt } from "../../lib/chat/event-reducer.js";
+import { useLineBreakInput } from "../../lib/chat/use-line-break-input.js";
+import { workingStatusLabel } from "../../lib/chat/working-status.js";
 import { useI18n } from "../../lib/i18n/i18n.js";
 import {
   CHAT_COMPOSER_BOUND,
@@ -19,8 +24,10 @@ import { usePopoverBoundary } from "../../lib/state/PopoverBoundaryContext.js";
 import { ImagePreviewStrip } from "../preview/ImagePreviewStrip.js";
 import { ModelSelector } from "../settings/ModelSelector.js";
 import { RolePickNoticeCallout } from "../settings/RolePickNotice.js";
-import { ThinkingLevelSelector } from "../settings/ThinkingLevelSelector.js";
-import { ContextUsageRing } from "./ContextUsageRing.js";
+import { ContextRing } from "../session/ContextRing.js";
+import type { ContextUsageValue } from "../session/ring-math.js";
+import { DELIVERY_ITEM_CLASS, DeliveryChip, type DeliveryMode, DeliveryRadioItems, useMenuKeys } from "./ComposerDeliveryMenu.js";
+import type { BtwComposerProps } from "./useBtwSurface.js";
 
 /** Built-in pi commands available from the dashboard */
 const BUILTIN_COMMANDS: CommandInfo[] = [
@@ -67,8 +74,59 @@ export function parseViewCommand(
   return null;
 }
 
+/**
+ * Side-thread slash commands (`/btw`). Intercepted by the composer (typed `btw_command`, never
+ * `send_prompt`); offered only when the session reports the `btw` capability.
+ * See change: add-btw-side-thread.
+ */
+const BTW_COMMANDS: CommandInfo[] = [
+  { name: "btw", description: "Ask the side thread a question", source: "builtin" },
+  { name: "btw:new", description: "Start a new side thread", source: "builtin" },
+  { name: "btw:clear", description: "Clear the side thread", source: "builtin" },
+  { name: "btw:inject", description: "Send the side thread's exchanges to the main agent", source: "builtin" },
+  { name: "btw:summarize", description: "Send a summary of the side thread to the main agent", source: "builtin" },
+];
+
+/** Route a parsed `/btw…` command to the side thread (typed `btw_command`, never `send_prompt`). */
+function runBtwCommand(btw: BtwComposerProps, cmd: Exclude<NonNullable<ReturnType<typeof parseBtwCommand>>, { kind: "unknown" }>): void {
+  switch (cmd.kind) {
+    case "ask":
+      btw.onCommand({ op: "ask", text: cmd.question });
+      btw.onOpen();
+      break;
+    case "open":
+      btw.onOpen({ focusSide: true });
+      break;
+    case "new":
+      btw.onCommand(cmd.question ? { op: "new", text: cmd.question } : { op: "new" });
+      btw.onOpen();
+      break;
+    case "clear":
+      btw.onRelease();
+      btw.onCommand({ op: "clear" });
+      break;
+    case "handoff":
+      btw.onCommand({
+        op: "handoff_prepare",
+        mode: cmd.mode,
+        ...(cmd.instructions ? { instructions: cmd.instructions } : {}),
+      });
+      btw.onOpen();
+      break;
+  }
+}
+
+/** How long the composer's side-thread confirmation / refusal line stays. */
+const BTW_NOTICE_MS = 4000;
+
 interface Props {
   commands: CommandInfo[];
+  /**
+   * Allow sending with pasted images and no text (default true). The
+   * directory-home composer passes false: spawning a session takes text only.
+   * See change: fix-input-state-consistency.
+   */
+  allowImageOnlySend?: boolean;
   onSend: (text: string, images?: ImageContent[], delivery?: "steer" | "followUp") => void;
   onListFiles?: (query: string) => void;
   fileResults?: { query: string; files: FileEntry[] } | null;
@@ -162,9 +220,9 @@ interface Props {
   onToggleFavorite?: (label: string, makeFavorite: boolean) => void;
   /** Current thinking level. */
   thinkingLevel?: string;
-  /** Select a model (`"provider/id"`). When omitted the model chip is hidden. */
+  /** Select a model (`"provider/id"`). When omitted the merged model chip is hidden. */
   onSelectModel?: (model: string) => void;
-  /** Select a thinking level. When omitted the thinking chip is hidden. */
+  /** Select a thinking level (from the merged model chip's popover). */
   onSelectThinkingLevel?: (level: string) => void;
   /** Re-request the model list; fired on the model dropdown's open transition. */
   onRefreshModels?: () => void;
@@ -176,10 +234,18 @@ interface Props {
    */
   modelRefreshErrors?: ProviderRefreshError[];
   /**
+   * Working-status word inputs (moved from the deleted `StatusBar`): the running
+   * tool name and whether assistant text is streaming. Shown in the toolbar
+   * while `sessionStatus === "streaming"`. See change: add-composer-dock (D7).
+   */
+  currentTool?: string;
+  streamingText?: string;
+  /**
    * Context-window usage shown in the composer toolbar.
    */
   contextUsage?: { tokens: number | null; contextWindow?: number };
-  contextCacheRead?: number;
+  contextBreakdown?: ContextBreakdownMessage;
+  onOpenContextBreakdown?: () => void;
   onCompact?: () => void;
 
   // --- Sessionless / spawn-mode extras (folder home, ended sessions) ---
@@ -190,12 +256,17 @@ interface Props {
   sendLabel?: string;
   /** Badge on the model chip (e.g. `default`). */
   modelTag?: string;
-  /** Badge on the thinking chip (e.g. `default`). */
+  /** Badge beside the level on the merged model chip (e.g. `default`). */
   thinkingTag?: string;
   /** Chip text when the model / thinking level is unset (e.g. `pi default`). */
   unsetLabel?: string;
-  /** Extra chips rendered in the settings row after the thinking chip (e.g. run location). */
+  /** Extra chips rendered in the toolbar after the delivery chip (e.g. run location). */
   toolbarExtra?: ReactNode;
+  /**
+   * Side thread (`/btw`) wiring (`useBtwSurface().composer`). When absent (folder home), `/btw…`
+   * is refused locally. See change: add-btw-side-thread.
+   */
+  btw?: BtwComposerProps;
 }
 
 const sourceIcons: Record<string, ReactNode> = {
@@ -216,6 +287,10 @@ const SOURCE_GROUP_LABEL: Record<string, string> = {
 /** Argument hints for commands the dashboard controls; shown in the `/` menu. */
 const COMMAND_ARG_HINT: Record<string, string> = {
   view: "<@file | url>",
+  btw: "<question>",
+  "btw:new": "[question]",
+  "btw:inject": "[instructions]",
+  "btw:summarize": "[instructions]",
 };
 
 type DropdownMode = "command" | "file" | null;
@@ -265,7 +340,25 @@ export function shouldWalkFileQuery(query: string): boolean {
 
 type StopState = "idle" | "aborting" | "killing";
 
-export function CommandInput({ commands: externalCommands, onSend, onListFiles, fileResults, disabled, sessionStatus, retrying, onAbort, onForceKill, onStopAfterTurn, pendingPrompt, onCancelPending, sessionId, draft, onDraftChange, invalid, history, images, onImagesChange, currentCwd, onViewLocal, onOpenInlineTerminal, sessionMessages, model, models, favorites, onToggleFavorite, thinkingLevel, onSelectModel, onSelectThinkingLevel, onRefreshModels, onOpenProviderSettings, modelRefreshErrors, contextUsage, contextCacheRead, onCompact, commandsOrigin, sendLabel, modelTag, thinkingTag, unsetLabel, toolbarExtra }: Props) {
+/** Delivery states move from the toolbar chip into `＋` below this composer width (26.25rem = 420 px at the default root). */
+const DELIVERY_FOLD_REM = 26.25;
+
+/**
+ * Whether the composer card's content box is narrower than the delivery fold
+ * threshold. The `＋` menu is portaled out of the card's `@container`, so it
+ * cannot use a container query; this reads the same rem-based width once, at
+ * open time. An unmeasured card (0 wide) is treated as wide, like the dock.
+ */
+function isBelowDeliveryFold(card: HTMLElement | null): boolean {
+  if (!card) return false;
+  const style = getComputedStyle(card);
+  const padding = (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
+  const width = card.clientWidth - padding;
+  const root = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  return width > 0 && width < DELIVERY_FOLD_REM * (Number.isFinite(root) && root > 0 ? root : 16);
+}
+
+export function CommandInput({ commands: externalCommands, allowImageOnlySend = true, onSend, onListFiles, fileResults, disabled, sessionStatus, retrying, onAbort, onForceKill, onStopAfterTurn, pendingPrompt, onCancelPending, sessionId, draft, onDraftChange, invalid, history, images, onImagesChange, currentCwd, onViewLocal, onOpenInlineTerminal, sessionMessages, model, models, favorites, onToggleFavorite, thinkingLevel, onSelectModel, onSelectThinkingLevel, onRefreshModels, onOpenProviderSettings, modelRefreshErrors, currentTool, streamingText, contextUsage, contextBreakdown, onOpenContextBreakdown, onCompact, commandsOrigin, sendLabel, modelTag, thinkingTag, unsetLabel, toolbarExtra, btw }: Props) {
   const { t } = useI18n();
   // One-shot `@role` pick for the model chip (resolves once; never follows later
   // role changes). See change: add-role-aware-model-refs.
@@ -284,8 +377,9 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     const names = new Set(externalCommands.map((c) => c.name));
     const builtins = BUILTIN_COMMANDS.filter((c) => !names.has(c.name));
     const dashLocal = DASHBOARD_LOCAL_COMMANDS.filter((c) => !names.has(c.name) && !builtins.some((b) => b.name === c.name));
-    return [...builtins, ...dashLocal, ...externalCommands];
-  }, [externalCommands]);
+    const btwCommands = btw?.available ? BTW_COMMANDS.filter((c) => !names.has(c.name)) : [];
+    return [...builtins, ...dashLocal, ...btwCommands, ...externalCommands];
+  }, [externalCommands, btw?.available]);
   // Controlled when `draft` prop is provided, otherwise fall back to local state
   // (preserves backward-compat for callers/tests that don't pass `draft`).
   const isControlled = draft !== undefined;
@@ -301,19 +395,26 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
   // --- v2 composer state (see change: redesign-prompt-input) ---
   // Delivery mode surfaces the hidden Enter(steer)/Alt+Enter(followUp)
   // contract as a visible Steer|Queue control. Default "steer".
-  const [deliveryMode, setDeliveryMode] = useState<"steer" | "queue">("steer");
+  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>("steer");
+  // One-line status for `/btw…` sends: confirmation ("→ sent to side thread") or a refusal.
+  const [btwNotice, setBtwNotice] = useState<{ kind: "sent" | "refused"; text: string } | null>(null);
+  useEffect(() => {
+    if (!btwNotice) return;
+    const id = setTimeout(() => setBtwNotice(null), BTW_NOTICE_MS);
+    return () => clearTimeout(id);
+  }, [btwNotice]);
   // Footer hint line is revealed on focus / first keystroke so the resting
   // footprint stays lean (design D4).
   const [focused, setFocused] = useState(false);
-  // ＋ attach menu + mobile ⋯ overflow popovers.
+  // ＋ menu: the toolbar's only fold host (no ⋯). `attachNarrow` records, at open
+  // time, whether the composer is below the delivery fold so the portaled menu
+  // can offer Steer/Queue.
   const [attachOpen, setAttachOpen] = useState(false);
-  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [attachNarrow, setAttachNarrow] = useState(false);
   const attachRef = useRef<HTMLDivElement>(null);
   const attachBtnRef = useRef<HTMLButtonElement>(null);
   const attachPanelRef = useRef<HTMLDivElement>(null);
-  const overflowRef = useRef<HTMLDivElement>(null);
-  const overflowBtnRef = useRef<HTMLButtonElement>(null);
-  const overflowPanelRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // --- History recall (bash-style) ---
@@ -330,6 +431,15 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     if (!isWorking) setStopState("idle");
   }, [isWorking]);
 
+  // Return rule by primary pointer: desktop Return sends, touch Return inserts a newline.
+  // `abortRequested` hides the mid-turn Send once Stop was clicked, also when no
+  // `onForceKill` moves `stopState` to `aborting`. See change: mobile-enter-newline (D2, D4).
+  const touch = useMediaQuery("(pointer: coarse)");
+  const [abortRequested, setAbortRequested] = useState(false);
+  useEffect(() => {
+    if (!isWorking) setAbortRequested(false);
+  }, [isWorking]);
+
   // Graceful stop-after-turn optimistic pill. Cleared once the session is no
   // longer streaming (next agent_end / session_removed flips status).
   // See change: adopt-pi-071-072-073-features.
@@ -341,6 +451,8 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
   // must not inherit the previous session's optimistic pill state.
   useEffect(() => {
     setStopAfterTurnRequested(false);
+    setAbortRequested(false);
+    setStopState("idle");
   }, [sessionId]);
 
   // Reset history-navigation state whenever the session changes.
@@ -356,6 +468,15 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
   const [dismissed, setDismissed] = useState<string | null>(null); // text value when Escape was pressed
   const prevDropdownKeyRef = useRef<string>(""); // tracks mode+filter to reset selectedIndex
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  // The side-thread lane hands focus back here (`Alt+/`).
+  const btwMainInputRef = btw?.mainInputRef;
+  useEffect(() => {
+    if (!btwMainInputRef) return;
+    btwMainInputRef.current = inputRef.current;
+    return () => {
+      btwMainInputRef.current = null;
+    };
+  }, [btwMainInputRef]);
   const composerRef = useRef<HTMLDivElement>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFileQueryRef = useRef<string | null>(null);
@@ -464,14 +585,15 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
 
   // Attach (＋) menu boundary-awareness (fix-popover-container-clip): the
   // `left-0 w-56` menu overflows the composer pane's right edge once the split
-  // pane narrows to its 25% floor (~222px < 224px menu). Measure the horizontal
-  // axis against the chat pane so it clamps/flips within the pane; vertical
-  // stays hardcoded `bottom-full` (composer sits at the pane bottom).
-  // Height-agnostic on purpose: this menu consumes only the horizontal axis
-  // (`anchorRight`/`maxWidth`) — its vertical placement is a hardcoded
-  // `bottom-full` and it applies no height bound, so there is no floor to lose.
-  // See change: fix-popover-pane-bounded-height (task 4.6).
+  // pane narrows to its 25% floor (~222px < 224px menu). Measure both axes
+  // against the chat pane. The menu now hosts the terminal item and (below
+  // 26.25rem) the delivery states, so it can outgrow a short pane: it applies
+  // BOTH height bounds and scrolls its own list. Floor = the 120px default.
+  // See change: add-composer-dock (popover-viewport-positioning, surface 6).
   const {
+    flipUp: attachFlipUp,
+    maxHeight: attachMaxHeight,
+    minHeight: attachMinHeight,
     anchorRight: attachAnchorRight,
     maxWidth: attachMaxWidth,
     triggerRect: attachRect,
@@ -479,14 +601,6 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     open: attachOpen,
     estimatedWidth: 224, // w-56
     preferredAnchor: "left",
-    boundaryRef,
-  });
-
-  // Overflow (⋯) menu — right-anchored, opens upward from the far-right button.
-  // Now a portaled surface, so it needs the trigger rect for fixed placement.
-  // See change: portal-composer-action-popovers.
-  const { triggerRect: overflowRect } = usePopoverFlip(overflowBtnRef, {
-    open: overflowOpen,
     boundaryRef,
   });
 
@@ -568,6 +682,39 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     });
   };
 
+  // A Return that arrives only as a line-break input (229 / dictation): picks with the list open;
+  // sends on desktop only after an unidentified keydown, never for a keydown-less one (D3).
+  const noteKey = useLineBreakInput(inputRef, (source, shift) => {
+    const action = resolveReturn({ shift, alt: false, mod: false, composing: false, touch, listOpen: !!dropdownMode && !btwCommandComplete });
+    if (action === "pick") pickSelected();
+    else if (action === "send" && source === "unidentified") handleSend(deliveryMode === "queue" ? "followUp" : "steer");
+    else return false;
+    return true;
+  });
+
+  // Pick the highlighted dropdown item (Tab, Return, or a line-break input with the list open).
+  const pickSelected = () => {
+    if (dropdownMode === "command") {
+      const cmd = filteredCommands[selectedIndex];
+      if (cmd) selectCommand(cmd);
+      return;
+    }
+    if (dropdownMode !== "file") return;
+    // Combined index: files first, URLs after.
+    const file = selectedIndex < fileItems.length ? fileItems[selectedIndex] : undefined;
+    if (file) return selectFile(file);
+    const url = urlItems[selectedIndex - fileItems.length];
+    if (url) selectUrl(url);
+  };
+
+  // A complete side-thread command (`/btw`, `/btw:new`, …) takes no required argument: Return
+  // sends it instead of completing it again. Tab still completes. See change: add-btw-side-thread.
+  const btwCommandComplete =
+    dropdownMode === "command" &&
+    btw?.available === true &&
+    parseBtwCommand(text.trim()) !== null &&
+    filteredCommands.some((c) => text.trim() === `/${c.name}`);
+
   const localizedCommandDescription = (cmd: CommandInfo) => {
     if (cmd.source !== "builtin") return cmd.description;
     switch (cmd.name) {
@@ -579,6 +726,16 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
         return t("command.newDescription", undefined, cmd.description);
       case "view":
         return t("command.previewDescription", undefined, cmd.description);
+      case "btw":
+        return t("command.btwDescription", undefined, cmd.description);
+      case "btw:new":
+        return t("command.btwNewDescription", undefined, cmd.description);
+      case "btw:clear":
+        return t("command.btwClearDescription", undefined, cmd.description);
+      case "btw:inject":
+        return t("command.btwInjectDescription", undefined, cmd.description);
+      case "btw:summarize":
+        return t("command.btwSummarizeDescription", undefined, cmd.description);
       default:
         return cmd.description;
     }
@@ -586,7 +743,7 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
 
   const handleSend = useCallback((delivery?: "steer" | "followUp") => {
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed && !(allowImageOnlySend && pendingImages.length > 0)) return;
     // Dashboard-local `/view` interception. Parse the arg and dispatch to
     // `onViewLocal`; NEVER call `onSend`. Empty/malformed `/view` is a no-op
     // (draft preserved). See change: render-file-previews.
@@ -601,16 +758,51 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
       // No target → silent no-op (preserve draft).
       return;
     }
+    // Side thread: `/btw…` becomes a typed `btw_command`, NEVER `send_prompt`, and never touches the
+    // main draft's delivery mode. Refusals keep the text and any attached image.
+    // See change: add-btw-side-thread (design D2).
+    const btwCommand = parseBtwCommand(trimmed);
+    if (btwCommand) {
+      const refuse = (text: string) => setBtwNotice({ kind: "refused", text });
+      if (!btw?.available) {
+        refuse(t("btw.unavailable", undefined, "Side thread unavailable for this session"));
+        return;
+      }
+      if (pendingImages.length > 0) {
+        refuse(t("btw.imageRefused", undefined, "The side thread is text-only: remove the image or send without /btw"));
+        return;
+      }
+      if (btwCommand.kind === "unknown") {
+        refuse(t("btw.unknownCommand", { sub: btwCommand.sub }, "Unknown side-thread command: /btw:{sub}"));
+        return;
+      }
+      runBtwCommand(btw, btwCommand);
+      if (btwCommand.kind !== "open") setBtwNotice({ kind: "sent", text: t("btw.sentToSideThread", undefined, "→ sent to side thread") });
+      setText("");
+      if (inputRef.current) inputRef.current.style.height = "38px";
+      return;
+    }
     onSend(trimmed, pendingImages.length > 0 ? pendingImages : undefined, delivery);
     clearImages();
     setText("");
     if (inputRef.current) {
       inputRef.current.style.height = "38px";
     }
-  }, [text, pendingImages, onSend, clearImages, currentCwd, onViewLocal, setText]);
+  }, [text, pendingImages, allowImageOnlySend, onSend, clearImages, currentCwd, onViewLocal, setText, btw, t]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
+      // Return during an IME composition (isComposing / key code 229) never sends or picks;
+      // the resulting input decides (D3). See change: mobile-enter-newline.
+      const imeKey = noteKey(e);
+      if (e.key === "Enter" && (imeKey || e.nativeEvent.isComposing)) return;
+      // `Alt+/`: toggle focus to the side-thread composer (opens the lane when needed).
+      // `e.code` because Option+/ types "÷" on macOS. See change: add-btw-side-thread (D7).
+      if (btw?.available && e.altKey && !e.ctrlKey && !e.metaKey && (e.code === "Slash" || e.key === "/")) {
+        e.preventDefault();
+        btw.onOpen({ focusSide: true });
+        return;
+      }
       if (dropdownMode) {
         if (e.key === "ArrowDown") {
           e.preventDefault();
@@ -635,21 +827,10 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
           });
           return;
         }
-        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        const sendsBtwCommand = e.key === "Enter" && btwCommandComplete;
+        if (!sendsBtwCommand && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey))) {
           e.preventDefault();
-          if (dropdownMode === "command") {
-            const cmd = filteredCommands[selectedIndex];
-            if (cmd) selectCommand(cmd);
-          } else if (dropdownMode === "file") {
-            // Combined index: files first, URLs after.
-            if (selectedIndex < fileItems.length) {
-              const file = fileItems[selectedIndex];
-              if (file) selectFile(file);
-            } else {
-              const url = urlItems[selectedIndex - fileItems.length];
-              if (url) selectUrl(url);
-            }
-          }
+          pickSelected();
           return;
         }
         if (e.key === "Escape") {
@@ -739,37 +920,45 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
         }
       }
 
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        // Alt+Enter / Option+Enter = followUp always. Plain Enter follows the
-        // visible Steer|Queue control (Queue = followUp, Steer = steer).
-        // Mirrors pi's TUI keyboard contract. See change: add-steering-message,
-        // redesign-prompt-input.
-        const delivery = e.altKey || deliveryMode === "queue" ? "followUp" : "steer";
-        handleSend(delivery);
+      if (e.key === "Enter") {
+        // Alt+Enter / Option+Enter = followUp always. The send gesture (plain Enter on
+        // desktop, Cmd/Ctrl+Enter everywhere) follows the visible Steer|Queue control.
+        // On touch a plain Enter inserts a newline. Mirrors pi's TUI keyboard contract.
+        // See change: add-steering-message, redesign-prompt-input, mobile-enter-newline.
+        const action = resolveReturn({ shift: e.shiftKey, alt: e.altKey, mod: e.ctrlKey || e.metaKey, composing: false, touch, listOpen: false });
+        if (action === "send" || action === "followUp") {
+          e.preventDefault();
+          handleSend(action === "followUp" || deliveryMode === "queue" ? "followUp" : "steer");
+        }
       }
     },
     // Note: `selectCommand` / `selectFile` are intentionally omitted — they
     // are plain closures (see comment at their definition) and recomputed
     // every render anyway, so listing them would only cause unnecessary
     // handler-identity churn without affecting correctness.
-    [dropdownMode, dropdownLength, filteredCommands, fileItems, urlItems, selectedIndex, handleSend, setText, text, pendingPrompt, onCancelPending, historyIndex, historyList, pendingImages, deliveryMode]
+    [dropdownMode, dropdownLength, filteredCommands, fileItems, urlItems, selectedIndex, handleSend, setText, text, pendingPrompt, onCancelPending, historyIndex, historyList, pendingImages, deliveryMode, btw, touch, btwCommandComplete, noteKey]
   );
 
-  // Close ＋ attach / ⋯ overflow popovers on outside click.
+  // Close the ＋ popover on outside click.
   useEffect(() => {
-    if (!attachOpen && !overflowOpen) return;
+    if (!attachOpen) return;
     function onDown(e: MouseEvent) {
       const target = e.target as Node;
       // Panel FIRST: portaled panels are no longer DOM descendants of the
       // trigger container, so a click inside the menu would otherwise read as
       // "outside" and close it before the item's handler runs.
-      if (attachOpen && !attachPanelRef.current?.contains(target) && !attachRef.current?.contains(target)) setAttachOpen(false);
-      if (overflowOpen && !overflowPanelRef.current?.contains(target) && !overflowRef.current?.contains(target)) setOverflowOpen(false);
+      if (!attachPanelRef.current?.contains(target) && !attachRef.current?.contains(target)) setAttachOpen(false);
     }
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
-  }, [attachOpen, overflowOpen]);
+  }, [attachOpen]);
+
+  const closeAttach = useCallback(() => setAttachOpen(false), []);
+  const onAttachKeyDown = useMenuKeys(attachOpen, attachPanelRef, attachBtnRef, closeAttach);
+  const toggleAttach = () => {
+    if (!attachOpen) setAttachNarrow(isBelowDeliveryFold(cardRef.current));
+    setAttachOpen((v) => !v);
+  };
 
   // ＋ menu actions, each wired to an EXISTING composer path.
   const handleAttachImage = useCallback(() => {
@@ -794,6 +983,11 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [text, setText]);
 
+  const handleOpenTerminal = useCallback(() => {
+    setAttachOpen(false);
+    onOpenInlineTerminal?.();
+  }, [onOpenInlineTerminal]);
+
   // Clipboard paste + preview-strip are delegated to the shared hook +
   // component (useImagePaste / ImagePreviewStrip) so the OpenSpec
   // Explore dialog can reuse the exact same behavior.
@@ -808,7 +1002,7 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     actionButton = (
       <button
         onClick={() => { onForceKill(); setStopState("killing"); }}
-        className="focus-ring flex items-center justify-center min-w-[44px] min-h-[44px] bg-orange-600 rounded-lg hover:bg-orange-500 self-end animate-pulse motion-reduce:animate-none"
+        className="focus-ring flex-none flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border bg-[var(--severity-warning-bg)] text-[var(--severity-warning-fg)] border-[var(--severity-warning-border)] animate-pulse motion-reduce:animate-none"
         title={t("command.forceStop", undefined, "Force Stop - kill the process")}
         aria-label={t("command.forceStop", undefined, "Force Stop - kill the process")}
         data-testid="force-stop-button"
@@ -820,7 +1014,7 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     actionButton = (
       <button
         disabled
-        className="flex items-center justify-center min-w-[44px] min-h-[44px] bg-orange-800 rounded-lg opacity-60 cursor-not-allowed self-end"
+        className="flex-none flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border bg-[var(--severity-warning-bg)] text-[var(--severity-warning-fg)] border-[var(--severity-warning-border)] opacity-60 cursor-not-allowed"
         title={t("command.killing", undefined, "Killing process...")}
         aria-label={t("command.killing", undefined, "Killing process...")}
         data-testid="killing-button"
@@ -831,15 +1025,21 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
   } else if ((isWorking || pendingIdle) && canStop) {
     actionButton = (
       <button
+        // Keep focus in the textarea on a pointer press: blurring it collapses the
+        // focus-revealed footer, the card shifts down between mousedown and mouseup and
+        // the click misses Stop (e.g. right after an Enter-submitted `/btw`).
+        // See change: add-btw-side-thread.
+        onMouseDown={(e) => e.preventDefault()}
         onClick={() => {
           if (pendingPrompt === "sending") {
             onCancelPending?.();
           } else {
             onAbort?.();
+            setAbortRequested(true);
             if (onForceKill) setStopState("aborting");
           }
         }}
-        className="focus-ring flex items-center justify-center min-w-[44px] min-h-[44px] bg-red-600 rounded-lg hover:bg-red-500 self-end"
+        className="focus-ring flex-none flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] hover:opacity-90"
         title={pendingIdle ? t("command.cancelPending", undefined, "Cancel") : t("command.stop", undefined, "Stop")}
         aria-label={pendingIdle ? t("command.cancelPending", undefined, "Cancel") : t("command.stop", undefined, "Stop")}
         data-testid="stop-button"
@@ -851,8 +1051,8 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     actionButton = (
       <button
         onClick={() => handleSend(deliveryMode === "queue" ? "followUp" : "steer")}
-        disabled={disabled || pendingIdle || !text.trim()}
-        className="focus-ring flex items-center justify-center min-w-[44px] min-h-[44px] bg-blue-600 rounded-lg hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed self-end"
+        disabled={disabled || pendingIdle || (!text.trim() && !(allowImageOnlySend && pendingImages.length > 0))}
+        className="focus-ring flex-none flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] hover:opacity-90 disabled:bg-[var(--bg-surface)] disabled:text-[var(--text-muted)] disabled:cursor-not-allowed"
         title={sendLabel ?? t("command.send", undefined, "Send")}
         aria-label={sendLabel ?? t("command.send", undefined, "Send")}
         data-testid="send-button"
@@ -864,9 +1064,10 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
 
   // Stop-after-turn + Stop form ONE split control `[◎ after turn | ■]` while
   // working; once requested, the pill replaces the left half. The label
-  // collapses to `◎` below `@[30rem]` (aria-label kept). Action button stays
-  // 44 px. See changes: adopt-pi-071-072-073-features,
-  // redesign-composer-session-strip (D7).
+  // collapses to `◎` below `@[55rem]` (aria-label kept). Action button stays
+  // 44 px and renders at the toolbar row's trailing end. See changes:
+  // adopt-pi-071-072-073-features, redesign-composer-session-strip (D7),
+  // add-composer-dock (D7, D9).
   const showStopAfterTurn = isWorking && onStopAfterTurn && stopState === "idle" && pendingPrompt !== "sending";
   const actionCluster =
     showStopAfterTurn && !stopAfterTurnRequested ? (
@@ -874,18 +1075,18 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
         data-testid="stop-split"
         role="group"
         aria-label={t("command.stopOptions", undefined, "Stop options")}
-        className="inline-flex items-stretch self-end rounded-lg [&>button:last-child]:rounded-l-none"
+        className="flex-none inline-flex items-stretch rounded-lg [&>button:last-child]:rounded-l-none"
       >
         <button
           type="button"
           onClick={() => { onStopAfterTurn?.(); setStopAfterTurnRequested(true); }}
-          className="focus-ring flex items-center gap-1 px-2 min-h-[44px] rounded-l-lg text-xs text-red-300 bg-red-600/15 hover:bg-red-600/25 border-r border-red-900/60"
+          className="focus-ring flex items-center gap-1 px-2 min-h-[44px] rounded-l-lg text-xs text-[var(--text-primary)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border-r border-[var(--border-secondary)]"
           title={t("command.stopAfterTurn", undefined, "Stop after turn — finish this turn, then end cleanly")}
           aria-label={t("command.stopAfterTurn", undefined, "Stop after turn")}
           data-testid="stop-after-turn-button"
         >
           <Icon path={mdiStopCircleOutline} size={0.6} />
-          <span className="hidden @[30rem]:inline">{t("command.afterTurn", undefined, "after turn")}</span>
+          <span className="hidden @[55rem]:inline">{t("command.afterTurn", undefined, "after turn")}</span>
         </button>
         {actionButton}
       </div>
@@ -893,7 +1094,7 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
       <>
         {showStopAfterTurn && stopAfterTurnRequested && (
           <span
-            className="flex items-center gap-1 px-2 self-end min-h-[44px] text-xs text-[var(--text-muted)]"
+            className="flex-none flex items-center gap-1 px-2 min-h-[44px] text-xs text-[var(--text-muted)]"
             data-testid="stop-after-turn-pill"
           >
             <Icon path={mdiStopCircleOutline} size={0.6} />
@@ -904,63 +1105,30 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
       </>
     );
 
-  // Delivery segmented control (Steer | Queue) — shared desktop + overflow.
-  const deliveryControl = (
-    <div
-      className="inline-flex rounded-lg overflow-hidden border border-[var(--border-secondary)] h-[30px]"
-      data-testid="delivery-control"
-      role="group"
-      aria-label={t("command.deliveryMode", undefined, "Delivery mode")}
-    >
-      <button
-        type="button"
-        onClick={() => setDeliveryMode("steer")}
-        aria-pressed={deliveryMode === "steer"}
-        data-testid="delivery-steer"
-        className={`inline-flex items-center gap-1 px-2 text-[11px] ${deliveryMode === "steer" ? "bg-[color-mix(in_srgb,var(--accent-primary)_18%,transparent)] text-[var(--text-primary)]" : "text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)]"}`}
-      >
-        <Icon path={mdiFlag} size={0.5} />{t("command.steer", undefined, "Steer")}
-      </button>
-      <button
-        type="button"
-        onClick={() => setDeliveryMode("queue")}
-        aria-pressed={deliveryMode === "queue"}
-        data-testid="delivery-queue"
-        className={`inline-flex items-center gap-1 px-2 text-[11px] ${deliveryMode === "queue" ? "bg-[color-mix(in_srgb,var(--accent-purple)_20%,transparent)] text-[var(--text-primary)]" : "text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)]"}`}
-      >
-        <Icon path={mdiPlaylistPlus} size={0.5} />{t("command.queue", undefined, "Queue")}
-      </button>
-    </div>
-  );
-
-  // Terminal chip — same chip language as the delivery control. "wide": label
-  // collapses to icon-only below @[52rem] (settings row); "always": ⋯ menu.
-  const terminalButton = (showLabel: "always" | "wide") => onOpenInlineTerminal ? (
+  // Mid-turn Send: a visible, clickable backup to Return beside Stop, on every device, while
+  // working with a sendable draft. Hidden once Stop escalates or was clicked. See change:
+  // mobile-enter-newline (D4).
+  const draftSendable = !!text.trim() || (allowImageOnlySend && pendingImages.length > 0);
+  const showMidTurnSend = isWorking && canStop && !pendingIdle && stopState === "idle" && !abortRequested && draftSendable;
+  const midTurnSendLabel = deliveryMode === "queue" ? t("command.sendQueue", undefined, "Send (queue)") : t("command.sendSteer", undefined, "Send (steer)");
+  const midTurnSend = showMidTurnSend ? (
     <button
       type="button"
-      onClick={() => onOpenInlineTerminal()}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => handleSend(deliveryMode === "queue" ? "followUp" : "steer")}
       disabled={disabled}
-      className="focus-ring inline-flex items-center justify-center gap-1 px-2 h-[30px] rounded-lg border border-[var(--border-secondary)] text-[11px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50 disabled:cursor-not-allowed"
-      title={t("command.inlineTerminal", undefined, "Open inline terminal")}
-      aria-label={t("command.inlineTerminal", undefined, "Open inline terminal")}
-      data-testid="open-inline-terminal-button"
+      className="focus-ring flex-none ml-1.5 flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] hover:opacity-90"
+      title={midTurnSendLabel}
+      aria-label={midTurnSendLabel}
+      data-testid="send-while-working"
     >
-      <Icon path={mdiConsole} size={0.5} />
-      <span className={showLabel === "wide" ? "hidden @[52rem]:inline" : undefined}>
-        {t("command.terminal", undefined, "Terminal")}
-      </span>
+      <Icon path={mdiSendVariant} size={0.8} />
     </button>
   ) : null;
 
-  const thinkingChip = onSelectThinkingLevel ? (
-    <ThinkingLevelSelector
-      current={thinkingLevel}
-      placeholder={unsetLabel}
-      tag={thinkingTag}
-      onSelect={onSelectThinkingLevel}
-      supportedLevels={models?.find((m) => `${m.provider}/${m.id}` === model)?.supportedThinkingLevels}
-    />
-  ) : null;
+  // Working-status word (moved from StatusBar): visible from 40rem, visually
+  // hidden (sr-only, still in the a11y tree) below; the shape stays visible.
+  const workingStatus = workingStatusLabel(sessionStatus ?? "idle", currentTool, streamingText);
 
   const footerVisible = focused || text.trim().length > 0 || pendingImages.length > 0;
   const canCompact = !disabled && !isWorking && sessionStatus !== "ended" && pendingPrompt !== "sending";
@@ -969,6 +1137,7 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
     <div
       ref={composerRef}
       data-testid="composer-root"
+      data-tour="L-composer"
       style={{ minHeight: `${CHAT_COMPOSER_BOUND}px` }}
       /* Height budget (fix-quota-widget-clipping, define-chat-pane-below-floor-allocation):
          the chat pane is `flex-col overflow-hidden`. Below the floor sum, height deficit is shared
@@ -1101,6 +1270,7 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
 
       {/* One unified bordered card: attachments → textarea → inner toolbar. */}
       <div
+        ref={cardRef}
         data-testid="composer-card"
         /* `min-h-0 overflow-y-auto`: absorbs the pane's height deficit by scrolling
            its own content, so the composer honours its `max-h-[40%]` bound without
@@ -1115,8 +1285,19 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
         {/* Pasted-image error banner + thumbnail strip (attachments row). */}
         <ImagePreviewStrip images={pendingImages} error={imageError} onRemove={removeImage} />
 
-        {/* Input row: the text field with send/stop, bottom-aligned so it
-            follows the draft. */}
+        {/* `/btw…` status: confirmation or refusal; the draft and any image stay on refusal. */}
+        {btwNotice && (
+          <div
+            role="status"
+            data-testid="btw-composer-notice"
+            className={`px-1.5 pb-1 text-xs ${btwNotice.kind === "refused" ? "text-[var(--severity-error-fg)]" : "text-[var(--text-secondary)]"}`}
+          >
+            {btwNotice.text}
+          </div>
+        )}
+
+        {/* Input row: the text field only. The action cluster lives at the end
+            of the toolbar row below. See change: add-composer-dock (D7). */}
         <div data-testid="composer-input-row" className="flex items-end gap-1.5">
         <textarea
           ref={inputRef}
@@ -1129,6 +1310,7 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
             setText(e.target.value);
           }}
           onKeyDown={handleKeyDown}
+          enterKeyHint={touch ? "enter" : "send"}
           onPaste={handlePaste}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
@@ -1146,18 +1328,22 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
             target.style.height = Math.min(target.scrollHeight, 120) + "px";
           }}
         />
-          {actionCluster}
         </div>
 
         <div aria-hidden="true" className="h-px bg-[var(--border-subtle)] my-1" />
 
-        {/* Settings row: ＋ · model · thinking · Steer|Queue · Terminal. */}
-        <div data-testid="composer-settings-row" className="flex items-center gap-1.5">
-          {/* ＋ attach menu. */}
-          <div className="relative" ref={attachRef}>
+        {/* The single toolbar row: ＋ · Steer ▾ · [extras] ··· status · model·level · action.
+            Folds by composer container width (rem): <55rem after-turn label →
+            icon; <40rem status word sr-only + delivery label dropped; <26.25rem
+            delivery → ＋ menu and the level leaves the chip face. `＋` is the only
+            fold host (no ⋯). The model chip is the only shrinking item: its id
+            truncates before anything else folds. See change: add-composer-dock. */}
+        <div data-testid="composer-settings-row" className="flex items-center gap-1.5 min-w-0">
+          {/* ＋ menu. */}
+          <div className="relative flex-none" ref={attachRef}>
             <button
               type="button"
-              onClick={() => setAttachOpen((v) => !v)}
+              onClick={toggleAttach}
               disabled={disabled}
               className="focus-ring inline-flex items-center justify-center w-[34px] h-[30px] rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
               title={t("command.attach", undefined, "Attach")}
@@ -1179,12 +1365,17 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
               <LayerPortal>
               <div
                 ref={attachPanelRef}
+                onKeyDown={onAttachKeyDown}
                 style={{
                   position: "fixed",
                   width: Math.min(224, attachMaxWidth), // w-56, pane-capped
+                  maxHeight: attachMaxHeight,
+                  minHeight: attachMinHeight,
                   visibility: attachRect ? "visible" : "hidden",
                   ...(attachRect
-                    ? { bottom: Math.round(window.innerHeight - attachRect.top + POPOVER_GAP) }
+                    ? attachFlipUp
+                      ? { bottom: Math.round(window.innerHeight - attachRect.top + POPOVER_GAP) }
+                      : { top: Math.round(attachRect.bottom + POPOVER_GAP) }
                     : {}),
                   ...(attachRect
                     ? attachAnchorRight
@@ -1192,8 +1383,9 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
                       : { left: Math.round(attachRect.left) }
                     : {}),
                 }}
-                className="bg-[var(--bg-secondary)] border border-[var(--border-subtle)] rounded-xl overflow-hidden shadow-lg z-popover"
+                className="bg-[var(--bg-secondary)] border border-[var(--border-subtle)] rounded-xl overflow-y-auto shadow-lg z-popover"
                 role="menu"
+                aria-label={t("command.attach", undefined, "Attach")}
                 data-testid="attach-menu"
               >
                 <button role="menuitem" onClick={handleAttachImage} data-testid="attach-image" className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] text-left">
@@ -1208,87 +1400,115 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
                   <Icon path={mdiEyeOutline} size={0.7} /><span>{t("command.previewInline", undefined, "Preview inline")}</span>
                   <span className="ml-auto text-[10px] text-[var(--text-muted)]">/view</span>
                 </button>
+                {onOpenInlineTerminal && (
+                  <>
+                    <div aria-hidden="true" className="h-px bg-[var(--border-subtle)] my-1" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleOpenTerminal}
+                      disabled={disabled}
+                      title={t("command.inlineTerminal", undefined, "Open inline terminal")}
+                      aria-label={t("command.inlineTerminal", undefined, "Open inline terminal")}
+                      data-testid="open-inline-terminal-button"
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] text-left disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <Icon path={mdiConsole} size={0.7} /><span>{t("command.inlineTerminal", undefined, "Open inline terminal")}</span>
+                    </button>
+                  </>
+                )}
+                {attachNarrow && (
+                  <>
+                    <div aria-hidden="true" className="h-px bg-[var(--border-subtle)] my-1" />
+                    <p className="m-0 px-3 pt-1 text-[11px] font-semibold text-[var(--text-secondary)]">{t("command.deliveryHeading", undefined, "Delivery")}</p>
+                    <DeliveryRadioItems
+                      mode={deliveryMode}
+                      itemClassName={DELIVERY_ITEM_CLASS}
+                      onSelect={(next) => {
+                        setDeliveryMode(next);
+                        setAttachOpen(false);
+                        requestAnimationFrame(() => attachBtnRef.current?.focus());
+                      }}
+                    />
+                  </>
+                )}
               </div>
               </LayerPortal>
             )}
           </div>
 
-          {/* Model chip. */}
+          {/* Delivery dropdown chip; below 26.25rem it lives in ＋ instead. */}
+          <span className="hidden @[26.25rem]:inline-flex flex-none">
+            <DeliveryChip mode={deliveryMode} onSelect={setDeliveryMode} />
+          </span>
+
+          {toolbarExtra}
+
+          <span className="flex-1" />
+
+          {/* Working-status word: aria-hidden shape + text; the text is sr-only below 40rem. */}
+          {workingStatus && (
+            <span
+              data-testid="working-status"
+              className="flex-none inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)]"
+            >
+              <span className="inline-flex flex-none">
+                <Icon
+                  path={workingStatus.kind === "tool" ? mdiFlash : mdiLoading}
+                  size={0.5}
+                  spin={workingStatus.kind !== "tool"}
+                  className="fx-progress"
+                  aria-hidden
+                />
+              </span>
+              <span className="sr-only @[40rem]:not-sr-only max-w-[12rem] truncate" title={workingStatus.label}>
+                {workingStatus.label}
+              </span>
+            </span>
+          )}
+
+          {/* Merged model · thinking chip: the existing ModelSelector trigger with
+              `· level` appended; its popover adds the level radio group. */}
           {onSelectModel && (
-            <ModelSelector
-              current={model}
-              models={models}
-              allowRoles
-              placeholder={unsetLabel}
-              tag={modelTag}
-              viaRole={rolePick.viaRole}
-              maskedTriggerLabel="catl/deepseek-v4.1-flash"
-              onSelect={rolePick.onSelect}
-              onRefresh={onRefreshModels}
-              onOpenProviderSettings={onOpenProviderSettings}
-              refreshErrors={modelRefreshErrors}
-              favorites={favorites}
-              onToggleFavorite={onToggleFavorite}
-            />
+            <div className="min-w-0 flex">
+              <ModelSelector
+                current={model}
+                models={models}
+                allowRoles
+                placeholder={unsetLabel}
+                tag={modelTag}
+                viaRole={rolePick.viaRole}
+                onSelect={rolePick.onSelect}
+                onRefresh={onRefreshModels}
+                onOpenProviderSettings={onOpenProviderSettings}
+                refreshErrors={modelRefreshErrors}
+                favorites={favorites}
+                onToggleFavorite={onToggleFavorite}
+                level={thinkingLevel}
+                levelPlaceholder={unsetLabel}
+                levelTag={thinkingTag}
+                maskedTriggerLabel="catl/deepseek-v4.1-flash"
+                supportedLevels={models?.find((m) => `${m.provider}/${m.id}` === model)?.supportedThinkingLevels}
+                onSelectLevel={onSelectThinkingLevel}
+              />
+            </div>
           )}
 
           {rolePick.notice && <RolePickNoticeCallout notice={rolePick.notice} testId="role-pick-notice" />}
 
-          {/* Thinking + delivery + terminal — desktop inline; folded into ⋯ on mobile. */}
-          <span className="hidden @[44rem]:inline-flex">{thinkingChip}</span>
-          {contextUsage && <ContextUsageRing key={sessionId} contextUsage={contextUsage} cacheRead={contextCacheRead}
-            onCompact={canCompact ? onCompact : undefined} />}
-          {toolbarExtra}
-          <span className="hidden @[44rem]:inline-flex">{deliveryControl}</span>
-          <span className="hidden @[44rem]:inline-flex">{terminalButton("wide")}</span>
+          {contextUsage && (
+            <ContextRing
+              key={sessionId}
+              usage={contextUsage as ContextUsageValue}
+              breakdown={contextBreakdown}
+              onOpenDetails={onOpenContextBreakdown}
+              onCompact={canCompact ? onCompact : undefined}
+            />
+          )}
 
-          <span className="flex-1" />
-
-          {/* Mobile overflow (⋯) hosts thinking / delivery / terminal. */}
-          <div className="relative @[44rem]:hidden" ref={overflowRef}>
-            <button
-              type="button"
-              onClick={() => setOverflowOpen((v) => !v)}
-              className="focus-ring inline-flex items-center justify-center w-[34px] h-[30px] rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              title={t("command.more", undefined, "More")}
-              aria-label={t("command.more", undefined, "More")}
-              aria-haspopup="menu"
-              aria-expanded={overflowOpen}
-              data-testid="overflow-button"
-              ref={overflowBtnRef}
-            >
-              <Icon path={mdiDotsHorizontal} size={0.7} />
-            </button>
-            {/* Overflow (⋯) menu: portaled, placed `fixed` from the trigger
-                rect — up from and right-anchored to the far-right ⋯ button.
-                See change: portal-composer-action-popovers (was an inline
-                `absolute right-0 bottom-full` surface). */}
-            {overflowOpen && (
-              <LayerPortal>
-              <div
-                ref={overflowPanelRef}
-                style={{
-                  position: "fixed",
-                  visibility: overflowRect ? "visible" : "hidden",
-                  ...(overflowRect
-                    ? {
-                        bottom: Math.round(window.innerHeight - overflowRect.top + POPOVER_GAP),
-                        right: Math.max(0, Math.round(window.innerWidth - overflowRect.right)),
-                      }
-                    : {}),
-                }}
-                className="flex flex-col gap-2 p-2 bg-[var(--bg-secondary)] border border-[var(--border-subtle)] rounded-xl shadow-lg z-popover"
-                role="menu"
-                data-testid="overflow-menu"
-              >
-                {thinkingChip}
-                {deliveryControl}
-                {terminalButton("always")}
-              </div>
-              </LayerPortal>
-            )}
-          </div>
-
+          {/* Action cluster: the toolbar's trailing end; mid-turn Send after Stop. */}
+          {actionCluster}
+          {midTurnSend}
         </div>
       </div>
 
@@ -1307,9 +1527,19 @@ export function CommandInput({ commands: externalCommands, onSend, onListFiles, 
           className="flex items-center flex-wrap gap-x-1 gap-y-0.5 px-1 pt-2 text-[11px] text-[var(--text-muted)]"
           data-testid="composer-footer"
         >
-          <span><kbd className="font-mono text-[10px] text-[var(--text-secondary)]">⏎</kbd> {t("command.hintSend", undefined, "send")}</span>
-          <span className="opacity-50 mx-1">·</span>
-          <span><kbd className="font-mono text-[10px] text-[var(--text-secondary)]">⇧⏎</kbd> {t("command.hintNewline", undefined, "newline")}</span>
+          {touch ? (
+            <>
+              <span><kbd className="font-mono text-[10px] text-[var(--text-secondary)]">⏎</kbd> {t("command.hintNewline", undefined, "newline")}</span>
+              <span className="opacity-50 mx-1">·</span>
+              <span className="inline-flex items-center gap-0.5"><span data-testid="composer-footer-send-glyph" className="inline-flex text-[var(--text-secondary)]"><Icon path={mdiSendVariant} size={0.45} /></span> {t("command.hintSend", undefined, "send")}</span>
+            </>
+          ) : (
+            <>
+              <span><kbd className="font-mono text-[10px] text-[var(--text-secondary)]">⏎</kbd> {t("command.hintSend", undefined, "send")}</span>
+              <span className="opacity-50 mx-1">·</span>
+              <span><kbd className="font-mono text-[10px] text-[var(--text-secondary)]">⇧⏎</kbd> {t("command.hintNewline", undefined, "newline")}</span>
+            </>
+          )}
           <span className="opacity-50 mx-1">·</span>
           <span><kbd className="font-mono text-[10px] text-[var(--text-secondary)]">/</kbd> {t("command.hintCommands", undefined, "commands")}</span>
           <span className="opacity-50 mx-1">·</span>

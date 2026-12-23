@@ -5,15 +5,17 @@
 import type { DashboardSession } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type React from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 import { yoloStatus } from "../../lib/access-grants/yolo-status.js";
 import { questionStore } from "../../lib/questions/question-store.js";
 import { installFakeYoloServer, scopedSession, view } from "../access-grant/__tests__/yolo-test-server.js";
+import { warmQuestionPanel } from "../questions/__tests__/panel-warmup.js";
 import { row, rows } from "../questions/__tests__/question-fixtures.js";
 import { SessionList } from "../session/SessionList.js";
 import { ThemeProvider } from "../settings/ThemeProvider.js";
+import { setSidebarSearch } from "./sidebar-search-helper.js";
 
 function TestRouter({ children }: { children: React.ReactNode }) {
   const { hook } = memoryLocation({ path: "/", static: true });
@@ -23,6 +25,9 @@ function TestRouter({ children }: { children: React.ReactNode }) {
 const NOW = Date.now();
 const mk = (id: string, over: Partial<DashboardSession> = {}) =>
   ({ id, cwd: "/repo", source: "tui", status: "active", startedAt: NOW, tokensIn: 0, tokensOut: 0, cost: 0, name: `Name ${id}`, ...over }) as DashboardSession;
+
+// QuestionPanel is a lazy chunk: resolve it once so `fireEvent.click(pill)` renders the panel synchronously.
+beforeAll(warmQuestionPanel);
 
 beforeEach(() => {
   localStorage.removeItem("pi-dashboard-session-navigation");
@@ -74,7 +79,8 @@ describe("sidebar connection row — open-questions pill (E17)", () => {
     const pill = screen.getByTestId("question-pill");
     expect(row1.contains(pill)).toBe(true);
     expect(pill.getAttribute("aria-label")).toBe("3 open questions");
-    expect(ids(row1).filter((id) => id !== "question-pill")).toEqual(before);
+    // The pill's own segments (`pill-questions` / `pill-review`) are part of the pill, not extra controls.
+    expect(ids(row1).filter((id) => id !== "question-pill" && !id?.startsWith("pill-"))).toEqual(before);
   });
 
   it("stays next to the server connection and outside folded utilities while YOLO is active", () => {
@@ -111,8 +117,7 @@ describe("activation from the host (F1)", () => {
   it("session filtered out by the search filter: filter bypassed, session selected", () => {
     act(() => questionStore.set([row({ id: "q1", sessionId: "s1" })]));
     const { onSelect } = renderList([mk("s1", { name: "Alpha" })]);
-    const search = screen.getByTestId("session-search-input") as HTMLInputElement;
-    fireEvent.change(search, { target: { value: "zzz-no-match" } });
+    const search = setSidebarSearch("sessions", "zzz-no-match");
     expect(search.value).toBe("zzz-no-match");
     fireEvent.click(screen.getByTestId("question-pill"));
     fireEvent.click(screen.getByTestId("question-row-q1"));
@@ -120,9 +125,24 @@ describe("activation from the host (F1)", () => {
     expect(onSelect).toHaveBeenCalledWith("s1");
   });
 
+  it("E15: opening a question session resets both queries and the search scope to Sessions", () => {
+    act(() => questionStore.set([row({ id: "q1", sessionId: "s1" })]));
+    renderList([mk("s1", { name: "Alpha" })]);
+    setSidebarSearch("sessions", "auth");
+    setSidebarSearch("folders", "dash");
+    expect(screen.getByTestId("search-scope-folders").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByTestId("question-pill"));
+    fireEvent.click(screen.getByTestId("question-row-q1"));
+    expect(screen.getByTestId("search-scope-sessions").getAttribute("aria-pressed")).toBe("true");
+    expect((screen.getByTestId("session-search-input") as HTMLInputElement).value).toBe("");
+    expect(screen.queryByTestId("search-chip")).toBeNull();
+    fireEvent.click(screen.getByTestId("search-scope-folders"));
+    expect((screen.getByTestId("workspace-filter-input") as HTMLInputElement).value).toBe("");
+  });
+
   it("hidden automation session: dialog opens, no selection", async () => {
     vi.stubGlobal("fetch", async () => ({ ok: false, status: 404, json: async () => ({ success: false, error: "nf" }) }));
-    const hidden = mk("s1", { kind: "automation", automationRun: { name: "n", runId: "r", visibility: "hidden" } });
+    const hidden = mk("s1", { kind: "automation", backgroundRun: { visibility: "hidden" }, automationRun: { name: "n", runId: "r", visibility: "hidden" } });
     act(() => questionStore.set([row({ id: "q1", sessionId: "s1" })]));
     const { onSelect } = renderList([hidden]);
     fireEvent.click(screen.getByTestId("question-pill"));

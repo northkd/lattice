@@ -5,21 +5,32 @@
  * forwards all pi events, and relays commands back.
  */
 
-import { appendIdentityLog } from "./bridge-identity-log.js";
-import { bridgeExtensionIdentity } from "./extension-identity.js";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureConfig, loadConfig, } from "@blackbelt-technology/pi-dashboard-shared/config.js";
-import { shouldActivateBridge } from "./bridge-activation.js";
+import { claudeCompatExtension } from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/claude-compat.js";
+import { processPidNamespace } from "@blackbelt-technology/pi-dashboard-shared/pid-namespace.js";
+import * as git from "@blackbelt-technology/pi-dashboard-shared/platform/git.js";
 import { rendezvousEndpoint } from "@blackbelt-technology/pi-dashboard-shared/rendezvous.js";
-import type { FlowInfo, } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { AbortLatch } from "./abort-latch.js";
-import { type AutoNamer, createAutoNamer, type PersistedNamerState, type StreamSimpleFn } from "./auto-session-namer.js";
+import { type AutoNamer, createAutoNamer, hasUsableHeaders, type PersistedNamerState, type StreamSimpleFn } from "./auto-session-namer.js";
+import { shouldActivateBridge } from "./bridge-activation.js";
 import type { BridgeContext } from "./bridge-context.js";
 import { extractLatestTurnWindow, } from "./bridge-context.js";
-import { mintBridgeTicket, readDeviceToken, withTicket } from "./bridge-ticket-client.js";
+import { createContextBreakdownHandler } from "./bridge-handlers/context-breakdown.js";
+import { handleInboundMessage } from "./bridge-handlers/dispatch.js";
+import { registerEnrichedForwarders, registerPassThroughForwarders } from "./bridge-handlers/forwarders.js";
+import { type BridgeState, createInstance } from "./bridge-handlers/instance.js";
+import { registerProjectTrust, registerSessionInfoChanged, registerSessionShutdown, registerSessionStart, registerTurnEnd } from "./bridge-handlers/lifecycle.js";
+import { appendIdentityLog } from "./bridge-identity-log.js";
+import { createPollingHolder, drainDisposables, ensureDisposable, teardownPreviousIncarnation } from "./bridge-polling.js";
+import { runBridgeShutdown } from "./bridge-shutdown.js";
+import { registerBrowserTool } from "./browser-tool.js";
+import { type BtwModelResolution, createBtwController, createBtwHandoffDelivery } from "./btw-controller.js";
 import {
   createCommandHandler,
   tryExecSlashTemplate,
@@ -27,35 +38,30 @@ import {
 } from "./command-handler.js";
 import { buildSessionContextText, runForkSubagentDraft } from "./commit-draft-agent.js";
 import { ConnectionManager, type WatchdogFireInfo } from "./connection.js";
-import {
-  createTerminalReload,
-  isBridgeReentry,
-  RELOAD_COMMAND_NAME,
-} from "./terminal-reload.js";
+import { createHeartbeat } from "./heartbeat.js";
+import { createCredentialGuard, createCredentialGuardToolCallHandler } from "./credential-guard.js";
 import { toCustomEntryForward, toCustomMessageForward } from "./custom-entry-forward.js";
 import { registerDashboardContextInjector } from "./dashboard-context-injector.js";
+import { applyDefaultModel as applyDefaultModelFromConfig } from "./default-model-apply.js";
 import { runDevBuild } from "./dev-build.js";
 import { EmptyActionableGuard, } from "./empty-actionable-guard.js";
 import { resolveGuardConfig } from "./empty-actionable-guard-config.js";
 import { instanceIdFileForSocket, resolveEndpoint } from "./endpoint-resolution.js";
 import { mapEventToProtocol, } from "./event-forwarder.js";
+import { bridgeExtensionIdentity } from "./extension-identity.js";
 import {
-  FLOW_EVENT_MAP,
   registerEventBusForwarding,
-  SUBAGENT_EVENT_MAP,
 } from "./flow-event-wiring.js";
 import { createFollowupBuffer } from "./followup-buffer.js";
 import { registerGenerationTiming } from "./generation-timing.js";
 import { drainOneFollowup } from "./followup-drain.js";
-import { createPollingHolder, drainDisposables, ensureDisposable, teardownPreviousIncarnation } from "./bridge-polling.js";
 import { createGitTracker, type GitTracker } from "./git-tracker.js";
-import { createPrStatusScheduler, type PrStatusScheduler } from "./pr-status.js";
-import * as git from "@blackbelt-technology/pi-dashboard-shared/platform/git.js";
-import { localCredentialPlan } from "./local-token-header.js";
+import { createInboundLimits } from "./inbound-limits.js";
+import { localCredentialPlan, proofFailureLogCause } from "./local-token-header.js";
 import { inlineMessageText, type ReadFileOutcome } from "./markdown-image-inliner.js";
 import { createMcpDashboardRegistrar, type McpRegistrationApi, } from "./mcp-token-delivery.js";
-import { createPluginRequestClient, installPluginRequest } from "./plugin-request-client.js";
 import { COALESCE_WINDOW_MS, MessageUpdateCoalescer } from "./message-update-coalescer.js";
+import { createMockupServedLink, installMockupServedListener } from "./mockup-served-link.js";
 import { observeNativeSubagents } from "./native-subagent-observer.js";
 import { createResearchReceiptHandler, isResearchDispatchReceiptId } from "./research-dispatch-receipts.mjs";
 import { registerThinkingTranslationBridge } from "./thinking-translation-bridge.js";
@@ -64,32 +70,37 @@ import { createPathGate } from "./path-gate/index.js";
 import { Suppression } from "./path-gate/suppression.js";
 import { emitPendingPrompts } from "./pending-prompt-emitter.js";
 import { readPiRetrySettings } from "./pi-retry-settings.js";
+import { isPinnedEndpoint } from "./pinned-endpoint.js";
+import { PluginForwardRegistry } from "./plugin-event-forward-registry.js";
+import { createPluginRequestClient, installPluginRequest } from "./plugin-request-client.js";
+import { createPrStatusScheduler, type PrStatusScheduler } from "./pr-status.js";
+import { createPreviewPathLink, installBaseReservationListener } from "./preview-path-link.js";
 import { getOwnPgid, } from "./process-scanner.js";
 import { expandPromptTemplateFromDisk } from "./prompt-expander.js";
-import { activate as activateProviderRegister, buildProviderCatalogue, onProviderChanged, reloadProviders, toModelInfo } from "./provider-register.js";
-import { httpBaseUrlFor, isRemoteEndpoint } from "./remote-registration-gate.js";
-import { RetryTracker } from "./retry-tracker.js";
-import { activate as activateRoleManager, resolveNamingModel } from "./role-manager.js";
+import { activate as activateProviderRegister, awaitStartupProviderModels, buildProviderCatalogue, onProviderChanged, reloadProviders, toModelInfo } from "./provider-register.js";
+import { createRemoteUpgradePreparer } from "./remote-upgrade-preparer.js";
+import { installPiAiDelayFn, RetryTracker } from "./retry-tracker.js";
+import { resolveNamingModel } from "./naming-model.js";
+import { loadServerPins, serverPinsPath } from "./server-pin-store.js";
 import { replaySessionEntries as _replaySessionEntries, sendStateSync as _sendStateSync, filterByEnabledModels, isLive } from "./session-sync.js";
 import { tryDispatchExtensionCommand } from "./slash-dispatch.js";
-import { UsageDrain, drainUsageAndSend, makeCacheWarmingDecisionHandler, } from "./usage-drain.js";
-import { flushBufferedSubagentFrames, } from "./subagent-forward-sites.js";
-import { PluginForwardRegistry } from "./plugin-event-forward-registry.js";
-import { SubagentFrameBuffer } from "./subagent-frame-buffer.js";
-import { stripForForward } from "./subagent-frame-strip.js";
-import { FanoutAdmissionGate, resolveAdmissionConfig } from "./subagent-fanout-admission.js";
-import { SaturationSampler } from "./subagent-saturation.js";
-import { SubagentTickThrottle } from "./subagent-tick-throttle.js";
+import { buildSpawnNewSessionMessage } from "./spawn-new-session.js";
+import { captureSpawnTokenAtActivation } from "./spawn-token.js";
+import { admitSteer, createSteerBuffer } from "./steer-buffer.js";
+import { createSudoAskpass, createSudoConfigReader } from "./sudo-askpass/index.js";
+import { sudoMaskState } from "./sudo-askpass/sudo-mask-registry.js";
+import {
+  createTerminalReload,
+  isBridgeReentry,
+  RELOAD_COMMAND_NAME,
+} from "./terminal-reload.js";
+import { ToolUpdateFilterRegistry } from "./tool-update-filter-registry.js";
 import { createTransportDiagnostics } from "./transport-diagnostics.js";
 import { refreshUiModules, type UiModulesBridgeCtx } from "./ui-modules.js";
-import { createInstance, type BridgeState } from "./bridge-handlers/instance.js";
+import { drainUsageAndSend, flushCompactionsAndSend, makeCacheWarmingDecisionHandler, UsageDrain, } from "./usage-drain.js";
 import { createVaultDelivery } from "./vault-delivery.js";
 import { createVaultForwardFilter } from "./vault-forwarder.js";
 import { createVaultRedaction } from "./vault-redaction.js";
-import { captureSpawnTokenAtActivation } from "./spawn-token.js";
-import { registerSessionInfoChanged, registerProjectTrust, registerSessionStart, registerTurnEnd, registerSessionShutdown } from "./bridge-handlers/lifecycle.js";
-import { registerEnrichedForwarders, registerPassThroughForwarders } from "./bridge-handlers/forwarders.js";
-import { handleInboundMessage } from "./bridge-handlers/dispatch.js";
 
 /**
  * Formats the state behind a watchdog force-close for `server.log`.
@@ -118,7 +129,13 @@ function getBridgeState(): BridgeState {
   return (process as any)[BRIDGE_KEY];
 }
 
-export default function (pi: ExtensionAPI) {
+// Async: everything below runs synchronously up to the final `await`, so
+// callers that do not await still see every registration immediately. pi
+// awaits the factory before resolving `--model`, so the custom-provider models
+// registered (cache) or discovered (bounded, `--model` provider only) during
+// activation are flushed first. See change:
+// register-custom-provider-models-at-activation (D1).
+export default async function (pi: ExtensionAPI): Promise<void> {
   // Per-process opt-out, decided before ANY registration: an inert bridge
   // registers no tool/command/handler/MCP and never connects or auto-starts.
   // Dashboard spawns stamp PI_DASHBOARD_BRIDGE=on. See change: add-bridge-env-opt-out.
@@ -128,17 +145,29 @@ export default function (pi: ExtensionAPI) {
     // registered before session_start fires and models_list is sent.
     activateProviderRegister(pi);
 
-    // Activate role manager: registers `roles:*` handlers that back
-    // Settings → Roles. Relocated from pi-flows per OpenSpec change
-    // `adopt-model-resolve-handler-and-roles-ownership`; the legacy `flow:`
-    // prefix was dropped in `add-agent-role-model-tools` (design D11).
-    activateRoleManager(pi);
+    // Claude subscription compat rewrite on EVERY pi this extension loads
+    // into — main sessions and subagent children alike — reading the switch
+    // value the connected bridge mirrors process-globally. Runs before the
+    // re-entry guard so children get it too. See change:
+    // seed-claude-compat-on-upgrade.
+    claudeCompatExtension(() => getBridgeState().claudeSubscriptionCompat === true)(pi as never);
+
+    // `browser` tool (per-pi-session agent-browser daemon). Registered here,
+    // before the re-entry guard, so subagent children get it too; it needs no
+    // bridge state. Opt out: PI_DASHBOARD_BROWSER_TOOL=off. See change:
+    // add-dashboard-browser-tool.
+    registerBrowserTool(pi);
 
     // Anthropic-messages payload transforms (system prompt rewrite + tool
     // filter/remap) are handled by the installed @benvargas/pi-claude-code-use
     // package when present. No local duplication here.
 
     initBridge(pi);
+
+    // LAST step: a rejection here would make pi discard every queued
+    // registration of this factory, so it is caught below (and the promise
+    // itself never rejects).
+    return await awaitStartupProviderModels();
   } catch (err) {
     // Never crash the host pi agent — dashboard is non-essential
     console.error("[dashboard] Bridge init failed:", err);
@@ -155,9 +184,9 @@ function initBridge(pi: ExtensionAPI) {
   // If bridge is already active for a different pi instance (e.g. a subagent
   // loading extensions in the same process), skip initialization to avoid
   // invalidating the parent session's bridge connection and event forwarding.
-  // `session_shutdown{reason:"reload"}` releases `prev.pi`, so the reloaded
-  // main session (a fresh ExtensionAPI) is not mistaken for a subagent.
-  // See change: fix-terminal-session-dashboard-reload (D4).
+  // `session_shutdown{reason: reload|new|resume|fork}` releases `prev.pi`, so the
+  // replacement main session (a fresh ExtensionAPI) is not mistaken for a subagent.
+  // See change: fix-terminal-session-dashboard-reload (D4), fix-session-bridge-registration (D1).
   // Re-init teardown (cleanup, connections, timers, disposables) runs only for a
   // genuine re-init; a subagent re-entry returns here untouched. Seam:
   // `bridge-polling.ts`. See change: optimize-polling-hot-paths (D11).
@@ -197,6 +226,13 @@ function initBridge(pi: ExtensionAPI) {
     drainUsageAndSend(usageDrain, (ctx ?? inst.cachedCtx)?.sessionManager, (m) => inst.connection.send(m));
   }
   inst.drainUsage = drainUsage;
+  // Live announcement of compactions pi does not announce (boundary-persisted).
+  // See change: context-manager-blackhole-fork (B10).
+  inst.noteCompactionAnnounced = (id) => usageDrain.noteCompactionAnnounced(id);
+  inst.flushCompactions = (ctx, point) => {
+    if (!inst.sessionReady) return;
+    flushCompactionsAndSend(usageDrain, (ctx ?? inst.cachedCtx)?.sessionManager, inst.sessionId, point, (m) => inst.connection.send(m));
+  };
   // → inst.lastSessionFile (BridgeInstance field; unset until assigned)
   // → inst.lastSessionDir (BridgeInstance field; unset until assigned)
   // → inst.lastFirstMessage (BridgeInstance field; unset until assigned)
@@ -207,51 +243,28 @@ function initBridge(pi: ExtensionAPI) {
   // → inst.cachedCwd (BridgeInstance field; unset until assigned)
   inst.pendingDefaultModel = null; // non-null if default model not yet applied (custom provider not ready)
 
-  /** Try to apply the default model from config. Returns the model string if not found (pending), null if applied or no default. */
+  /**
+   * Try to apply the default model from config. Returns the model string if not
+   * found (pending), null if applied or no default. An `@alias` default expands
+   * via `model:expand-alias` on every call (startup + pending retry).
+   * See change: add-default-thinking-level, default-model-follows-role.
+   */
   function applyDefaultModel(): string | null {
-    const freshConfig = loadConfig();
-    if (!freshConfig.defaultModel || !inst.cachedModelRegistry) return null;
-    const slashIdx = freshConfig.defaultModel.indexOf("/");
-    if (slashIdx <= 0) return null;
-    const provider = freshConfig.defaultModel.slice(0, slashIdx);
-    const modelId = freshConfig.defaultModel.slice(slashIdx + 1);
-    try {
-      const found = inst.cachedModelRegistry.find(provider, modelId);
-      if (found) {
-        (pi as any).setModel(found).then(() => {
-          // Apply the configured default thinking level alongside the default
-          // model. setModel preserves the current level, so an explicit call is
-          // required. pi.setThinkingLevel is synchronous and clamps the level to
-          // the model's capabilities. Empty value = "do not override".
-          // See change: add-default-thinking-level.
-          const level = freshConfig.defaultThinkingLevel;
-          if (level) (pi as any).setThinkingLevel?.(level);
-          setTimeout(() => sendModelUpdateIfChanged(), 50);
-        }).catch(() => {});
-        return null; // applied
-      }
-    } catch { /* ignore */ }
-    return freshConfig.defaultModel; // not found yet — pending
+    return applyDefaultModelFromConfig({
+      loadConfig,
+      events: pi.events,
+      registry: inst.cachedModelRegistry,
+      setModel: (m) => (pi as any).setModel(m),
+      setThinkingLevel: (level) => (pi as any).setThinkingLevel?.(level),
+      onApplied: () => setTimeout(() => sendModelUpdateIfChanged(), 50),
+      log: (msg) => console.log(msg),
+    });
   }
   inst.applyDefaultModel = applyDefaultModel;
 
-  /** Query pi-flows for available flows via synchronous event RPC */
-  function getFlowsList(): FlowInfo[] {
-    const probe: any = {};
-    try {
-      pi.events?.emit("flow:list-flows", probe);
-    } catch { /* ignore */ }
-    return (probe.flows as FlowInfo[] | undefined) ?? [];
-  }
-  inst.getFlowsList = getFlowsList;
-
-  /** Send flows_list message to the dashboard server */
-  function sendFlowsList() {
-    const flows = getFlowsList();
-    console.error(`[dashboard] sendFlowsList: ${flows.length} flows, sessionId=${inst.sessionId.slice(0,8)}`);
-    inst.connection.send({ type: "flows_list", sessionId: inst.sessionId, flows });
-  }
-  inst.sendFlowsList = sendFlowsList;
+  // The flow list is plugin-owned (flows plugin bridge publishes a catalog
+  // event); core no longer probes or sends it. See change:
+  // flows-dock-chip-and-panel-actions (D8).
 
 
   inst.heartbeatTimer = null;
@@ -350,6 +363,7 @@ function initBridge(pi: ExtensionAPI) {
   // Global auto-naming toggle, relayed by the server via `preferences_update`.
   // Default true so a bridge that registers before the first push still names.
   inst.autoNameSessions = true;
+  inst.claudeSubscriptionCompat = false;
   // → inst.autoNamer (BridgeInstance field; unset until assigned)
   // The namer's durable state set is carried across reload as VALUES, never as
   // the namer object: its closures would retain a stale connection, session id
@@ -393,6 +407,9 @@ function initBridge(pi: ExtensionAPI) {
   // are sourced READ-ONLY from pi's retry settings for the display countdown;
   // the bridge never writes them. See change: retry-forever-with-stop-control.
   const retryTracker = new RetryTracker(readPiRetrySettings({ cwd: activationCwd }));
+  // Prefer pi-ai's own capped `retryDelayMs` for the countdown; the local mirror
+  // covers the async gap and a missing peer. See change: fix-retry-delay-cap.
+  installPiAiDelayFn(retryTracker);
   inst.retryTracker = retryTracker;
   // Empty-actionable-turn guard: when a terminal turn is a clean-but-empty
   // `stop` (thinking-only, no text, no tool call), continue-or-surface instead
@@ -409,13 +426,6 @@ function initBridge(pi: ExtensionAPI) {
   const abortLatch = new AbortLatch();
   inst.abortLatch = abortLatch;
 
-  // Subagent live-detail reliability: retain subagent frames emitted while the
-  // bridge is not ready (buffer-and-flush on re-register, D1) and keep the
-  // latest snapshot of each running subagent for the resync responder (D2).
-  // See change: fix-subagent-live-detail-reliability.
-  const subagentFrameBuffer = new SubagentFrameBuffer();
-  inst.subagentFrameBuffer = subagentFrameBuffer;
-
   // Dashboard MCP server registration with pi's built-in MCP. The bearer lives
   // only in this registrar and pi's registration — never in process.env.
   // See change: migrate-mcp-to-pi-builtin (D1).
@@ -426,7 +436,7 @@ function initBridge(pi: ExtensionAPI) {
       inst.connection.send({
         type: "plugin_pi_message",
         sessionId: inst.sessionId,
-        pluginId: "mcp-server",
+        pluginId: "dashboard-bridge",
         messageType: "mcp/registration-unavailable",
         payload: { reason },
       });
@@ -434,25 +444,6 @@ function initBridge(pi: ExtensionAPI) {
     log: console,
   });
   inst.mcpRegistrar = mcpRegistrar;
-
-  // Bound the Agent-tick rate on the `tool_execution_update` carrier. That
-  // carrier has no throttle anywhere on its path, so its rate is the
-  // subagent's raw session-event rate; the sibling `subagents:*` carrier is
-  // already coalesced to 250 ms by the producer and is what paces the LIVE
-  // render, so this window costs replay staleness, not liveness.
-  //
-  // `windowMs` comes from the shared dashboard config, read once here at
-  // bridge init (`0` = disabled, the byte-identical rollback path). `send` and
-  // `canSend` deliberately resolve `connection` / `sessionReady` / `sessionId`
-  // at CALL time: all three can move while a frame is held, and a captured
-  // reference would send over a dead connection or under a stale session.
-  // See change: reduce-bridge-tick-bandwidth (D2/D3/D4).
-  const subagentTickThrottle = new SubagentTickThrottle<unknown>({
-    windowMs: loadConfig().subagentTickThrottleMs,
-    send: (msg) => inst.connection.send(msg),
-    canSend: (frameSessionId) => isActive() && inst.sessionReady && frameSessionId === inst.sessionId,
-  });
-  inst.subagentTickThrottle = subagentTickThrottle;
 
   // Bound the bridge's per-token streaming cost. pi's `message_update` carries
   // the FULL accumulated text snapshot, so forwarding each one synchronously
@@ -514,10 +505,11 @@ function initBridge(pi: ExtensionAPI) {
 
   // Bridge-owned queue structures with TWO different ownership models:
   //
-  // • bridgeSteering (pi-OWNED + SHADOW) — mirrors pi's Agent.steeringQueue.
-  //   Mutated only by `recordSteerSent` (on bridge-originated steer sends) +
-  //   drain-by-message_start-matcher (when pi delivers a queued steer entry,
-  //   the matching text is spliced).
+  // • bridgeSteer (BRIDGE-OWNED BUFFER) — dashboard-originated steers held
+  //   while the agent streams, cancellable until handed to pi. Handed off in
+  //   the awaited `turn_end` handler on completed turns (before pi drains its
+  //   steering queue), else shipped by the settle drain ahead of follow-ups.
+  //   State lives in `steer-buffer.ts`. See change: bridge-owned-cancellable-steer.
   //
   // • bridgeFollowUp (BRIDGE-OWNED BUFFER) — authoritative store for
   //   dashboard-originated follow-up entries while the agent is streaming.
@@ -533,11 +525,12 @@ function initBridge(pi: ExtensionAPI) {
   //
   // Both feed the same `queue_update` ExtensionToServerMessage.
   //
-  // Steer is permanently pi-owned + display-only (steer drains too fast at
-  // turn_end for mutation UI to matter; user direction).
-  //
-  // See change: rework-mid-turn-prompt-queue (spec mid-turn-prompt-queue).
-  inst.bridgeSteering = [];
+  // See change: rework-mid-turn-prompt-queue (spec mid-turn-prompt-queue),
+  // bridge-owned-cancellable-steer.
+  // Fresh nonce per bridge instance: steer ids are never reused across
+  // bridge lifetimes (a reload mints a new nonce).
+  inst.bridgeSteer = createSteerBuffer(randomUUID().slice(0, 8));
+  const bridgeSteer = inst.bridgeSteer;
   const bridgeFollowUp = createFollowupBuffer();
   inst.bridgeFollowUp = bridgeFollowUp;
   function emitQueueUpdate(): void {
@@ -545,7 +538,7 @@ function initBridge(pi: ExtensionAPI) {
     inst.connection.send({
       type: "queue_update",
       sessionId: inst.sessionId,
-      steering: [...inst.bridgeSteering],
+      steering: bridgeSteer.views(),
       // Views only: text + image COUNT. Image bytes never cross the wire.
       followUp: bridgeFollowUp.views(),
     });
@@ -569,14 +562,23 @@ function initBridge(pi: ExtensionAPI) {
     });
   }
   inst.sendCommandFeedback = sendCommandFeedback;
-  function recordSteerSent(text: string): void {
-    // Only record when the agent was actually streaming at send time. Idle
-    // sends start a new turn directly — pi doesn't queue them, so the
-    // shadow queue must not show a chip. See change: add-followup-edit-and-steer-cancel.
-    if (!getBridgeState().isAgentStreaming) return;
-    inst.bridgeSteering.push(text);
-    emitQueueUpdate();
+  /**
+   * Hold a streaming steer in the bridge-owned steer buffer INSTEAD of
+   * handing it to pi. Callers gate on the capture-before-send streaming
+   * verdict; idle steers go to pi directly. `admitSteer` validates images
+   * (follow-up path + feedback); refusal is whole-entry. `promptId` rides the
+   * entry and is acked only when the steer reaches pi.
+   * See change: bridge-owned-cancellable-steer (D1, D3, D6).
+   */
+  function bufferSteerSend(text: string, images?: unknown, promptId?: string): void {
+    admitSteer(bridgeSteer, { text, images, promptId }, { sendCommandFeedback, emitQueueUpdate });
   }
+  /** Ack a steer's `promptId` once it has been handed to pi. */
+  function ackSteerDelivered(promptId: string | undefined): void {
+    if (!promptId || !isActive() || !inst.sessionReady) return;
+    inst.connection.send({ type: "prompt_received", sessionId: inst.sessionId, fresh: false, promptId });
+  }
+  inst.ackSteerDelivered = ackSteerDelivered;
   /**
    * Push a follow-up entry into the bridge-owned buffer.
    *
@@ -650,9 +652,11 @@ function initBridge(pi: ExtensionAPI) {
     try {
       drainOneFollowup({
         buffer: bridgeFollowUp,
+        steerBuffer: bridgeSteer,
         ctx: inst.cachedCtx,
         emitQueueUpdate,
         sendUserMessage: (content) => (pi.sendUserMessage as any)(content),
+        ackSteer: ackSteerDelivered,
       });
     } finally {
       isDraining = false;
@@ -912,9 +916,9 @@ function initBridge(pi: ExtensionAPI) {
    * - `appendCustomEntry` (pi.appendEntry) → `custom_entry` protocol event —
    *   pi does not dispatch `entry_appended` to extensions at all.
    *
-   * pi-flows' `flow-event` entries are excluded inside the shared mapper
-   * (they are appended live by pi-flows itself; forwarding would
-   * double-render beside the dedicated flow card).
+   * Plugin-declared entry types (`replayEntryTypes` in a plugin bridge's
+   * forward declaration) are excluded inside the shared mapper (the owning
+   * plugin renders them from its live events; forwarding would double-render).
    */
   function wrapCustomPersistenceForCtx(ctx: any): void {
     const sm = ctx?.sessionManager;
@@ -930,7 +934,10 @@ function initBridge(pi: ExtensionAPI) {
       // its own flush. See change: coalesce-bridge-message-update-snapshots (D5).
       coalescer.flush();
       try {
-        const forward = toCustomMessageForward({ customType, content, display, details, entryId });
+        const forward = toCustomMessageForward(
+          { customType, content, display, details, entryId },
+          inst.pluginForwardRegistry?.replayEntryTypes(),
+        );
         if (forward && inst.sessionReady && isActive()) {
           inst.connection.send({
             type: "event_forward",
@@ -953,7 +960,10 @@ function initBridge(pi: ExtensionAPI) {
       // Chat-row ordering: the second out-of-loop sink. See D5.
       coalescer.flush();
       try {
-        const forward = toCustomEntryForward({ type: "custom", customType, data, id: entryId });
+        const forward = toCustomEntryForward(
+          { type: "custom", customType, data, id: entryId },
+          inst.pluginForwardRegistry?.replayEntryTypes(),
+        );
         if (forward && inst.sessionReady && isActive()) {
           inst.connection.send({
             type: "event_forward",
@@ -1057,27 +1067,24 @@ function initBridge(pi: ExtensionAPI) {
   inst.transportDiagnostics = transportDiagnostics;
   transportDiagnostics.record({ event: "endpoint_resolved", detail: endpointDetail });
 
-  /**
-   * Mint a fresh, single-use bridge ticket for a REMOTE endpoint.
-   *
-   * Returns undefined for a local endpoint (nothing to mint) and THROWS when a
-   * remote endpoint cannot be authorised, so ConnectionManager retries on its
-   * backoff rather than dialling a credential-less upgrade the gateway will
-   * refuse. The reason is logged once per attempt: "refused" here means the
-   * bearer is missing, unpaired or revoked, which is an operator problem and
-   * must not be reported as an unreachable dashboard.
-   */
-  async function prepareRemoteUpgrade(endpoint: string): Promise<{ url?: string } | undefined> {
-    if (!isRemoteEndpoint(endpoint)) return undefined;
-    const httpBase = httpBaseUrlFor(endpoint);
-    if (!httpBase) return undefined;
-    const minted = await mintBridgeTicket({ httpBase, token: readDeviceToken() });
-    if (!minted.ok) {
-      console.error(`[dashboard] bridge ticket ${minted.cause}: ${minted.reason}`);
-      throw new Error(minted.reason);
-    }
-    return { url: withTicket(endpoint, minted.ticket) };
-  }
+  // Mint a bridge ticket per remote dial; origin + failure causes: see
+  // `remote-upgrade-preparer.ts`. Log the resolved HTTP origin up front too
+  // (D4), deduped with the per-dial log.
+  // The bearer goes only to a PINNED endpoint: the one this bridge was configured
+  // with (or the user explicitly moved to), or a pin-store `lastEndpoint`.
+  // A discovery-only host is never pinned. See change: harden-bridge-inbound-and-discovery (D19).
+  const configuredEndpoint = inst.dashboardUrl;
+  const prepareRemoteUpgrade = createRemoteUpgradePreparer({
+    env: process.env,
+    log: console,
+    record: (d) => transportDiagnostics.record(d),
+    isPinned: (endpoint) =>
+      isPinnedEndpoint(endpoint, {
+        configured: [configuredEndpoint, inst.dashboardUrl],
+        pins: loadServerPins(serverPinsPath()),
+      }),
+  });
+  prepareRemoteUpgrade.noteOrigin(inst.dashboardUrl);
 
   // Long-lived ctx wrapper for the Extension UI System (Phase 1) — see
   // change: add-extension-ui-modal. `getSessionId` reads the closed-over
@@ -1129,6 +1136,13 @@ function initBridge(pi: ExtensionAPI) {
         return undefined;
       }
     },
+    getSessionFile: () => {
+      try {
+        return inst.cachedCtx?.sessionManager?.getSessionFile?.();
+      } catch {
+        return undefined;
+      }
+    },
     log: (line) => console.log(line),
     notify: (message) => {
       try {
@@ -1140,12 +1154,29 @@ function initBridge(pi: ExtensionAPI) {
   });
   inst.pathGate = pathGate;
 
+  // Reserve-path pair (D9): the neutral `mock-site:base-reservation` probe is answered by the server's decision.
+  // See change: serve-live-previews-on-capability-origin.
+  const previewPathLink = createPreviewPathLink({
+    send: (m) => inst.connection.sendIfOpen(m),
+    sessionId: () => inst.sessionId ?? "",
+  });
+  inst.previewPathLink = previewPathLink;
+  const disposeBaseReservation = installBaseReservationListener(pi.events, () => (isActive() ? previewPathLink : undefined));
+  // R4: the serve tools' neutral `mockup:served` event is forwarded as `canvas_server_declare`; the server surfaces the
+  // confirm chip and answers `canvas_server_declare_result` (bridge waits ≤ 1500 ms). See change: enable-remote-preview-origins-by-default.
+  const mockupServedLink = createMockupServedLink({
+    send: (m) => inst.connection.sendIfOpen(m),
+    sessionId: () => inst.sessionId ?? "",
+  });
+  const disposeMockupServed = installMockupServedListener(pi.events, () => (isActive() ? mockupServedLink : undefined));
+
   // Credential vault: applies the hub's granted env values to process.env and
   // reconciles on every connect and session_start. State lives on `process`, so
   // a reload keeps it. See change: add-credential-vault.
   const vaultDelivery = createVaultDelivery({
     send: (m) => inst.connection.sendIfOpen(m),
     sessionId: () => inst.sessionId ?? "",
+    certValidation: () => inst.connection.certValidation,
     log: (line) => console.log(line),
   });
   inst.vaultDelivery = vaultDelivery;
@@ -1154,7 +1185,12 @@ function initBridge(pi: ExtensionAPI) {
   // every outgoing event_forward frame on a copy (with tail hold-back) and is
   // installed at the connection, so no plaintext value reaches the send buffer.
   const vaultRedaction = createVaultRedaction({
-    getState: () => vaultDelivery.redactionState(),
+    // Vault values plus operator-entered sudo passwords (append-only registry).
+    getState: () => {
+      const vault = vaultDelivery.redactionState();
+      const sudo = sudoMaskState();
+      return { version: vault.version + sudo.version, entries: [...vault.entries, ...sudo.entries] };
+    },
     createLocalBashOperations: async () => {
       try {
         const pkg: any = await import("@earendil-works/pi-coding-agent");
@@ -1186,14 +1222,80 @@ function initBridge(pi: ExtensionAPI) {
       return { message: { ...message, content: [{ type: "text", text: "[message withheld: vault redaction failed]" }] } } as any;
     }
   });
+  // Sudo credential prompt: installs an askpass wrapper while the server advertises
+  // `sudo-credential` (observed on `dashboard_identity`), asks the operator through
+  // the server relay and answers the helper. Never logs or stores the password
+  // beyond a zeroable in-memory cache. See change: add-sudo-credential-prompt.
+  const sudoAskpass = createSudoAskpass({
+    send: (m) => inst.connection.sendIfOpen(m),
+    sessionId: () => inst.sessionId ?? "",
+    isConnected: () => inst.connection?.isConnected === true,
+    readConfig: createSudoConfigReader({
+      load: () => loadConfig().sudoCredentialPrompt,
+      mtimeMs: () => {
+        try {
+          return fs.statSync(path.join(os.homedir(), ".pi", "dashboard", "config.json")).mtimeMs;
+        } catch {
+          return undefined;
+        }
+      },
+    }),
+    log: (line) => console.log(line),
+  });
+  // A Settings change applies live: re-evaluate the install predicate on a cheap tick.
+  {
+    const sudoTick = setInterval(() => {
+      if (isActive()) sudoAskpass.reconcile();
+    }, 2000);
+    sudoTick.unref?.();
+    getBridgeState().timers!.push(sudoTick);
+  }
+  pi.on("tool_execution_start", (event: any) => {
+    try {
+      if (isActive()) sudoAskpass.toolExecutionStart(event);
+    } catch {
+      /* the gate input is best effort; a failure leaves the gate closed */
+    }
+  });
+  pi.on("tool_execution_end", (event: any) => {
+    try {
+      sudoAskpass.toolExecutionEnd(event);
+    } catch {
+      /* see above */
+    }
+  });
+  pi.on("session_shutdown", () => {
+    try {
+      sudoAskpass.shutdown();
+    } catch {
+      /* best effort: the process-exit hook removes the directory */
+    }
+  });
   pi.on("user_bash", async () => {
     try {
-      return (await vaultRedaction.userBash()) as any;
+      // While the askpass wrapper is installed the `!` command is always wrapped (the
+      // password is registered mid-command, after this event) and tracked, so the
+      // gate opens for it. No operations while installed = untracked: gate closed
+      // for that command, never run unwrapped with the gate open (D7).
+      const installed = sudoAskpass.featureInstalled();
+      const result = await vaultRedaction.userBash({ always: installed });
+      if (!installed || !result) return result as any;
+      return { operations: sudoAskpass.trackUserBash(result.operations) } as any;
     } catch {
       return undefined;
     }
   });
 
+  // The one `session_heartbeat` builder (settling + background-work probe + sampledAt) and
+  // its immediate-send trigger on `dashboard:background-work-changed`.
+  // See change: fix-reload-during-run (D2/D3).
+  inst.heartbeat = createHeartbeat({
+    events: pi.events,
+    send: (m) => inst.connection.send(m),
+    sessionId: () => inst.sessionId,
+    isAgentRunning: () => getBridgeState().isAgentStreaming === true,
+  });
+  const disposeBackgroundWorkListener = inst.heartbeat.listen(() => isActive() && inst.sessionReady);
   inst.connection = new ConnectionManager({
     url: inst.dashboardUrl,
     outboundFilter: (m) => vaultForwardFilter.filter(m),
@@ -1220,7 +1322,7 @@ function initBridge(pi: ExtensionAPI) {
     // counter-proof before `open`. See change: loopback-credential-proof (D6, D7).
     planDial: (base) => localCredentialPlan(base),
     onIdentityFailure: (report) => {
-      console.error(`[dashboard] server identity check failed (${report.cause}) at ${report.endpoint}`);
+      console.error(`[dashboard] server identity check failed (${proofFailureLogCause(report.cause)}) at ${report.endpoint}`);
       appendIdentityLog(report);
     },
     // Every accepted re-target (and every reversal) re-derives these from the
@@ -1254,6 +1356,7 @@ function initBridge(pi: ExtensionAPI) {
       if (!isActive() || inst.connection !== primaryConnection) return;
       pluginLaneUp();
       vaultDelivery.onOpen();
+      sudoAskpass.onOpen();
       // `onReconnect` skips the FIRST open, so plugin latest/stream messages
       // retained before it would wait for the next emission. Drain after the
       // manager flushes its buffered register frame (microtask).
@@ -1276,9 +1379,16 @@ function initBridge(pi: ExtensionAPI) {
       if (inst.connection !== primaryConnection) return;
       pluginLaneDown();
       pathGate.reset();
+      previewPathLink.reset();
+      mockupServedLink.reset();
       vaultDelivery.onClose();
+      sudoAskpass.onClose();
     },
     onMessage: safe(async (data: unknown) => {
+    // Sudo prompt answers are consumed here (never re-emitted); the identity is only observed.
+    if (isActive() && sudoAskpass.onServerMessage(data)) return;
+    // `canvas_server_declare_result` answers a `mockup:served` announcement (R4); consumed here, never re-dispatched.
+    if (isActive() && mockupServedLink.handleResult(data as Parameters<typeof mockupServedLink.handleResult>[0])) return;
     return handleInboundMessage(inst, data);
   }),
     onReconnect: safe(() => {
@@ -1297,6 +1407,10 @@ function initBridge(pi: ExtensionAPI) {
       // same value. See change: fix-large-session-resume-replay (D7).
       const liveTailOpen = isLive(inst.cachedCtx, getBridgeState().isAgentStreaming);
       sendStateSync({ liveTailOpen });
+      // Re-announce the bridge's queues on every re-register so the server
+      // cache never shows a previous bridge's steers. See change:
+      // bridge-owned-cancellable-steer (D7).
+      emitQueueUpdate();
       // The server does not persist `piVersion` / `piBelowFloor`; re-send now
       // rather than on the next poll tick. See change: update-pi-core-1-0-adopt-apis.
       sendPiVersionIfChanged();
@@ -1316,12 +1430,11 @@ function initBridge(pi: ExtensionAPI) {
       // A live reconnect keeps in-flight calls open (no fabricated end).
       // See change: fix-replay-fabricates-orphan-end-for-live-calls (D3).
       replaySessionEntries({ liveTailOpen });
-      // Flush subagent frames buffered while the socket was down (D1). Unlike
-      // session_start, a transient WS reconnect keeps `sessionReady` true, so
-      // the intercept routes those frames into the per-agent buffer; drain them
-      // now that the transport is open again. See change:
-      // fix-subagent-live-detail-reliability.
-      flushPendingSubagentFrames();
+      // Flush plugin latest/stream messages retained while the socket was down.
+      // Unlike session_start, a transient WS reconnect keeps `sessionReady` true,
+      // so they sit in the registry's buffer; drain them now that the transport
+      // is open again. See change: add-plugin-bridge-contributions.
+      pluginForwardRegistry.flush();
       // Re-send pending PromptBus requests so dashboard dialogs survive browser refresh.
       // Synchronous within this tick to prevent TUI respond() from interleaving.
       // Client-side dedup by requestId prevents double-rendering. Shared with the
@@ -1331,6 +1444,9 @@ function initBridge(pi: ExtensionAPI) {
         emitPendingPrompts(inst.promptBus, (m) => inst.connection.send(m as any), inst.sessionId);
       }
       inst.connection.send({ type: "replay_complete", sessionId: inst.sessionId });
+      // Authoritative side-thread state, in-flight snapshot included, so a
+      // browser or server that missed deltas resyncs from the bridge (D8).
+      inst.btw?.sendState();
       // Reconnect is not a session boundary, but the server lost the live
       // projection with the socket. Re-query after the replay window closes
       // (events sent inside it are dropped) instead of restoring an idle poll.
@@ -1362,7 +1478,8 @@ function initBridge(pi: ExtensionAPI) {
     onPostFlush: safe(() => {
       if (!isActive()) return; // Stale listener guard
       if (getBridgeState().isAgentStreaming) return;
-      inst.connection.send({ type: "session_heartbeat", sessionId: inst.sessionId, agentRunning: false });
+      // Same builder as the periodic beat. See change: fix-reload-during-run.
+      inst.connection.send(inst.heartbeat!.build());
     }),
   });
   // The lane's lifecycle hooks compare against this to ignore a moved-away origin.
@@ -1372,9 +1489,26 @@ function initBridge(pi: ExtensionAPI) {
   getBridgeState().connections!.push(inst.connection);
 
   // See change: fix-terminal-session-dashboard-reload.
-  const terminalReload = createTerminalReload({ pi, getSessionId: () => inst.sessionId });
+  const terminalReload = createTerminalReload({
+    pi,
+    getSessionId: () => inst.sessionId,
+    getBusyState: () => ({
+      streaming: getBridgeState().isAgentStreaming === true,
+      compacting: getBridgeState().isCompacting === true,
+      settling: inst.heartbeat?.isSettling() === true,
+      backgroundWork: inst.heartbeat?.probe() ?? [],
+    }),
+  });
+
+  // One limiter per bridge process: kept in the process-global state so a
+  // `/reload` does not refill the prompt bucket. See change:
+  // harden-bridge-inbound-and-discovery (D17).
+  const bridgeState = getBridgeState();
+  const inboundLimits = (bridgeState.inboundLimits ??= createInboundLimits());
+  inst.inboundLimits = inboundLimits;
 
   const commandHandler = createCommandHandler(pi, () => inst.sessionId, {
+    limits: inboundLimits,
     getModelRegistry: () => inst.cachedModelRegistry,
     // Selector-open re-sync of providers.json: heals a missed credentials_updated.
     // See change: refresh-models-on-provider-change (D1).
@@ -1435,12 +1569,10 @@ function initBridge(pi: ExtensionAPI) {
       // that. See change: honest-mid-turn-queue-surface (spec
       // mid-turn-prompt-queue: "Session shutdown invokes cachedCtx.shutdown
       // directly").
-      if (inst.cachedCtx?.shutdown) {
-        inst.cachedCtx.shutdown();
-      }
-      // Safety net: force exit after a short delay in case ctx.shutdown()
-      // doesn't terminate (e.g. in RPC mode headless sessions)
-      setTimeout(() => process.exit(0), 500);
+      // pi 1.5.1+ exits on its own when idle and its dispose() waits for a
+      // credential write, so the safety-net exit leaves it BRIDGE_SHUTDOWN_FALLBACK_MS.
+      // See change: update-pi-core-1-6-adopt-apis.
+      runBridgeShutdown(inst.cachedCtx);
     },
     abort: () => {
       // Pi.abort() cancels the turn; queues persist by design (pi ExtensionAPI
@@ -1455,6 +1587,8 @@ function initBridge(pi: ExtensionAPI) {
       // turn. Cleared on the next user prompt (noteUserPrompt) or terminal
       // agent_end. See change: unify-error-retry-lifecycle.
       abortLatch.request(inst.sessionId);
+      // An abort ends the settle window. See change: fix-reload-during-run.
+      inst.heartbeat?.setSettling(false);
       // Install retry cancellation BEFORE invoking pi: abort() can dispatch
       // terminal events synchronously, and those belong to the cancelled chain.
       retryTracker.noteAbort(inst.sessionId);
@@ -1496,27 +1630,14 @@ function initBridge(pi: ExtensionAPI) {
     // See change: fix-terminal-session-dashboard-reload (D1/D3/D4).
     reload: terminalReload.reload,
     spawnNew: () => {
-      inst.connection.send({ type: "spawn_new_session", sessionId: inst.sessionId, cwd: process.cwd() });
+      // Inherits the current model + thinking level. See change: add-spawn-model-choice (D5).
+      inst.connection.send(buildSpawnNewSessionMessage(inst.sessionId, process.cwd(), () => syncBc()));
     },
     sessionPrompt: async (text, delivery, promptId) => {
-      // Route slash commands: management events, flow:run, extension dispatch, then fallback.
-      // See change: fix-extension-slash-commands-in-dashboard.
-      if (text.startsWith("/") && pi.events) {
-        const cmdText = text.slice(1);
-        const spaceIdx = cmdText.indexOf(" ");
-        const cmdName = spaceIdx === -1 ? cmdText : cmdText.slice(0, spaceIdx);
-        const cmdArgs = spaceIdx === -1 ? "" : cmdText.slice(spaceIdx + 1);
-
-        // Flow fast-path: typed /<user-defined-flow-name> wins over extension dispatch.
-        const flowsList = getFlowsList();
-        if (flowsList.some(f => f.name === cmdName)) {
-          // Non-turn slash route: settle any optimistic idle bubble so it does
-          // not hang to the 30s timeout. See change: optimistic-prompt-progress.
-          inst.connection.send({ type: "prompt_received", sessionId: inst.sessionId, fresh: false });
-          pi.events.emit("flow:run", { flowName: cmdName, task: cmdArgs.trim() || undefined });
-          return;
-        }
-      }
+      // Route slash commands: extension dispatch, then fallback. A typed
+      // `/<flow-name>` is pi-flows' own registered command, dispatched like any
+      // extension command (the bridge's flow fast-path is gone). See change:
+      // fix-extension-slash-commands-in-dashboard; flows-dock-chip-and-panel-actions (D8).
 
       // Extension-command dispatch (routing step 9). When matched, the helper
       // emits its own command_feedback events and we MUST NOT fall through.
@@ -1546,6 +1667,7 @@ function initBridge(pi: ExtensionAPI) {
         process.cwd(),
         inst.sessionId,
         (msg) => inst.connection.send(msg),
+        inst.inboundLimits,
       );
       if (ranExec) {
         // Non-turn exec-template route: settle optimistic idle bubble.
@@ -1559,8 +1681,9 @@ function initBridge(pi: ExtensionAPI) {
       //   delivery="followUp" + streaming → buffer in bridgeFollowUp ONLY
       //                                      (pi never sees it until drain on
       //                                      agent_settled).
-      //   delivery="steer"    + streaming → pi.sendUserMessage({deliverAs:"steer"})
-      //                                      + shadow append via recordSteerSent.
+      //   delivery="steer"    + streaming → buffer in bridgeSteer ONLY (handed
+      //                                      to pi at a completed turn_end or
+      //                                      the settle drain; cancellable until).
       //   any delivery        + idle      → pi.sendUserMessage with {deliverAs}
       //                                      (pi ignores it when idle and starts
       //                                      a fresh turn). No buffer push.
@@ -1580,25 +1703,30 @@ function initBridge(pi: ExtensionAPI) {
       // buffered, and the non-turn routes above returned already.
       // See change: optimistic-prompt-progress,
       //             fix-spawn-correlation-ttl-coupling (D7).
-      const buffered = wasStreaming && deliverAs === "followUp";
+      // Two separate routing flags (design D3): extending one `buffered` flag
+      // would route steers into bridgeFollowUp.
+      const bufferFollowUp = wasStreaming && deliverAs === "followUp";
+      const bufferSteer = wasStreaming && deliverAs === "steer";
       inst.connection.send({
         type: "prompt_received",
         sessionId: inst.sessionId,
         fresh: !wasStreaming,
-        ...(promptId && !buffered && !isResearchDispatchReceiptId(promptId) ? { promptId } : {}),
+        ...(promptId && !bufferFollowUp && !bufferSteer && !isResearchDispatchReceiptId(promptId) ? { promptId } : {}),
       });
       const expanded = expandPromptTemplateFromDisk(text, process.cwd(), pi);
-      if (buffered) {
+      if (bufferFollowUp) {
         // Bridge-owned buffer path — do NOT call pi.sendUserMessage. The
         // drain on agent_settled will ship the entry as a fresh turn.
         bufferFollowupSend(expanded);
+      } else if (bufferSteer) {
+        // Held, cancellable; the hand-off acks `promptId`.
+        bufferSteerSend(expanded, undefined, promptId);
       } else {
-        // Idle send or steer send — forward to pi directly.
+        // Idle send — forward to pi directly (fresh turn).
         (pi.sendUserMessage as any)(expanded, { deliverAs });
-        if (wasStreaming && deliverAs === "steer") recordSteerSent(expanded);
       }
     },
-    onSteerSent: recordSteerSent,
+    onSteerBuffered: bufferSteerSend,
     onFollowupSent: bufferFollowupSend,
     isStreaming: () => getBridgeState().isAgentStreaming === true,
     // Clear only the abort latch before prompt routing. A streaming follow-up
@@ -1609,6 +1737,9 @@ function initBridge(pi: ExtensionAPI) {
     // agent_start is not converted into a synthetic auto_retry_start.
     // See change: replace-dashboard-retry-command-with-protocol-message.
     disarmRetryChain: () => retryTracker.noteExplicitRun(inst.sessionId),
+    // Routing step 8b: `/btw…` send_prompt text goes to the side-thread
+    // controller (lazy: the controller is built below). See change: add-btw-side-thread.
+    btw: { handlePrompt: (cmd) => inst.btw.handlePrompt(cmd) },
   });
   const handleCommand = commandHandler.handle.bind(commandHandler);
   const handleResearchReceipt = createResearchReceiptHandler({
@@ -1620,7 +1751,7 @@ function initBridge(pi: ExtensionAPI) {
     isPromptQueued: (sessionId: string, _id: string, text: string) => {
       const ctx = inst.cachedCtx;
       if (!isActive() || !inst.sessionReady || sessionId !== inst.sessionId || !ctx) return undefined;
-      if (inst.bridgeSteering.includes(text) || bridgeFollowUp.views().length) return true;
+      if (bridgeSteer.entries().some((e) => e.text === text) || bridgeFollowUp.views().length) return true;
       if (getBridgeState().isAgentStreaming || ctx.isIdle?.() !== true) return undefined;
       return ctx.hasPendingMessages?.();
     },
@@ -1742,7 +1873,9 @@ function initBridge(pi: ExtensionAPI) {
                 cwd: process.cwd(),
                 source: "tui",
                 pid: process.pid,
+                pidNamespace: processPidNamespace(),
                 provisional: true,
+                ...(targetManager?.certValidation ? { certValidation: "enforced" as const } : {}),
               });
             },
           });
@@ -1782,6 +1915,8 @@ function initBridge(pi: ExtensionAPI) {
       if (inst.connection.isConnected) pluginLaneUp();
       inst.dashboardUrl = resolved.endpoint;
       inst.registeredInstanceId = expectInstanceId;
+      // Commit accepted: the target is now the registered connection (not on the provisional open).
+      contextBreakdown.onConnectionRegistered();
       console.error(`[dashboard] moved to ${describeConnectTarget(parsed)} (${expectInstanceId})`);
     },
   });
@@ -1826,7 +1961,7 @@ function initBridge(pi: ExtensionAPI) {
     return {
       pi, connection: inst.connection, sessionId: inst.sessionId, attachedChange: inst.attachedChange,
       cachedCtx: inst.cachedCtx, cachedModelRegistry: inst.cachedModelRegistry, cachedHasUI: inst.cachedHasUI,
-      lastModel: inst.lastModel, lastThinkingLevel: inst.lastThinkingLevel,
+      lastModel: inst.lastModel, lastContextWindow: inst.lastContextWindow, lastThinkingLevel: inst.lastThinkingLevel,
       lastSessionFile: inst.lastSessionFile, lastSessionDir: inst.lastSessionDir, lastFirstMessage: inst.lastFirstMessage,
       lastGitBranch, lastGitPrJson, lastSessionName: inst.lastSessionName,
       lastGitWorktreeJson,
@@ -1837,6 +1972,9 @@ function initBridge(pi: ExtensionAPI) {
       selfSpawnedPgids,
       prStatus,
       gitTracker: polling.gitTracker ?? undefined,
+      replayEntryTypes: () => inst.pluginForwardRegistry?.replayEntryTypes() ?? new Set<string>(),
+      btwCapabilities: () => inst.btw?.capabilities(),
+      onEntriesReplayed: (entries) => usageDrain.noteCompactionsReplayed(entries),
     };
   }
   inst.syncBc = syncBc;
@@ -1848,6 +1986,7 @@ function initBridge(pi: ExtensionAPI) {
     inst.cachedModelRegistry = bc.cachedModelRegistry;
     inst.cachedHasUI = bc.cachedHasUI;
     inst.lastModel = bc.lastModel;
+    inst.lastContextWindow = bc.lastContextWindow;
     inst.lastThinkingLevel = bc.lastThinkingLevel;
     inst.lastSessionFile = bc.lastSessionFile;
     inst.lastSessionDir = bc.lastSessionDir;
@@ -1862,8 +2001,20 @@ function initBridge(pi: ExtensionAPI) {
   }
   inst.applyBc = applyBc;
 
+  // Context breakdown observer (control event `context_with_system`, never
+  // `event_forward`). Re-sends its cached frame whenever the connection becomes
+  // the session's registered one. See change: add-context-breakdown-view.
+  const contextBreakdown = createContextBreakdownHandler({
+    getAllTools: () => (pi as any).getAllTools?.() ?? [],
+    send: (m) => inst.connection.send(m),
+    log: (msg, err) => console.error(msg, err),
+    homedir: os.homedir(),
+    getSessionId: () => inst.sessionId,
+    isActive: () => inst.isActive(),
+  });
+
   // Local wrappers that sync bc around extracted module calls
-  function sendStateSync(opts?: { liveTailOpen?: boolean }) { const bc = syncBc(); _sendStateSync(bc, getFlowsList, opts); applyBc(bc); inst.connection.noteRegistered(); }
+  function sendStateSync(opts?: { liveTailOpen?: boolean }) { const bc = syncBc(); _sendStateSync(bc, opts); applyBc(bc); inst.connection.noteRegistered(); contextBreakdown.onConnectionRegistered(); }
   function replaySessionEntries(opts?: { liveTailOpen?: boolean }) { _replaySessionEntries(syncBc(), opts); }
   inst.replaySessionEntries = replaySessionEntries;
   function sendModelUpdateIfChanged() { const bc = syncBc(); _sendModelUpdateIfChanged(bc); applyBc(bc); }
@@ -1899,13 +2050,71 @@ function initBridge(pi: ExtensionAPI) {
     return piAiStreamSimple ?? undefined;
   }
 
+  // ── add-btw-side-thread ──────────────────────────────────────────────────
+  // Side-thread controller: one streamed completion per question through the
+  // SAME registry path auto-naming uses (`loadStreamSimple`), no tools. Records
+  // persist via `pi.appendEntry("dashboard.btw", …)` (never `pi.sendMessage`);
+  // hand-offs ride the dashboard follow-up path (bridgeFollowUp / sendUserMessage).
+  inst.btw = createBtwController({
+    sessionId: () => inst.sessionId,
+    getEntries: () => inst.cachedCtx?.sessionManager?.getEntries?.() ?? [],
+    getBranch: () => inst.cachedCtx?.sessionManager?.getBranch?.() ?? [],
+    getContextMessages: () => inst.cachedCtx?.sessionManager?.buildSessionContext?.()?.messages ?? [],
+    isMainStreaming: () => getBridgeState().isAgentStreaming === true,
+    resolveModel: (): BtwModelResolution => {
+      const current = inst.cachedCtx?.model;
+      if (!current) return { ok: false, message: "the session has no model selected" };
+      const registry: any = inst.cachedModelRegistry;
+      if (!registry) return { ok: false, message: "the model registry is not available yet" };
+      const model = registry.find?.(current.provider, current.id);
+      if (!model) return { ok: false, message: `model '${current.provider}/${current.id}' not found in registry` };
+      return {
+        ok: true,
+        model,
+        ref: `${current.provider}/${current.id}`,
+        provider: current.provider,
+        id: current.id,
+        api: model.api ?? current.api,
+        contextWindow: model.contextWindow ?? current.contextWindow,
+        maxTokens: model.maxTokens ?? current.maxTokens,
+      };
+    },
+    loadStreamSimple,
+    getAuth: async (model: unknown) => {
+      const auth = await (inst.cachedModelRegistry as any)?.getApiKeyAndHeaders?.(model);
+      if (!auth?.apiKey && !hasUsableHeaders(auth?.headers)) throw new Error("no usable credentials for the session model");
+      return { apiKey: auth.apiKey, headers: auth.headers };
+    },
+    appendEntry: (customType, data) => (pi as any).appendEntry(customType, data),
+    delivery: createBtwHandoffDelivery({
+      buffer: bridgeFollowUp,
+      isStreaming: () => getBridgeState().isAgentStreaming === true,
+      sendUserMessage: (text, opts) => (pi.sendUserMessage as any)(text, opts),
+      emitQueueUpdate,
+    }),
+    send: (msg) => {
+      if (isActive()) inst.connection.send(msg);
+    },
+    isConnected: () => inst.connection.isConnected,
+    feedback: (status, message) => {
+      if (!isActive()) return;
+      inst.connection.send({
+        type: "event_forward",
+        sessionId: inst.sessionId,
+        event: { eventType: "command_feedback", timestamp: Date.now(), data: { command: "/btw", status, message } },
+      });
+    },
+  });
+
   // One namer per bridge (a bridge is a single pi session). Built lazily so it
   // captures the live `cachedCtx` / `cachedModelRegistry` at call time.
   function getAutoNamer(): AutoNamer {
     if (inst.autoNamer) return inst.autoNamer;
     inst.autoNamer = createAutoNamer({
       getAutoNameSessions: () => inst.autoNameSessions,
-      resolveNamingModel,
+      // Alias seam: override `namingModelRefs`, else `model:alias-defaults`; first ref that expands.
+      // See change: extract-roles-from-core (D7).
+      resolveNamingModel: () => resolveNamingModel(pi.events, loadConfig()),
       getRegistry: () => inst.cachedModelRegistry,
       loadStreamSimple,
       getTranscript: () => extractLatestTurnWindow(inst.cachedCtx),
@@ -1960,52 +2169,30 @@ function initBridge(pi: ExtensionAPI) {
   inst.sendCwdMissingIfChanged = sendCwdMissingIfChanged;
   function sendPiVersionIfChanged() { _sendPiVersionIfChanged(syncBc()); }
   inst.sendPiVersionIfChanged = sendPiVersionIfChanged;
-  // Unified EventBus rename map (flow + subagent events): used by `sendEventForward` for the
-  // channel→eventType rename and by `registerEventBusForwarding` for the per-channel subscription set.
-  const EVENT_BUS_MAP: Record<string, string> = { ...FLOW_EVENT_MAP, ...SUBAGENT_EVENT_MAP };
+  // Core maps no plugin channel (subagent and flow channels are declared by their
+  // plugin bridges through the forward registry below). See change: move-subagents-to-plugin.
 
   registerEnrichedForwarders(inst);
 
   // Pass-through events: forward with no enrichment
   registerPassThroughForwarders(inst);
 
-  // ── Subagent fan-out admission ────────────────────────────────────────────
-  // Bounds concurrently in-flight `Agent` children so a wide fan-out on a loaded
-  // host cannot stall the parent's event loop until the process is reaped.
-  //
-  // Registered AFTER the pass-through loop above ON PURPOSE: `runner.emitToolCall`
-  // returns on the FIRST handler that answers a blocking result, so a gate
-  // registered earlier would starve the bridge's own `tool_call` forwarder — the
-  // dashboard would miss the refused call's `tool_call` while still seeing its
-  // `tool_execution_end`, and live UI and transcript would disagree. See D8.
-  //
-  // The result carries `block` + `reason` and NEVER `terminate`: a refusal is
-  // "not now" (re-issue after running children finish), not a task failure. The
-  // `block` decision itself lives in `subagent-fanout-admission.ts`. See change:
-  // bound-subagent-fanout-under-host-pressure (D2/D4/D5/D6/D7/D8).
-  const admissionSampler = new SaturationSampler();
-  const fanoutAdmission = new FanoutAdmissionGate({
-    resolveConfig: () => resolveAdmissionConfig(config),
-    saturation: admissionSampler,
-    // Refusals are ALSO written durably: the failure this mitigates ends with the
-    // process gone, so counters carried only by the live frame vanish in exactly
-    // the case that matters. Admissions write nothing (hot path, no FS I/O).
-    recordRefusal: (record) => {
-      try {
-        pi.appendEntry("subagent-admission-refused", record);
-      } catch (err) {
-        console.error("[dashboard] subagent-admission-refused entry failed:", err);
-      }
-    },
-  });
-  inst.fanoutAdmission = fanoutAdmission;
-  pi.on("tool_call", safe((event: any) => {
-    if (!isActive()) return;
-    return fanoutAdmission.onToolCall(event);
-  }));
-  // Agent path gate — registered AFTER the fan-out admission handler (and after the
-  // bridge's own forwarder) and deliberately NOT wrapped in the fail-open `safe()`:
-  // its own try/catch maps any internal error to a block. Stale bridge instances
+  // No dashboard-side subagent admission: the subagents producer's `maxConcurrent`
+  // semaphore is the ONE concurrency limit and queues the excess instead of
+  // refusing it. See change: subagent-queue-visibility (D6).
+
+  // Agent credential guard — always on, no setting. Registered BEFORE the path gate so a
+  // blocked call never shows a gate prompt and a grant / YOLO / gate-off cannot override it.
+  // Deliberately NOT wrapped in the fail-open `safe()`: the guard maps an internal error to a
+  // block of that one call. Stale bridge instances (after reload) pass through.
+  // See change: encrypt-credentials-at-rest (D12).
+  const credentialGuardHandler = createCredentialGuardToolCallHandler(
+    createCredentialGuard({ env: process.env, homedir: os.homedir(), log: (line) => console.log(line) }),
+    isActive,
+  );
+  pi.on("tool_call", credentialGuardHandler as any);
+  // Agent path gate — registered AFTER the bridge's own forwarder and deliberately
+  // NOT wrapped in the fail-open `safe()`: its own try/catch maps any internal error to a block. Stale bridge instances
   // (after reload) pass through. See change: ask-agent-file-access-in-chat (D1).
   pi.on("tool_call", ((event: any, ctx: any) => {
     if (!isActive()) return undefined;
@@ -2015,15 +2202,6 @@ function initBridge(pi: ExtensionAPI) {
     if (!isActive()) return;
     pathGate.onBeforeAgentStart(event);
   }));
-  // Release permits on `tool_execution_end` — the ONE signal pi emits on the
-  // normal, blocked AND aborted paths. NEVER `tool_result`: an aborted call
-  // skips the path that produces it, so a permit released there would leak on
-  // every Esc and eventually refuse all subagent work for the session. See D2.
-  pi.on("tool_execution_end", safe((event: any) => {
-    if (!isActive()) return;
-    fanoutAdmission.onExecutionEnd(event);
-  }));
-
   // Generic custom entries/messages (pi.appendEntry / pi.sendMessage) are NOT
   // subscribed here: pi does NOT dispatch `entry_appended` to extensions, and
   // the idle-path sendMessage emits message_start/end to internal listeners
@@ -2073,37 +2251,14 @@ function initBridge(pi: ExtensionAPI) {
   // clear here — it would wipe entries the user adds DURING the drain.
   // See change: add-followup-edit-and-steer-cancel (per-entry-drain).
 
-  // Forward one EventBus frame as an `event_forward` message. Known channels
-  // get renamed via EVENT_BUS_MAP; unknown channels use the channel name.
+  // Forward one EventBus frame as an `event_forward` message (channel name as type).
   function sendEventForward(channel: string, data: Record<string, unknown>): void {
-    const eventType = EVENT_BUS_MAP[channel] ?? channel;
     inst.connection.send({
       type: "event_forward",
       sessionId: inst.sessionId,
-      event: { eventType, timestamp: Date.now(), data },
+      event: { eventType: channel, timestamp: Date.now(), data },
     });
   }
-  inst.sendEventForward = sendEventForward;
-
-  // Flush subagent frames buffered while the bridge was not ready (D1). Called
-  // right after `sessionReady` flips true on (re-)register, in emission order.
-  // See change: fix-subagent-live-detail-reliability.
-  function flushPendingSubagentFrames(): void {
-    // Drained intermediate frames are stripped too: this path calls
-    // `sendEventForward` directly, so a bus-path-only strip would leak every
-    // buffered frame fat. See change: reduce-subagent-details-payload (X5).
-    const flushed = flushBufferedSubagentFrames(subagentFrameBuffer, sendEventForward);
-    // Plugin-declared latest/stream channels retained over the same gap flush
-    // here too, in emission order. See change: add-plugin-bridge-contributions.
-    pluginForwardRegistry.flush();
-    if (flushed === 0) return;
-    console.log(
-      `[dashboard] flushed ${flushed} buffered subagent frame(s) on re-register` +
-        ` (forwarded=${subagentFrameBuffer.stats.forwarded} buffered=${subagentFrameBuffer.stats.buffered}` +
-        ` flushed=${subagentFrameBuffer.stats.flushed})`,
-    );
-  }
-  inst.flushPendingSubagentFrames = flushPendingSubagentFrames;
 
   // Native executor status projection (read-only RPC). Idle sessions must stay
   // silent: the observer publishes only changed signatures and polls only while
@@ -2119,11 +2274,9 @@ function initBridge(pi: ExtensionAPI) {
   inst.refreshNativeSubagents = nativeSubagentObserver.refresh;
 
   // EventBus forwarding: ONE `pi.events.on` subscription per declared channel
-  // (every key of EVENT_BUS_MAP). NOT an `emit` intercept — pi hands each
-  // extension its own `events` facade, so patching OUR `emit` never observed
-  // pi-flows' or pi-subagents' emissions, and every live flow_*/subagent_*
-  // event was silently dropped (automation runs then hung until the max-age
-  // reaper). The gating + subagent-buffer semantics live in `forwardBusEvent`.
+  // (every key of the core rename map — currently empty). NOT an `emit`
+  // intercept — pi hands each extension its own `events` facade, so patching OUR
+  // `emit` never observed foreign emissions. The gating lives in `forwardBusEvent`.
   // See change: fix-automation-run-lifecycle.
   const disposeEventBusForwarding = registerEventBusForwarding(
     pi.events,
@@ -2132,12 +2285,6 @@ function initBridge(pi: ExtensionAPI) {
       isSessionReady: () => inst.sessionReady,
       isActive,
       isConnected: () => inst.connection.isConnected,
-      subagent: {
-        isSubagentChannel: (channel) => SubagentFrameBuffer.isSubagentChannel(channel),
-        markForwarded: (channel, data) => subagentFrameBuffer.markForwarded(channel, data),
-        buffer: (channel, data) => subagentFrameBuffer.buffer(channel, data),
-        stripForForward,
-      },
     },
   );
 
@@ -2147,19 +2294,29 @@ function initBridge(pi: ExtensionAPI) {
   // re-declare. Core names no plugin channel. See change:
   // add-plugin-bridge-contributions (D1/D2/D4).
   const pluginForwardRegistry = new PluginForwardRegistry(pi.events, {
-    send: (eventType, data) =>
+    send: (eventType, data, pluginId) =>
       inst.connection.send({
         type: "event_forward",
         sessionId: inst.sessionId,
         event: { eventType, timestamp: Date.now(), data },
+        // Stamp the declaring plugin so the server can verify ownership on ingest.
+        pluginId,
       }),
     isSessionReady: () => inst.sessionReady,
     isActive,
     isConnected: () => inst.connection.isConnected,
-    isCoreChannel: (channel) => channel in EVENT_BUS_MAP,
   });
   inst.pluginForwardRegistry = pluginForwardRegistry;
+  // Per-tool `tool_execution_update` filters declared by plugin bridges (D5).
+  // Attach BEFORE the forward registry announces `dashboard:bridge-ready`, so a
+  // plugin re-declaring on that signal reaches both listeners.
+  const toolUpdateFilters = new ToolUpdateFilterRegistry(pi.events);
+  inst.toolUpdateFilters = toolUpdateFilters;
+  toolUpdateFilters.attach();
   pluginForwardRegistry.attach();
+
+  // Before registerSessionStart: its session_start discard must precede any re-send.
+  contextBreakdown.register(pi as any);
 
   registerSessionStart(inst);
 
@@ -2209,14 +2366,12 @@ function initBridge(pi: ExtensionAPI) {
     s.hasUI = inst.cachedHasUI;
     if (inst.heartbeatTimer) { clearInterval(inst.heartbeatTimer); inst.heartbeatTimer = null; }
     if (inst.gitPollTimer) { clearInterval(inst.gitPollTimer); inst.gitPollTimer = null; }
+    inst.providerPump?.stop();
     drainDisposables(s);
-    // Disable the admission sampler's private event-loop histogram. A bridge
-    // re-init (/reload, session replacement) constructs a fresh sampler; without
-    // this the superseded 20 ms-resolution monitor runs until process exit.
-    admissionSampler.dispose();
 
     // Dev build & restart: rebuild client and stop server before reload
-    if (config.devBuildOnReload) {
+    // `/reload` only: a new/resume/fork session switch tears down too but must not rebuild or stop the server.
+    if (config.devBuildOnReload && s.shutdownReason === "reload") {
       const __filename = fileURLToPath(import.meta.url);
       const __dirname = path.dirname(__filename);
       const packageRoot = path.resolve(__dirname, "..", "..");
@@ -2226,9 +2381,13 @@ function initBridge(pi: ExtensionAPI) {
     // Release our EventBus subscriptions. Nothing to "restore": the bridge no
     // longer replaces any host function. See change: fix-automation-run-lifecycle.
     disposeEventBusForwarding();
+    disposeBaseReservation();
+    disposeBackgroundWorkListener();
+    disposeMockupServed();
     pluginForwardRegistry.dispose();
     nativeSubagentObserver.dispose();
     translationBridge.dispose();
+    toolUpdateFilters.dispose();
     inst.connection.disconnect();
   };
 

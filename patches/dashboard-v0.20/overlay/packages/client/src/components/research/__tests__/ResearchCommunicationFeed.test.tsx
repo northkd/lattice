@@ -5,7 +5,6 @@ import {
   buildDisplayCommunications,
   cleanCommunicationSummary,
 } from "../ResearchCommunicationFeed.js";
-import { ResearchAgentCanvas, type CanvasSessionCluster } from "../ResearchAgentCanvas.js";
 import type { CollaborationCommunicationItem } from "../use-research-collaboration.js";
 import type { ResearchBlackboardSnapshot, RouterDecisionRecord } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import { getSummary } from "../../../lib/chat/tool-summary.js";
@@ -225,7 +224,7 @@ describe("ResearchCommunicationFeed", () => {
       id: "finding", category: "finding", title: "已找到稳定迁移路径", summary: "重复轨迹给出一致结果。", evidence: [], tags: [],
       authorSessionId: "child-sn", authorRole: "结构分析", source: "explicit", createdAt: "2026-12-03T08:00:00Z", updatedAt: "2026-12-03T08:00:00Z",
     } satisfies ResearchBlackboardSnapshot["entries"][number];
-    const view = render(<ResearchCommunicationFeed items={[]} blackboard={{ entries: [entry] } as ResearchBlackboardSnapshot} onClose={vi.fn()} />);
+    const view = render(<ResearchCommunicationFeed items={[]} blackboard={{ entries: [entry] } as unknown as ResearchBlackboardSnapshot} onClose={vi.fn()} />);
     expect(within(screen.getByRole("group", { name: "结论分类筛选" })).getAllByRole("button").map(button => button.textContent)).toEqual(["全部 1", "关键发现 1"]);
     view.rerender(<ResearchCommunicationFeed items={[]} blackboard={{ entries: [] } as unknown as ResearchBlackboardSnapshot} onClose={vi.fn()} />);
     expect(within(screen.getByRole("group", { name: "结论分类筛选" })).getAllByRole("button").map(button => button.textContent)).toEqual(["全部 0"]);
@@ -291,57 +290,4 @@ describe("ResearchCommunicationFeed", () => {
     expect(onOpenEvidence).toHaveBeenCalledWith("research/safe.md");
   });
 
-  it("auto-expands in ResearchAgentCanvas when communications exist and stays collapsed when empty", () => {
-    const clusters: CanvasSessionCluster[] = [
-      {
-        sessionExec: { id: "s-main", sessionId: "main-1", kind: "pi-session", status: "active", source: "workflow-record", evidence: [] },
-        title: "主会话",
-        roleObj: { name: "主 Agent", skills: [] },
-        isCaptain: true,
-        childSubs: [],
-        childRoleGroups: [],
-      },
-      {
-        sessionExec: { id: "s-sn", sessionId: "child-sn", kind: "pi-session", status: "active", source: "workflow-record", evidence: [] },
-        title: "Na₄Sn₃F₁₀｜分析",
-        roleObj: { name: "trajectory", skills: [] },
-        isCaptain: false,
-        childSubs: [],
-        childRoleGroups: [],
-      },
-    ];
-
-    const emptyView = render(
-      <ResearchAgentCanvas
-        clusters={clusters}
-        communications={[]}
-        mainSessionId="main-1"
-        stale={false}
-        onAgent={vi.fn()}
-        statusLabel={s => s}
-        roleLabel={r => r}
-      />,
-    );
-    expect(screen.queryByTestId("research-comm-feed")).toBeNull();
-    emptyView.unmount();
-
-    render(
-      <ResearchAgentCanvas
-        clusters={clusters}
-        communications={sampleItems}
-        mainSessionId="main-1"
-        stale={false}
-        onAgent={vi.fn()}
-        statusLabel={s => s}
-        roleLabel={r => r}
-      />,
-    );
-    expect(screen.getByTestId("research-comm-feed")).toBeTruthy();
-
-    // Collapsing hides the sidebar; clicking the header toggle brings it back.
-    fireEvent.click(screen.getByTestId("research-toggle-comm-feed"));
-    expect(screen.queryByTestId("research-comm-feed")).toBeNull();
-    fireEvent.click(screen.getByTestId("research-toggle-comm-feed"));
-    expect(screen.getByTestId("research-comm-feed")).toBeTruthy();
-  });
 });

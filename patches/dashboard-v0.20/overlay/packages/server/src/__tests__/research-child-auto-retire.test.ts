@@ -9,7 +9,7 @@ import type { DashboardSession } from "@blackbelt-technology/pi-dashboard-shared
 import type { ResearchSessionProvenance } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
 import { writeSessionMeta } from "@blackbelt-technology/pi-dashboard-shared/session-meta.js";
 import { createResearchChildAutoRetire } from "../res-workflow/research-child-auto-retire.js";
-import { registerResWorkflowResearchSessionRoutes } from "../routes/res-workflow-research-session-routes.js";
+import { registerResWorkflowResearchSessionRoutes, type ResearchSessionRouteDeps } from "../routes/res-workflow-research-session-routes.js";
 import { createLocalCredentialVerifier } from "../auth/local-credential.js";
 import { resWorkflowAccess } from "../res-workflow/access.js";
 import { createResWorkflowParticipants, type ResWorkflowSpawnRef } from "../res-workflow/participants.js";
@@ -433,7 +433,36 @@ describe("res-workflow route integration for Multi-Agent auto-retirement", () =>
       return { success: true, spawnToken: options.spawnToken, message: "ok" };
     });
 
+    // Current research route/host contract: native launches carry a launch
+    // record, projected sessions expose launchId/workerExit/live +
+    // nativeRegistrationConfirmed, and worker reports carry a native source.
+    let launchSerial = 0;
+    const launchIds = new Map<string, string>();
+    const researchNative = {
+      launch: vi.fn((spawnToken: string, _cwd: string) => {
+        const id = `launch-${++launchSerial}`;
+        launchIds.set(spawnToken, id);
+        return { id, attach: vi.fn(), refused: vi.fn(() => false) };
+      }),
+      project: (row: any) => {
+        if (!row || !row.researchSession) return row;
+        const launchId = (row.researchSession.spawnToken && launchIds.get(row.researchSession.spawnToken)) || row.launchId || `launch-${row.id}`;
+        if (["ended", "closed", "archived"].includes(row.status) || row.live === false) {
+          return { ...row, launchId, workerExit: row.workerExit ?? { launchId }, live: false, nativeRegistrationConfirmed: true };
+        }
+        return { ...row, launchId, workerExit: null, live: true, nativeRegistrationConfirmed: true, pid: row.pid ?? 4242 };
+      },
+      source: vi.fn(async (row: any, route: string) => {
+        const projected = researchNative.project(row);
+        if (!projected?.launchId || !projected.pid) return undefined;
+        return { launchId: projected.launchId, sessionId: projected.id, pid: projected.pid,
+          startTime: "1", digest: "sha256:" + "0".repeat(64), route };
+      }),
+      needsTracking: vi.fn(() => false),
+    } as unknown as NonNullable<ResearchSessionRouteDeps["researchNative"]>;
+
     const collaboration = registerResWorkflowResearchSessionRoutes(app, {
+      researchNative,
       networkGuard: async () => {},
       sessionManager,
       history: accessDeps.history,

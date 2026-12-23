@@ -1,6 +1,13 @@
 import { Agent } from "@earendil-works/pi-agent-core";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import * as piAi from "@earendil-works/pi-ai";
 import { vi } from "vitest";
+
+// pi-ai's published `index.d.ts` is shadowed by the extension's ambient module
+// declaration (which lacks this export), while the runtime does export it from
+// utils/event-stream. Namespace import + assertion mirrors pi-models-fixture.ts.
+const { createAssistantMessageEventStream } = piAi as unknown as {
+  createAssistantMessageEventStream: () => any;
+};
 
 // Exercise the installed SDK with a local provider that can only answer from the supplied input.
 export function adoptionModel(model: { provider: string; id: string }) {

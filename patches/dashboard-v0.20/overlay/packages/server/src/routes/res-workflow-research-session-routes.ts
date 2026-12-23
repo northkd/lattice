@@ -212,7 +212,7 @@ export interface ResearchSessionRouteDeps {
   initialPrompts: ResearchSessionInitialPromptRegistry;
   researchNative?: ReturnType<typeof import('../rpc-keeper/research-native.js').createResearchNative>;
   spawn(cwd: string, options: Pick<SessionOptions, "model" | "strategy" | "researchLaunch"> & { spawnToken: string }): Promise<SpawnResult>;
-  resumeSession?(session: { id: string; cwd: string; sessionFile?: string;launchId?:string;workerExit?:{launchId:string} }, options?: { spawnToken?: string;launchId?:string }): Promise<SpawnResult>;
+  resumeSession?(session: { id: string; cwd: string; sessionFile?: string;launchId?:string;workerExit?:{launchId:string} }, options?: { spawnToken?: string;launchId?:string }): Promise<SpawnResult>; 
   isSessionProcessGone?(sessionId: string): boolean;
   spawnStrategy?(): SpawnStrategy;
   /** Called after a launch so the host can arm its watchdog/pid registry. */

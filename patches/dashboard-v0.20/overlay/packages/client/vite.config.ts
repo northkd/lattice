@@ -11,6 +11,7 @@ import os from "node:os";
 // the runtime ships raw .ts (no compiled dist) and Node can't resolve
 // `.js`-extensioned internal imports back to `.ts` at runtime.
 import { viteDashboardPluginsPlugin } from "../dashboard-plugin-runtime/src/vite-plugin/index.js";
+import { trustedTypesDevPlugin } from "./trusted-types-dev-plugin.js";
 
 /**
  * Resolve the dashboard HTTP port for Vite proxy targets.
@@ -60,11 +61,24 @@ function resolveDashboardPort(): number {
 
 const DASHBOARD_PORT = resolveDashboardPort();
 
+/** Host shim entries (src/host-shims/<name>.ts → dist/host/<name>.js); keep in lock-step with HOST_IMPORT_MAP_IMPORTS. */
+const HOST_SHIMS = [
+  "react",
+  "react-jsx-runtime",
+  "react-dom",
+  "react-dom-client",
+  "runtime",
+  "embedded-app",
+  "app-kit-react",
+  "wouter",
+] as const;
+
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
     viteDashboardPluginsPlugin(path.resolve(__dirname, "../..")),
+    trustedTypesDevPlugin(path.resolve(__dirname, "../..")),
   ],
   root: "src",
   // publicDir is resolved relative to `root` (= packages/client/src/), so three
@@ -93,8 +107,30 @@ export default defineConfig({
     // zrok / free-tunnel aborts on large static assets and improves caching
     // (only changed chunks invalidate).
     rollupOptions: {
+      // Host shims (design D9/D21, task 6.3): one extra entry per import-map specifier, emitted at
+      // exactly `host/<name>.js` (no hash — the server's static import map names them). They
+      // re-export the app's own react / dashboard-plugin-runtime instances (shared chunks), so a
+      // runtime plugin and the shell run ONE React. `exports-only` keeps each shim's export surface.
+      input: {
+        index: path.resolve(__dirname, "src/index.html"),
+        ...Object.fromEntries(
+          HOST_SHIMS.map((name) => [`host/${name}`, path.resolve(__dirname, `src/host-shims/${name}.ts`)]),
+        ),
+      },
+      preserveEntrySignatures: "exports-only",
       output: {
+        entryFileNames: (chunk: { name: string }) =>
+          chunk.name.startsWith("host/") ? "[name].js" : "assets/[name]-[hash].js",
         manualChunks(id: string) {
+          // Vite's synthetic `\0vite/preload-helper.js` (the `__vite__preload`
+          // wrapper every dynamic `import()` goes through) has no node_modules
+          // path, so left unassigned Rollup co-locates it with its heaviest
+          // importer — the `monaco` chunk — which turns `monaco` into a STATIC
+          // dependency of `index` and every chunk with a dynamic import (~1 MB
+          // gz eagerly fetched). Pin it into `react-vendor`: an eager leaf chunk
+          // with no outgoing imports, so no circular-chunk warning is possible.
+          // See change: fix-monaco-eager-preload.
+          if (id.includes("vite/preload-helper")) return "react-vendor";
           const chunks: Record<string, string[]> = {
             "react-vendor": ["react", "react-dom"],
             // react-syntax-highlighter is folded into `markdown` (not a

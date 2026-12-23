@@ -6,7 +6,7 @@ import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sessionFlagsToArgv } from "@blackbelt-technology/pi-dashboard-shared/platform/spawn-mechanism.js";
 import { writeSessionMeta } from "@blackbelt-technology/pi-dashboard-shared/session-meta.js";
-import { createResearchSessionResumer } from "../routes/res-workflow-research-session-routes.js";
+import { createResearchSessionResumer, type ResearchSessionRouteDeps } from "../routes/res-workflow-research-session-routes.js";
 import { createMemorySessionManager } from "../session/memory-session-manager.js";
 import { createPendingResumeIntentRegistry } from "../pending/pending-resume-intent-registry.js";
 import type { SessionOptions, SpawnResult } from "../spawn-process/process-manager.js";
@@ -25,20 +25,28 @@ function fixture() {
   const onSpawnResult = vi.fn();
   const isProcessGone = vi.fn(() => true);
   const findLiveSessionBySessionFile = vi.fn(() => undefined as string | undefined);
-  const resume = createResearchSessionResumer({ sessionManager, pendingResumeIntents, spawn,
+  const launchId = "launch-one";
+  const launch = { id: launchId, attach: vi.fn(), refused: vi.fn(() => false) };
+  const researchNative = { launch: vi.fn(() => launch) } as unknown as NonNullable<ResearchSessionRouteDeps["researchNative"]>;
+  const resume = createResearchSessionResumer({ sessionManager, pendingResumeIntents, researchNative, spawn,
     spawnStrategy: () => "headless", registrationTimeoutMs: () => 30_000,
     onSpawnResult, isProcessGone, findLiveSessionBySessionFile });
-  const session = { id: "worker", cwd, sessionFile };
-  return { session, resume, spawn, sessionManager, pendingResumeIntents, onSpawnResult, isProcessGone, findLiveSessionBySessionFile };
+  // The route's reopen evidence contract: the session must have an observed
+  // launch/exit identity, and the caller must present matching evidence.
+  const session = { id: "worker", cwd, sessionFile, launchId, workerExit: { launchId } };
+  const evidence = { spawnToken: "original-token", launchId };
+  return { session, evidence, launch, researchNative, resume, spawn, sessionManager, pendingResumeIntents, onSpawnResult, isProcessGone, findLiveSessionBySessionFile };
 }
 
 describe("research dispatch session resume", () => {
   it("continues the original transcript and correlation token through the actual argv builder", async () => {
     const f = fixture();
-    await expect(f.resume(f.session, { spawnToken: "original-token" })).resolves.toMatchObject({ success: true });
+    await expect(f.resume(f.session, f.evidence)).resolves.toMatchObject({ success: true });
     expect(f.spawn).toHaveBeenCalledWith(f.session.cwd, {
       mode: "continue", sessionFile: f.session.sessionFile, strategy: "headless", spawnToken: "original-token",
+      researchLaunch: f.launch,
     });
+    expect(f.researchNative.launch).toHaveBeenCalledWith("original-token", f.session.cwd, "launch-one", f.session);
     const options = f.spawn.mock.calls[0][1];
     expect(sessionFlagsToArgv(options)).toEqual(["--session", f.session.sessionFile]);
     expect(f.onSpawnResult).toHaveBeenCalledTimes(1);
@@ -56,7 +64,7 @@ describe("research dispatch session resume", () => {
     };
     const pluginRefs = { "res-workflow": { resWorkflow: { canonicalCwd: f.session.cwd, joinedAt: "2026-12-01T00:00:00.000Z", via: "spawn" }, researchSession: provenance } };
     writeSessionMeta(f.session.sessionFile, { cwd: f.session.cwd, status: "idle", pluginRefs });
-    await f.resume(f.session, { spawnToken: "original-token" });
+    await f.resume(f.session, f.evidence);
     expect(f.sessionManager.get("worker")?.pluginRefs).toEqual(pluginRefs);
     expect(f.sessionManager.get("worker")?.status).toBe("ended");
     f.sessionManager.register({ ...f.session, source: "dashboard" });
@@ -69,18 +77,18 @@ describe("research dispatch session resume", () => {
   it("refuses a live bridge or keeper and a transcript served by another session", async () => {
     const f = fixture();
     f.isProcessGone.mockReturnValue(false);
-    await expect(f.resume(f.session)).resolves.toMatchObject({ success: false, message: "Session is still running" });
+    await expect(f.resume(f.session, f.evidence)).resolves.toMatchObject({ success: false, message: "Session is still running" });
     f.isProcessGone.mockReturnValue(true);
     f.findLiveSessionBySessionFile.mockReturnValue("other-worker");
-    await expect(f.resume(f.session)).resolves.toMatchObject({ success: false, message: "Session file already has a live worker" });
+    await expect(f.resume(f.session, f.evidence)).resolves.toMatchObject({ success: false, message: "Session file already has a live worker" });
     expect(f.spawn).not.toHaveBeenCalled();
     expect(f.pendingResumeIntents.size()).toBe(0);
   });
 
   it("refuses another resume while the original launch awaits registration", async () => {
     const f = fixture();
-    await f.resume(f.session);
-    await expect(f.resume(f.session)).resolves.toMatchObject({ success: false, message: "Session is already being resumed" });
+    await f.resume(f.session, f.evidence);
+    await expect(f.resume(f.session, f.evidence)).resolves.toMatchObject({ success: false, message: "Session is already being resumed" });
     expect(f.spawn).toHaveBeenCalledTimes(1);
   });
 
@@ -88,18 +96,18 @@ describe("research dispatch session resume", () => {
     const f = fixture();
     const process = new EventEmitter() as ChildProcess;
     f.spawn.mockResolvedValue({ success: true, message: "spawned", process });
-    await f.resume(f.session);
+    await f.resume(f.session, f.evidence);
     process.emit("exit", 1);
     expect(f.sessionManager.get("worker")?.resuming).toBe(false);
     expect(f.pendingResumeIntents.size()).toBe(0);
-    await expect(f.resume(f.session)).resolves.toMatchObject({ success: true });
+    await expect(f.resume(f.session, f.evidence)).resolves.toMatchObject({ success: true });
     expect(f.spawn).toHaveBeenCalledTimes(2);
   });
 
   it("retains launch success when post-spawn tracking fails", async () => {
     const f = fixture();
     f.onSpawnResult.mockImplementation(() => { throw new Error("registry unavailable"); });
-    await expect(f.resume(f.session)).resolves.toMatchObject({ success: true });
+    await expect(f.resume(f.session, f.evidence)).resolves.toMatchObject({ success: true });
     expect(f.sessionManager.get("worker")?.resuming).toBe(true);
     expect(f.pendingResumeIntents.consume("worker")).toBe("front");
   });
@@ -107,11 +115,11 @@ describe("research dispatch session resume", () => {
   it("clears an unregistered launch without a process handle after the watchdog window", async () => {
     vi.useFakeTimers();
     const f = fixture();
-    await f.resume(f.session);
+    await f.resume(f.session, f.evidence);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(f.sessionManager.get("worker")?.resuming).toBe(false);
     expect(f.pendingResumeIntents.size()).toBe(0);
-    await expect(f.resume(f.session)).resolves.toMatchObject({ success: true });
+    await expect(f.resume(f.session, f.evidence)).resolves.toMatchObject({ success: true });
     expect(f.spawn).toHaveBeenCalledTimes(2);
   });
 
@@ -120,9 +128,9 @@ describe("research dispatch session resume", () => {
     const f = fixture();
     const oldProcess = new EventEmitter() as ChildProcess;
     f.spawn.mockResolvedValueOnce({ success: true, message: "spawned", process: oldProcess });
-    await f.resume(f.session);
+    await f.resume(f.session, f.evidence);
     await vi.advanceTimersByTimeAsync(30_000);
-    await f.resume(f.session);
+    await f.resume(f.session, f.evidence);
     oldProcess.emit("exit", 1);
     expect(f.sessionManager.get("worker")?.resuming).toBe(true);
     f.sessionManager.register({ ...f.session, source: "dashboard" });
@@ -135,8 +143,8 @@ describe("research dispatch session resume", () => {
     const f = fixture();
     if (outcome === "failure") f.spawn.mockResolvedValue({ success: false, message: "spawn failed", spawnToken: "original-token" });
     else f.spawn.mockRejectedValue(new Error("spawn failed"));
-    if (outcome === "failure") await expect(f.resume(f.session)).resolves.toMatchObject({ success: false });
-    else await expect(f.resume(f.session)).rejects.toThrow("spawn failed");
+    if (outcome === "failure") await expect(f.resume(f.session, f.evidence)).resolves.toMatchObject({ success: false });
+    else await expect(f.resume(f.session, f.evidence)).rejects.toThrow("spawn failed");
     expect(f.pendingResumeIntents.size()).toBe(0);
     expect(f.sessionManager.get("worker")?.resuming).toBe(false);
     expect(f.onSpawnResult).not.toHaveBeenCalled();

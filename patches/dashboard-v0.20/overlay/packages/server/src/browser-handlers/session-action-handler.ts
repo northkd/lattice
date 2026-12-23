@@ -1,8 +1,9 @@
 /**
- * Session action handlers: send_prompt, abort, resume, spawn, shutdown, flow_control.
+ * Session action handlers: send_prompt, abort, resume, spawn, shutdown.
  */
 import { existsSync } from "node:fs";
 import type { BrowserToServerMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
+import { type BtwOp, isBtwCommandText } from "@blackbelt-technology/pi-dashboard-shared/btw.js";
 import { loadConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import { createSessionCreation } from "@blackbelt-technology/pi-dashboard-shared/session-creation.js";
 import type { Principal } from "@blackbelt-technology/pi-dashboard-shared/identity.js";
@@ -10,29 +11,38 @@ import { ToolResolver } from "@blackbelt-technology/pi-dashboard-shared/platform
 import {
   killPidWithGroup,
   killProcess,
+  verifyAndKillWsl,
 } from "@blackbelt-technology/pi-dashboard-shared/platform/process.js";
 import {
   findPidByMarker,
 } from "@blackbelt-technology/pi-dashboard-shared/platform/process-identify.js";
 import { mintSpawnToken } from "../auth/spawn-token.js";
+import { BTW_UNAVAILABLE_MESSAGE, btwBrowserPromptRefusal, btwCommandRefusal } from "../btw-gate.js";
+import { isValidRefArg } from "../git-worktree/ref-arg.js";
 import {
+  classifyReload,
   type DispatchReloadContext,
   dispatchReload,
+  forwardReloadTextWhenIdle,
+  type RespawnResult,
+  reloadBusyReasons,
 } from "../rpc-keeper/dispatch-reload.js";
+import { operatorMaySignal, resolvePidTarget, type ServerPidContext } from "../session/pid-target.js";
+import { getServerPidContext } from "../session/server-pid-context.js";
 import { createBranchedSessionFile } from "../session/session-file-reader.js";
 import { decideResume } from "../session/session-origin.js";
-import { type AcpGuardContext, endedPromptHint, refuseIfAcp, UNSUPPORTED_FOR_ACP, unsupportedMessage } from "./acp-guard.js";
 import { preflightAcpSpawn, spawnAcpSession, validateAcpAgent } from "../spawn-process/acp-spawn.js";
 import { keeperOptsFromSpawnResult } from "../spawn-process/headless-pid-registry.js";
-import { createSessionTerminator } from "../spawn-process/session-terminator.js";
 import { getKeeperManager, spawnPiSession } from "../spawn-process/process-manager.js";
+import { createSessionTerminator, type Terminate } from "../spawn-process/session-terminator.js";
 import { appendSpawnFailure } from "../spawn-process/spawn-failure-log.js";
 import { preflightSpawn } from "../spawn-process/spawn-preflight.js";
 import { deriveSpawnCorrelationTtlMs } from "../spawn-process/spawn-recovery-window.js";
 import { armSpawnWatchdog, getSpawnRegisterWatchdog } from "../spawn-process/spawn-register-watchdog.js";
+import { type AcpGuardContext, endedPromptHint, refuseIfAcp, UNSUPPORTED_FOR_ACP, unsupportedMessage } from "./acp-guard.js";
 import type { BrowserHandlerContext } from "./handler-context.js";
-import { isBareReloadCommand } from "./session-action-helpers.js";
-import { choiceToSpawnOptions, resolveResumeChoice, validateSpawnChoice } from "./spawn-choice.js";
+import { isBareReloadCommand, isReloadPrefixedText } from "./session-action-helpers.js";
+import { choiceToSpawnOptions, resolveResumeChoice, resolveSpawnChoice } from "./spawn-choice.js";
 
 /**
  * Status message + code emitted when fork is attempted on a session whose
@@ -74,21 +84,20 @@ export type ReloadHostContext = Pick<
 >;
 
 /**
- * Respawn a headless session because its pi-core BINARY changed.
+ * Respawn a headless session because its pi-core BINARY changed — the
+ * mechanism a `swap` queue entry fires (`dispatchReload(sid, {kind:"swap"})`).
  *
- * Shares the mechanism with a reload but not the policy: a reload of a BUSY
- * session is refused (respawning mid-stream destroys in-flight work), whereas
- * a runtime swap cannot be deferred that way — the operator has replaced the
- * binary under every running session, so this path respawns unconditionally,
- * including connected and streaming ones. Sessions that cannot be swapped
- * report `error` rather than silently succeeding (design.md D6).
+ * Shares the mechanism with a reload AND, since change fix-reload-during-run,
+ * the policy: a busy session is never swapped mid-run; the queue waits until
+ * it is idle (10 min bound). Sessions that cannot be swapped report `error`
+ * rather than silently succeeding (design.md D6 of fix-out-of-band-reload).
  *
- * See change: fix-out-of-band-reload.
+ * See change: fix-out-of-band-reload, fix-reload-during-run.
  */
 export async function respawnForRuntimeSwap(
   sessionId: string,
   ctx: ReloadHostContext,
-): Promise<void> {
+): Promise<RespawnResult> {
   // A session with no registered PID is not ours to respawn: spawning here
   // would start a SECOND pi process against a terminal-hosted session's file.
   // Reported as an error rather than silently succeeding, so a pi-core swap
@@ -100,12 +109,11 @@ export async function respawnForRuntimeSwap(
       "error",
       "Not a headless session — pi-core update cannot swap its runtime",
     );
-    return;
+    return "error";
   }
-  await handleHeadlessReload(
+  return handleHeadlessReload(
     { type: "send_prompt", sessionId, text: "/reload" } as any,
     ctx,
-    { ignoreStreamingGuard: true },
   );
 }
 
@@ -147,7 +155,7 @@ function killHeadlessBySessionId(sessionId: string): boolean {
 function emitCommandFeedback(
   ctx: ReloadHostContext,
   sessionId: string,
-  status: "started" | "completed" | "error",
+  status: "started" | "completed" | "error" | "deferred",
   message?: string,
   command = "/reload",
 ): void {
@@ -191,15 +199,42 @@ export function buildDispatchReloadContext(
         sessionId: sid,
         text,
       }),
-    respawn: (sid, opts) =>
-      handleHeadlessReload(
-        { type: "send_prompt", sessionId: sid, text: "/reload" } as any,
-        ctx,
-        opts,
-      ),
+    respawn: (sid, kind) =>
+      kind === "swap"
+        ? respawnForRuntimeSwap(sid, ctx)
+        : handleHeadlessReload({ type: "send_prompt", sessionId: sid, text: "/reload" } as any, ctx),
     emitCommandFeedback: (sid, command, status, message) =>
       emitCommandFeedback(ctx, sid, status, message, command),
   };
+}
+
+/**
+ * Route a prompt whose text is a reload through the busy rule, whatever the
+ * route (browser `send_prompt`, `POST /api/session/:id/prompt`, plugin
+ * `sendToSession`): a bare `/reload` goes through `dispatchReload` (queued
+ * when busy); any other `/reload…` text is forwarded unchanged via `forward`
+ * only while the session is not busy. `continue` = not a reload text, the
+ * caller sends it as usual. See change: fix-reload-during-run (D5).
+ */
+export function routeReloadPrompt(
+  sessionId: string,
+  msg: { text: string; images?: unknown[] },
+  ctx: ReloadHostContext,
+  forward: () => boolean,
+  trigger: string,
+): "dispatched" | "deferred" | "forwarded" | "error" | "continue" {
+  if (isBareReloadCommand(msg as Extract<BrowserToServerMessage, { type: "send_prompt" }>)) {
+    const c = classifyReload(sessionId, buildDispatchReloadContext(ctx), { trigger });
+    if ("started" in c) {
+      c.started.catch((err) => console.error(`[reload] ${trigger} reload failed for ${sessionId}:`, err));
+      return "dispatched";
+    }
+    return "deferred";
+  }
+  if (isReloadPrefixedText(msg)) {
+    return forwardReloadTextWhenIdle(sessionId, buildDispatchReloadContext(ctx), forward, trigger);
+  }
+  return "continue";
 }
 
 /**
@@ -232,26 +267,16 @@ export function buildDispatchReloadContext(
 export async function handleHeadlessReload(
   msg: Extract<BrowserToServerMessage, { type: "send_prompt" }>,
   ctx: ReloadHostContext,
-  opts: {
-    /**
-     * Skip the `status === "streaming"` refusal. Set by callers that have
-     * already made the busy decision with information this helper lacks:
-     * `dispatchReload` (a bridge-dead session pinned at a stale `streaming`
-     * must stay respawnable, design.md D4) and the pi-core runtime swap (the
-     * process is being replaced, not reloaded under a live runner, D6).
-     */
-    ignoreStreamingGuard?: boolean;
-  } = {},
-): Promise<void> {
+): Promise<RespawnResult> {
   const { sessionManager, headlessPidRegistry } = ctx;
   const session = sessionManager.get(msg.sessionId);
   if (!session) {
     emitCommandFeedback(ctx, msg.sessionId, "error", "Session not found");
-    return;
+    return "error";
   }
   // ACP sessions cannot be reloaded (no pi to respawn): refuse before any kill.
   // See change: add-acp-session-driver (D15).
-  if (refuseIfAcp(acpGuardCtx(ctx), msg.sessionId, "/reload")) return;
+  if (refuseIfAcp(acpGuardCtx(ctx), msg.sessionId, "/reload")) return "error";
   if (!session.sessionFile) {
     emitCommandFeedback(
       ctx,
@@ -259,16 +284,16 @@ export async function handleHeadlessReload(
       "error",
       "No session file — cannot restart on reload",
     );
-    return;
+    return "error";
   }
-  if (session.status === "streaming" && !opts.ignoreStreamingGuard) {
-    emitCommandFeedback(
-      ctx,
-      msg.sessionId,
-      "error",
-      "Wait for the current response to finish before reloading.",
-    );
-    return;
+  // Last-moment busy check, right before the kill: the queue judged the
+  // session idle, but a turn may have started since. `busy` goes back to the
+  // queue with no feedback — never a terminal error, never a kill.
+  // See change: fix-reload-during-run (D5).
+  const busy = reloadBusyReasons(msg.sessionId, buildDispatchReloadContext(ctx));
+  if (busy.length > 0) {
+    console.log(`[reload] restart of session ${msg.sessionId} met a busy session (${busy.join(",")}) → re-queued`);
+    return "busy";
   }
 
   emitCommandFeedback(ctx, msg.sessionId, "started");
@@ -301,7 +326,7 @@ export async function handleHeadlessReload(
       updates: { status: "ended", endedAt, closedReason: "spawn_failed" },
     });
     emitCommandFeedback(ctx, msg.sessionId, "error", message);
-    return;
+    return "error";
   }
 
   if (!spawnResult.success) {
@@ -316,7 +341,7 @@ export async function handleHeadlessReload(
       updates: { status: "ended", endedAt, closedReason: "spawn_failed" },
     });
     emitCommandFeedback(ctx, msg.sessionId, "error", spawnResult.message);
-    return;
+    return "error";
   }
 
   if (spawnResult.pid && spawnResult.process) {
@@ -330,6 +355,7 @@ export async function handleHeadlessReload(
   }
 
   emitCommandFeedback(ctx, msg.sessionId, "completed");
+  return "completed";
 }
 
 export async function handleSendPrompt(
@@ -337,6 +363,21 @@ export async function handleSendPrompt(
   ctx: BrowserHandlerContext,
 ): Promise<void> {
   const { sessionManager, piGateway, headlessPidRegistry, pendingResumeRegistry, pendingResumeIntents, pendingDashboardSpawns, broadcast } = ctx;
+
+  // Side-thread gate (D2), before ACP/resume handling so a `/btw` prompt is never
+  // queued for a resume nor reaches an ACP agent as LLM text. Browser origin:
+  // `/btw:inject|summarize` text is an old client that skipped the preview.
+  // Everything else needs a live session with the `btw` capability.
+  // See change: add-btw-side-thread.
+  if (isBtwCommandText(msg.text)) {
+    const btwSession = sessionManager.get(msg.sessionId);
+    const refusal = btwBrowserPromptRefusal(msg.text) ?? btwCommandRefusal(btwSession);
+    if (refusal) {
+      if (btwSession) emitCommandFeedback(ctx, msg.sessionId, "error", refusal, "send_prompt");
+      else console.warn(`[dashboard] refused /btw prompt for unknown session ${msg.sessionId}`);
+      return;
+    }
+  }
 
   // ACP sessions: a bare `/reload` is refused (nothing to reload), and a prompt
   // to an ENDED ACP session is refused with a hint — pi must never be started
@@ -362,7 +403,13 @@ export async function handleSendPrompt(
   // fan-outs) is what makes every trigger converge on one observable outcome.
   // See change: fix-out-of-band-reload.
   if (isBareReloadCommand(msg)) {
-    await dispatchReload(msg.sessionId, buildDispatchReloadContext(ctx));
+    await dispatchReload(msg.sessionId, buildDispatchReloadContext(ctx), { trigger: "composer" });
+    return;
+  }
+  // Arg-form / whitespace / image-carrying `/reload…` text: forwarded
+  // unchanged, but held while the session is busy. See change: fix-reload-during-run.
+  if (isReloadPrefixedText(msg) && reloadBusyReasons(msg.sessionId, buildDispatchReloadContext(ctx)).length > 0) {
+    forwardReloadTextWhenIdle(msg.sessionId, buildDispatchReloadContext(ctx), () => piGateway.sendToSession(msg.sessionId, msg), "composer");
     return;
   }
 
@@ -496,6 +543,42 @@ export async function handleSendPrompt(
         "send_prompt",
       );
     }
+  }
+}
+
+const BTW_OPS: ReadonlySet<string> = new Set<BtwOp>(["ask", "new", "clear", "abort", "handoff_prepare", "handoff_confirm"]);
+
+/**
+ * Browser `btw_command`: same owner/access gate as `send_prompt` (applied by
+ * the gateway before dispatch), then the capability gate (unknown, ended and
+ * capability-less sessions — ACP, team-confined, old bridge, still
+ * resuming — are refused with visible feedback), then a verbatim forward of
+ * the whitelisted fields. Never logs the question text.
+ * See change: add-btw-side-thread (D2).
+ */
+export function handleBtwCommand(
+  msg: Extract<BrowserToServerMessage, { type: "btw_command" }>,
+  ctx: BrowserHandlerContext,
+): void {
+  const session = ctx.sessionManager.get(msg.sessionId);
+  const refusal = btwCommandRefusal(session);
+  if (refusal) {
+    if (session) emitCommandFeedback(ctx, msg.sessionId, "error", refusal, "btw_command");
+    else console.warn(`[dashboard] refused btw_command for unknown session ${msg.sessionId}`);
+    return;
+  }
+  if (!BTW_OPS.has(msg.op)) return;
+  const sent = ctx.piGateway.sendToSession(msg.sessionId, {
+    type: "btw_command",
+    sessionId: msg.sessionId,
+    op: msg.op,
+    ...(typeof msg.text === "string" ? { text: msg.text } : {}),
+    ...(msg.mode === "inject" || msg.mode === "summarize" ? { mode: msg.mode } : {}),
+    ...(typeof msg.instructions === "string" ? { instructions: msg.instructions } : {}),
+    ...(typeof msg.handoffId === "string" ? { handoffId: msg.handoffId } : {}),
+  });
+  if (!sent) {
+    emitCommandFeedback(ctx, msg.sessionId, "error", BTW_UNAVAILABLE_MESSAGE, "btw_command");
   }
 }
 
@@ -873,8 +956,15 @@ export async function handleSpawnSession(
   // write `.meta.json#gitWorktreeBase` so the WORKSPACE-subcard pill
   // can render `created from <base>` on later renders.
   // See change: add-worktree-spawn-dialog.
+  // B1r: the hint is a client-supplied git ref — an option-like / control-character value is NOT
+  // stored (one log line, no client error: it is only a hint) and is re-validated where used.
+  // See change: harden-git-terminal-plugin-boundaries.
   if (typeof msg.gitWorktreeBase === "string" && msg.gitWorktreeBase.length > 0) {
-    pendingWorktreeBaseRegistry?.enqueue(msg.cwd, msg.gitWorktreeBase);
+    if (isValidRefArg(msg.gitWorktreeBase)) {
+      pendingWorktreeBaseRegistry?.enqueue(msg.cwd, msg.gitWorktreeBase);
+    } else {
+      console.warn(`[dashboard] spawn_session: ignoring invalid gitWorktreeBase hint (${JSON.stringify(msg.gitWorktreeBase).slice(0, 80)})`);
+    }
   }
 
   // Initial-prompt intent — same race-safe FIFO enqueue pattern. Consumed by
@@ -884,6 +974,16 @@ export async function handleSpawnSession(
   if (typeof msg.initialPrompt === "string" && msg.initialPrompt.length > 0) {
     pendingInitialPromptRegistry?.enqueue(msg.cwd, msg.initialPrompt);
   }
+  // A spawn that never registers removes only its OWN queued intents (newest
+  // match), never another spawn's FIFO head. See change: add-spawn-model-choice (D3).
+  const withdrawSpawnIntents = (): void => {
+    if (typeof msg.attachProposal === "string" && msg.attachProposal.length > 0) {
+      pendingAttachRegistry?.withdraw(msg.cwd, msg.attachProposal);
+    }
+    if (typeof msg.initialPrompt === "string" && msg.initialPrompt.length > 0) {
+      pendingInitialPromptRegistry?.withdraw(msg.cwd, msg.initialPrompt);
+    }
+  };
 
   // ── Preflight: fast synchronous checks before spawning. See change: spawn-failure-diagnostics.
   // ACP agent spawn (`agent` given): its own validation + preflight; pi/tmux
@@ -892,6 +992,7 @@ export async function handleSpawnSession(
   const acpAgent = msg.agent === undefined ? undefined : validateAcpAgent(msg.agent);
   if (acpAgent && !acpAgent.ok) {
     dropPendingIdentity();
+    withdrawSpawnIntents();
     sendTo(ws, { type: "spawn_result", cwd: msg.cwd, success: false, message: acpAgent.message, requestId: msg.requestId });
     sendTo(ws, { type: "spawn_error", cwd: msg.cwd, strategy: "headless", message: acpAgent.message, code: "SPAWN_ERRNO" });
     return;
@@ -903,6 +1004,7 @@ export async function handleSpawnSession(
   if (!preflight.ok) {
     dropPendingIdentity();
     const message = preflight.reasons.map((r) => r.message).join("; ");
+    withdrawSpawnIntents();
     sendTo(ws, { type: "spawn_result", cwd: msg.cwd, success: false, message, requestId: msg.requestId });
     sendTo(ws, { type: "spawn_error", cwd: msg.cwd, strategy, message, code: "PREFLIGHT_FAILED", reasons: preflight.reasons });
     appendSpawnFailure({
@@ -926,11 +1028,13 @@ export async function handleSpawnSession(
     // post-start default thinking can never overwrite it. pi-only: an ACP agent
     // takes no pi `--model`/`--thinking` argv.
     // See change: redesign-directory-home-split (D5, D6).
-    const choice: ReturnType<typeof validateSpawnChoice> = acpAgent?.ok ? {} : validateSpawnChoice(msg);
-    if (choice.thinking && !choice.model && config.defaultModel) {
-      const fallback = validateSpawnChoice({ model: config.defaultModel, thinkingLevel: choice.thinking });
-      if (fallback.model) choice.model = fallback.model;
-    }
+    // One resolver for every spawn road: `@role` refs resolve once here, and a
+    // dropped choice is reported on `spawn_result.choiceWarning`.
+    // See change: add-spawn-model-choice (D1, D2).
+    const { choice, warnings: choiceWarnings } = resolveSpawnChoice(
+      { model: msg.model, thinkingLevel: msg.thinkingLevel, ...(acpAgent?.ok ? { agent: acpAgent.agent.id } : {}) },
+      { defaultModel: config.defaultModel || undefined },
+    );
     const spawnResult = acpAgent?.ok
       ? await spawnAcpSession(msg.cwd, { agent: acpAgent.agent.id, ...(ownerSpawnToken ? { spawnToken: ownerSpawnToken } : {}) })
       : await spawnPiSession(msg.cwd, {
@@ -941,7 +1045,10 @@ export async function handleSpawnSession(
     // A failed spawn never registers, so drop the pre-filed owner (idempotent,
     // token-keyed) rather than leave it to expire against a token no session
     // will ever present.
-    if (!spawnResult.success) dropPendingIdentity();
+    if (!spawnResult.success) {
+      dropPendingIdentity();
+      withdrawSpawnIntents();
+    }
     if (spawnResult.process && spawnResult.pid) {
       headlessPidRegistry.register(
         spawnResult.pid,
@@ -972,6 +1079,7 @@ export async function handleSpawnSession(
       message: spawnResult.message,
       requestId: msg.requestId,
       ...(spawnResult.pid ? { pid: spawnResult.pid } : {}),
+      ...(spawnResult.success && choiceWarnings.length > 0 ? { choiceWarning: choiceWarnings.join("; ") } : {}),
     });
     if (!spawnResult.success) {
       sendTo(ws, {
@@ -1010,6 +1118,7 @@ export async function handleSpawnSession(
   } catch (err) {
     // Thrown spawn: the session never registers, so drop the pre-filed owner.
     dropPendingIdentity();
+    withdrawSpawnIntents();
     const message = err instanceof Error ? err.message : String(err);
     const stderr = err instanceof Error && "stderr" in err ? String((err as { stderr: unknown }).stderr).slice(-2048) : undefined;
     sendTo(ws, { type: "spawn_result", cwd: msg.cwd, success: false, message, requestId: msg.requestId });
@@ -1044,6 +1153,8 @@ export interface ShutdownSessionDeps {
   headlessPidRegistry: BrowserHandlerContext["headlessPidRegistry"];
   broadcast: BrowserHandlerContext["broadcast"];
   metaPersistence?: BrowserHandlerContext["metaPersistence"];
+  /** Test seam: the shared terminator (default: built from the deps above). */
+  terminate?: Terminate;
 }
 
 export async function handleShutdown(
@@ -1097,11 +1208,18 @@ export async function shutdownSession(
   // also collapses its tmux pane (`remain-on-exit` off).
   // `verifyIdentity: false`: this is the operator path — the unattended callers
   // add the start-time identity guard, shutdown keeps its shipped signalling.
+  // `operator: true`: a pid outside this host's namespace is `not-local` (never
+  // signalled) instead of refused as an unattended reclaim would be.
   //
   // See change: fix-tmux-session-shutdown-leak (design D6),
-  //             fix-session-reclaim-tmux (design D1, D7).
-  const { terminate } = createSessionTerminator({ sessionManager, headlessPidRegistry });
-  const result = await terminate(msg.sessionId, { graceMs: SHUTDOWN_GRACE_MS, verifyIdentity: false });
+  //             fix-session-reclaim-tmux (design D1, D7),
+  //             scope-pids-to-namespace (D3).
+  const terminate = deps.terminate ?? createSessionTerminator({ sessionManager, headlessPidRegistry }).terminate;
+  const result = await terminate(msg.sessionId, {
+    graceMs: SHUTDOWN_GRACE_MS,
+    verifyIdentity: false,
+    operator: true,
+  });
   // Headless sibling the registry lost (marker scan; caller-only, a no-op for tmux).
   killHeadlessBySessionId(msg.sessionId);
 
@@ -1112,6 +1230,16 @@ export async function shutdownSession(
       `[dashboard] shutdown(${msg.sessionId}): no process identity held; ` +
         `termination NOT verified. The session record is being released.`,
     );
+  } else if (result.outcome === "not-local" && result.pid !== undefined) {
+    // The recorded pid lives in another pid namespace (remote origin, legacy WSL,
+    // a container): nothing was signalled, so the removal is UNCONFIRMED — the
+    // same orphan signal as a survivor, with an honest log line.
+    // See change: scope-pids-to-namespace.
+    console.error(
+      `[dashboard] shutdown(${msg.sessionId}): process ${result.pid} is not on this host; ` +
+        `nothing was signalled. The session record is being released; termination is UNCONFIRMED.`,
+    );
+    broadcast({ type: "session_orphaned", sessionId: msg.sessionId, pid: result.pid });
   } else if (!result.terminated && result.pid !== undefined) {
     // C2 — never report a clean removal for a process that outlived its
     // shutdown. The record is still released (retaining it would wedge the UI
@@ -1181,9 +1309,12 @@ export function handleStopAfterTurn(
 // session's bridge. The bridge mutates `bridgeFollowUp` locally; nothing
 // touches pi. The OLD pi-mutation message types from Phase 3
 // (`clear_steering_queue`, `clear_followup_slot`, `edit_followup_slot`)
-// remain permanently deleted. Steer mutation is never exposed.
+// remain permanently deleted.
 //
-// See change: rework-mid-turn-prompt-queue.
+// Steer mutation (`remove_steering_entry` / `clear_steering_entries`) targets
+// the bridge-owned steer buffer — held steers not yet handed to pi.
+//
+// See change: rework-mid-turn-prompt-queue, bridge-owned-cancellable-steer.
 
 export function handleClearFollowupEntries(
   msg: Extract<BrowserToServerMessage, { type: "clear_followup_entries" }>,
@@ -1236,11 +1367,28 @@ export function handlePromoteFollowupEntry(
 
 
 
-export function handleFlowControl(
-  msg: Extract<BrowserToServerMessage, { type: "flow_control" }>,
+
+export function handleRemoveSteeringEntry(
+  msg: Extract<BrowserToServerMessage, { type: "remove_steering_entry" }>,
   ctx: BrowserHandlerContext,
 ): void {
-  ctx.piGateway.sendToSession(msg.sessionId, { type: "flow_control", sessionId: msg.sessionId, action: msg.action });
+  if (!ctx.sessionManager.get(msg.sessionId)) return;
+  ctx.piGateway.sendToSession(msg.sessionId, {
+    type: "remove_steering_entry",
+    sessionId: msg.sessionId,
+    id: msg.id,
+  });
+}
+
+export function handleClearSteeringEntries(
+  msg: Extract<BrowserToServerMessage, { type: "clear_steering_entries" }>,
+  ctx: BrowserHandlerContext,
+): void {
+  if (!ctx.sessionManager.get(msg.sessionId)) return;
+  ctx.piGateway.sendToSession(msg.sessionId, {
+    type: "clear_steering_entries",
+    sessionId: msg.sessionId,
+  });
 }
 
 export function handleKillProcess(
@@ -1248,37 +1396,6 @@ export function handleKillProcess(
   ctx: BrowserHandlerContext,
 ): void {
   ctx.piGateway.sendToSession(msg.sessionId, { type: "kill_process", sessionId: msg.sessionId, pgid: msg.pgid });
-}
-
-/**
- * Forward a browser subagent-resync request to the owning bridge. The bridge
- * replies with the latest retained snapshot as a synthetic subagent_started
- * event_forward, or no-ops for an unknown/finished agent.
- * See change: fix-subagent-live-detail-reliability (D2).
- */
-export function handleSubagentResyncRequest(
-  msg: Extract<BrowserToServerMessage, { type: "subagent_resync_request" }>,
-  ctx: BrowserHandlerContext,
-): void {
-  // Requester-scoped delivery (C5): remember who asked, and pass the token to
-  // the bridge so it can echo it on the reply. A client that sends no token
-  // still works — its reply takes the ordinary broadcast path.
-  // See change: reduce-subagent-details-payload.
-  // The WS path casts parsed JSON straight to the message union, so these two
-  // fields are untrusted: validate their RUNTIME shape before they reach the
-  // registry or the bridge. A malformed token degrades to fan-out delivery
-  // rather than poisoning the registry.
-  const requestId =
-    typeof msg.requestId === "string" && msg.requestId.length > 0 ? msg.requestId : undefined;
-  const reason = msg.reason === "open" || msg.reason === "cadence" ? msg.reason : undefined;
-  if (requestId) ctx.recordResyncRequester?.(requestId, ctx.ws);
-  ctx.piGateway.sendToSession(msg.sessionId, {
-    type: "subagent_resync_request",
-    sessionId: msg.sessionId,
-    agentId: msg.agentId,
-    ...(requestId ? { requestId } : {}),
-    ...(reason ? { reason } : {}),
-  });
 }
 
 /**
@@ -1299,7 +1416,7 @@ export function handlePromptResyncRequest(
 ): void {
   // The WS path casts parsed JSON straight to the message union, so the token
   // is untrusted: validate its RUNTIME shape before it reaches the registry
-  // (same rule as handleSubagentResyncRequest). A malformed token degrades to
+  // (untrusted-token rule). A malformed token degrades to
   // a tokenless request whose reply takes the ordinary fan-out.
   const requestId =
     typeof msg.requestId === "string" && msg.requestId.length > 0 ? msg.requestId : undefined;
@@ -1329,7 +1446,19 @@ export interface ForceKillResult {
 export type ForceKillDeps = Pick<
   BrowserHandlerContext,
   "sessionManager" | "piGateway" | "headlessPidRegistry" | "broadcast" | "metaPersistence"
->;
+> & {
+  /** Test seams: the server's pid namespace and the resolver. See change: scope-pids-to-namespace. */
+  pidContext?: ServerPidContext;
+  resolvePidTarget?: typeof resolvePidTarget;
+  /** Test seam: WSL in-distribution kill. */
+  verifyAndKillWsl?: typeof verifyAndKillWsl;
+};
+
+/** Refusal text for a force-kill of a pid outside this host's namespace. */
+const FORCE_KILL_NOT_LOCAL_MESSAGE = "Process not on this host — use Shutdown";
+
+/** Refusal text for a force-kill of a restored pid reused by another process. */
+const FORCE_KILL_IDENTITY_REUSE_MESSAGE = "Process identity reuse: the recorded pid now belongs to another process — not signalled";
 
 /**
  * The force-kill ladder, shared by the browser `force_kill` message and
@@ -1347,32 +1476,88 @@ export async function forceKillSession(
     return { success: false, message: "Session not found", code: "resume.session_not_found" };
   }
 
-  // Force-kill is an intentional close: durably clear the liveness marker
-  // with a manual reason so cold start does not offer to reopen it.
-  // See change: reopen-sessions-after-shutdown.
-  if (session.sessionFile && metaPersistence) {
-    metaPersistence.setLiveness(session.sessionFile, { live: false, closedReason: "manual" });
-  }
-  // In-memory `manual` before any signal, so no racing bridge unregister can
-  // relabel it. See change: fix-recovery-pi-signal-unregister (D2).
-  sessionManager.update(sessionId, { closedReason: "manual" });
+  /** Force-kill is an intentional close: liveness marker + in-memory `manual`. */
+  const markIntentionalClose = () => {
+    // Durably clear the liveness marker with a manual reason so cold start does
+    // not offer to reopen it. See change: reopen-sessions-after-shutdown.
+    if (session.sessionFile && metaPersistence) {
+      metaPersistence.setLiveness(session.sessionFile, { live: false, closedReason: "manual" });
+    }
+    // In-memory `manual` before any signal, so no racing bridge unregister can
+    // relabel it. See change: fix-recovery-pi-signal-unregister (D2).
+    sessionManager.update(sessionId, { closedReason: "manual" });
+  };
 
-  // Force-close the bridge WebSocket regardless of PID availability.
-  piGateway.closeSession(sessionId);
-
-  const pid = session?.pid;
+  // Snapshot the pid ONCE: every later step uses this value, never a re-read of
+  // a record a concurrent re-register may have replaced (X37).
+  const pid = session.pid;
   if (!pid) {
+    // No pid ⇒ nothing to signal: the WS-only branch runs BEFORE any target
+    // resolution (S2), exactly as before.
+    markIntentionalClose();
+    piGateway.closeSession(sessionId);
     const endedAt = Date.now();
     sessionManager.update(sessionId, { status: "ended", endedAt, closedReason: "manual" });
     broadcast({ type: "session_updated", sessionId, updates: { status: "ended", endedAt, closedReason: "manual" } });
     return { success: true, message: "WebSocket closed (no PID available)" };
   }
 
+  // Resolve WHICH namespace the pid lives in before anything is closed or
+  // signalled. A pid this host cannot see (remote origin, WSL, a container, or
+  // `unknown` on POSIX) is REFUSED: no signal, no WS close, no registry kill,
+  // not marked ended. `unknown` on a Windows server is a legacy native pi and
+  // keeps today's signal (Q8). See change: scope-pids-to-namespace (D3, D4).
+  const ctxPid = deps.pidContext ?? getServerPidContext();
+  const ownEntryPid = headlessPidRegistry.getPid?.(sessionId);
+  const target = deps.resolvePidTarget
+    ? deps.resolvePidTarget(session, ctxPid, ownEntryPid)
+    : resolvePidTarget(session, ctxPid, ownEntryPid);
+  // A WSL target is killed INSIDE its distribution (no age check: an operator
+  // decision); the Windows table never sees the pid. See change: add-windows-process-identity.
+  if (target.kind === "wsl") {
+    sessionManager.update(sessionId, { closedReason: "manual" });
+    const r = await (deps.verifyAndKillWsl ?? verifyAndKillWsl)(pid, target.distro, { timeoutMs: 2000 });
+    if (r === "error" || r === "mismatch") {
+      // Not terminated: the stamp is withdrawn, the WebSocket stays open, the session stays live.
+      if (sessionManager.get(sessionId)?.status !== "ended") sessionManager.update(sessionId, { closedReason: undefined });
+      console.warn(`[dashboard] force_kill(${sessionId}): WSL kill of pid ${pid} in ${target.distro} returned ${r}`);
+      return { success: false, message: `Process not terminated: could not kill pid ${pid} inside WSL (${target.distro})` };
+    }
+    if (session.sessionFile && metaPersistence) {
+      metaPersistence.setLiveness(session.sessionFile, { live: false, closedReason: "manual" });
+    }
+    piGateway.closeSession(sessionId);
+    const endedAt = Date.now();
+    sessionManager.update(sessionId, { status: "ended", endedAt, closedReason: "manual" });
+    broadcast({ type: "session_updated", sessionId, updates: { status: "ended", endedAt, closedReason: "manual" } });
+    return { success: true, message: r === "absent" ? "Process already gone" : "Process terminated" };
+  }
+  if (!operatorMaySignal(target, ctxPid)) {
+    console.warn(`[dashboard] force_kill(${sessionId}): refused — pid ${pid} target ${target.kind} is not on this host`);
+    return { success: false, message: FORCE_KILL_NOT_LOCAL_MESSAGE };
+  }
+
+  // A pid of a RESTORED registry entry that fails start-time verification
+  // belongs to an unrelated process: never signal it, even for an operator
+  // (G2). An unverifiable pid is still signalled here (operator path, D5); the
+  // registry logs it. See change: guard-restored-headless-identity.
+  const identity = await headlessPidRegistry.verifySessionPid?.(sessionId, pid);
+  if (identity === "mismatch") {
+    console.warn(`[dashboard] force_kill(${sessionId}): refused — pid ${pid} identity reuse (restored entry)`);
+    return { success: false, message: FORCE_KILL_IDENTITY_REUSE_MESSAGE };
+  }
+
+  markIntentionalClose();
+
   // Delegate the full SIGTERM → wait → SIGKILL escalation to the platform
   // helper so Windows uses `taskkill /F /T /PID <pid>` (genuine tree kill) and
   // POSIX keeps the 2s grace window.
   // See change: route-kill-paths-through-platform.
   const killResult = await killProcess(pid, { timeoutMs: 2000 });
+
+  // Force-close the bridge WebSocket after the kill (spec: "Bridge WebSocket
+  // force-closed after kill").
+  piGateway.closeSession(sessionId);
 
   // Also kill any headless-registered siblings (same session ID).
   // See change: fix-keeper-kill-escalation (await for SIGKILL escalation).

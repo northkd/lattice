@@ -176,7 +176,7 @@ const LAZY_SUBSYSTEMS: ReadonlyArray<{
   {
     name: "settings panel",
     marker: "settings-restart-pending-dot",
-    owners: ["components/settings/SettingsPanel.tsx"],
+    owners: ["components/settings/pages/ServerPage.tsx"],
   },
   {
     name: "OpenSpec board",
@@ -197,10 +197,82 @@ const LAZY_SUBSYSTEMS: ReadonlyArray<{
     owners: ["client/FlowGraph.tsx"],
     root: path.resolve(here, "../../../flows-plugin/src"),
   },
+  // Route-only views, `EditorPane` and the specialized rich previewers: each is a `React.lazy` boundary
+  // (App.tsx / `LazyEditorPane` / `preview/lazy-previewers.tsx`), so none may be in the landing graph.
+  // See change: lazy-load-route-views-and-previews (test-plan #S1, #S2).
+  {
+    name: "openspec board view (route view)",
+    marker: "board-add-group",
+    owners: ["components/openspec/OpenSpecBoardView.tsx"],
+  },
+  {
+    name: "openspec archive browser (route view)",
+    marker: "archive-attached-sessions",
+    owners: ["components/openspec/ArchiveBrowserView.tsx"],
+  },
+  {
+    name: "openspec specs browser (route view)",
+    marker: "specs-browser-combobox",
+    owners: ["components/openspec/SpecsBrowserView.tsx"],
+  },
+  {
+    name: "folder editor view (route view)",
+    marker: "folder-editor-view",
+    owners: ["components/folder/FolderEditorView.tsx"],
+  },
+  {
+    name: "editor pane",
+    marker: "editor-pane-cwd-pending",
+    owners: ["components/editor-pane/EditorPane.tsx"],
+  },
+  {
+    name: "asciidoc previewer",
+    marker: "asciidoc-preview",
+    owners: ["components/preview/AsciiDocPreview.tsx"],
+  },
+  {
+    name: "docx previewer",
+    marker: "docx-preview",
+    owners: ["components/preview/DocxPreview.tsx"],
+  },
+  {
+    name: "eml previewer",
+    marker: "eml-header-toggle",
+    owners: ["components/preview/EmlPreview.tsx"],
+  },
+  {
+    name: "pptx previewer",
+    marker: "pptx-render-slides",
+    owners: ["components/preview/PptxPreview.tsx"],
+  },
+  {
+    name: "spreadsheet previewer",
+    marker: "sheet-tabs",
+    owners: ["components/preview/SpreadsheetPreview.tsx"],
+  },
+  {
+    name: "editable spreadsheet tab",
+    marker: "editable-spreadsheet-preview",
+    owners: ["components/editor-pane/EditableSpreadsheetTab.tsx"],
+  },
+  {
+    name: "diagram previewer",
+    marker: "diagram-svg-container",
+    owners: ["components/preview/DiagramPreview.tsx"],
+  },
+  {
+    name: "mermaid viewer",
+    marker: "mermaid-viewer",
+    owners: ["components/editor-pane/MermaidViewer.tsx"],
+  },
 ];
 
+// An entry whose scan root lives in an externalized plugin package is skipped while that package is
+// absent (removal tree / after relocation). See change: externalize-flows-and-subagents (D7, task 5.4).
+const PRESENT_LAZY_SUBSYSTEMS = LAZY_SUBSYSTEMS.filter(({ root }) => root === undefined || existsSync(root));
+
 describe("on-demand subsystems are off the cold landing (shrink-client-entry-lazy-islands)", () => {
-  for (const { name, marker, owners, root: scanRoot } of LAZY_SUBSYSTEMS) {
+  for (const { name, marker, owners, root: scanRoot } of PRESENT_LAZY_SUBSYSTEMS) {
     it(`${name}: marker is unique to its subsystem's source`, () => {
       const root = scanRoot ?? srcDir;
       const holders = walkSrc(root)

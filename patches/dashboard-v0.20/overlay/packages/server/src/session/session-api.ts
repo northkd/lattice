@@ -7,24 +7,28 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { loadConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
+import type { RestSpawnSessionRequest } from "@blackbelt-technology/pi-dashboard-shared/rest-api.js";
 import { createSessionCreation } from "@blackbelt-technology/pi-dashboard-shared/session-creation.js";
 import type { ApiResponse } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import type { FastifyInstance } from "fastify";
+import { sendTierRefusal, tierRefusalFor } from "../auth/route-tier-gate.js";
+import { mintSpawnToken } from "../auth/spawn-token.js";
+import { forwardExtensionUiResponse } from "../browser-handlers/directory-handler.js";
 import {
   FORK_DEGRADED_TO_NEW_CODE,
   FORK_DEGRADED_TO_NEW_MESSAGE,
   isSessionProcessGone,
 } from "../browser-handlers/session-action-handler.js";
-import { forwardExtensionUiResponse } from "../browser-handlers/directory-handler.js";
 import {
   isLifecycleAction,
   LIFECYCLE_ACTIONS,
   type LifecycleAction,
 } from "../browser-handlers/session-lifecycle.js";
-import { sendTierRefusal, tierRefusalFor } from "../auth/route-tier-gate.js";
+import { requestArchive } from "../browser-handlers/session-meta-handler.js";
+import { choiceToSpawnOptions, resolveSpawnChoice } from "../browser-handlers/spawn-choice.js";
+import { btwSendRefusal } from "../btw-gate.js";
 import { attachRenameTarget, detachShouldClearName } from "../openspec/proposal-attach-naming.js";
 import type { BrowserGateway } from "../pairing/browser-gateway.js";
-import { requestArchive } from "../browser-handlers/session-meta-handler.js";
 import type { PendingArchiveIntentRegistry } from "../pending/pending-archive-intent-registry.js";
 import type { PendingForkRegistry } from "../pending/pending-fork-registry.js";
 import type { PendingResumeIntentRegistry } from "../pending/pending-resume-intent-registry.js";
@@ -33,24 +37,34 @@ import {
   type PendingInitialPromptRegistry,
 } from "../pending/pending-initial-prompt-registry.js";
 import type { PiGateway } from "../pi/pi-gateway.js";
+import type { NetworkGuard } from "../routes/route-deps.js";
 import type {
   ResWorkflowSpawnRef,
   ResWorkflowSpawnSupport,
 } from "../res-workflow/participants.js";
-import { keeperOptsFromSpawnResult } from "../spawn-process/headless-pid-registry.js";
 import { isAcp, UNSUPPORTED_FOR_ACP, unsupportedMessage } from "../browser-handlers/acp-guard.js";
 import { preflightAcpSpawn, spawnAcpSession, validateAcpAgent } from "../spawn-process/acp-spawn.js";
+import { keeperOptsFromSpawnResult } from "../spawn-process/headless-pid-registry.js";
 import { spawnPiSession } from "../spawn-process/process-manager.js";
 import { deriveSpawnCorrelationTtlMs } from "../spawn-process/spawn-recovery-window.js";
 import { armSpawnWatchdog } from "../spawn-process/spawn-register-watchdog.js";
-import { mintSpawnToken } from "../auth/spawn-token.js";
-import type { NetworkGuard } from "../routes/route-deps.js";
 import type { SessionManager } from "./memory-session-manager.js";
 import { systemRenameUpdates, userRenameUpdates } from "./name-provenance.js";
 import { decideResume } from "./session-origin.js";
 
 export interface SessionApiDeps {
   sessionManager: SessionManager;
+  /**
+   * Reload gate for `POST /api/session/:id/prompt`: a bare `/reload` goes
+   * through `dispatchReload` (queued when busy), other `/reload…` text is
+   * forwarded via `forward` only while the session is not busy. `continue`
+   * = not a reload text. See change: fix-reload-during-run (D5).
+   */
+  routeReloadPrompt?: (
+    sessionId: string,
+    msg: { text: string; images?: unknown[] },
+    forward: () => boolean,
+  ) => "dispatched" | "deferred" | "forwarded" | "error" | "continue";
   piGateway: PiGateway;
   browserGateway: BrowserGateway;
   pendingForkRegistry?: PendingForkRegistry;
@@ -125,6 +139,24 @@ export interface SessionApiDeps {
 
 type IdParams = { Params: { id: string } };
 
+const REST_SPAWN_STRING_FIELDS = ["agent", "model", "thinkingLevel", "initialPrompt", "attachProposal"] as const;
+
+function nonEmpty(v: unknown): string | undefined {
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+/** Type + combination checks for `POST /api/session/spawn`; returns an error text or null. See change: add-spawn-model-choice. */
+function validateRestSpawnBody(body: Partial<Record<keyof RestSpawnSessionRequest, unknown>>): string | null {
+  for (const field of REST_SPAWN_STRING_FIELDS) {
+    const v = body[field];
+    if (v !== undefined && v !== null && typeof v !== "string") return `${field} must be a string`;
+  }
+  if (nonEmpty(body.agent) && (nonEmpty(body.model) || nonEmpty(body.thinkingLevel))) {
+    return "model and thinkingLevel are pi-only and cannot be combined with agent";
+  }
+  return null;
+}
+
 /** Helper: validate session exists, return it or send error response */
 function getSessionOrFail(sessionManager: SessionManager, id: string): { session: any } | { error: ApiResponse } {
   const session = sessionManager.get(id);
@@ -144,11 +176,11 @@ export function registerSessionApi(fastify: FastifyInstance, deps: SessionApiDep
   // install window is no longer needed.
 
   // POST /api/session/:id/prompt
-  fastify.post<IdParams & { Body: { text?: string; images?: any[] } }>(
+  fastify.post<IdParams & { Body: { text?: string; images?: any[]; delivery?: unknown } }>(
     "/api/session/:id/prompt",
     async (request, reply) => {
       const { id } = request.params;
-      const { text, images } = request.body ?? {};
+      const { text, images, delivery } = request.body ?? {};
       // Untrusted input: a bare truthiness check accepted objects and numbers,
       // which then reached the bridge as a `send_prompt.text`.
       // See change: fix-spawn-correlation-ttl-coupling.
@@ -160,6 +192,13 @@ export function registerSessionApi(fastify: FastifyInstance, deps: SessionApiDep
         reply.code(400);
         return { success: false, error: "images must be an array" } satisfies ApiResponse;
       }
+      // Input errors do not depend on server state: checked before the session
+      // lookup. Absent stays absent — the bridge treats it as `followUp`.
+      // See change: add-rest-prompt-delivery-mode.
+      if (delivery !== undefined && delivery !== "steer" && delivery !== "followUp") {
+        reply.code(400);
+        return { success: false, error: 'delivery must be "steer" or "followUp"' } satisfies ApiResponse;
+      }
       const result = getSessionOrFail(sessionManager, id);
       if ("error" in result) {
         reply.code(404);
@@ -169,14 +208,31 @@ export function registerSessionApi(fastify: FastifyInstance, deps: SessionApiDep
       // `prompt_received`, which is what makes delivery observable without
       // gating this response on a round trip.
       // See change: fix-spawn-correlation-ttl-coupling (D7).
+      // Side-thread gate (D2): a `/btw` prompt for a session without the `btw`
+      // capability is refused visibly, before anything is forwarded.
+      // `sendToSession` enforces the same rule. See change: add-btw-side-thread.
+      const btwRefusal = btwSendRefusal(result.session, { type: "send_prompt", text });
+      if (btwRefusal) {
+        reply.code(409);
+        return { success: false, transmitted: false, error: btwRefusal } satisfies ApiResponse;
+      }
       const promptId = randomUUID();
-      const sent = piGateway.sendToSession(id, {
-        type: "send_prompt",
-        sessionId: id,
-        text,
-        images,
-        promptId,
-      });
+      const sendNow = () =>
+        piGateway.sendToSession(id, {
+          type: "send_prompt",
+          sessionId: id,
+          text,
+          images,
+          ...(delivery !== undefined ? { delivery } : {}),
+          promptId,
+        });
+      // An agent reloading itself (bare `/reload`) or arg-form `/reload …`
+      // text: never straight to the bridge while busy. See change: fix-reload-during-run.
+      const routed = deps.routeReloadPrompt?.(id, { text, images }, sendNow) ?? "continue";
+      if (routed === "dispatched" || routed === "deferred") {
+        return { success: true, transmitted: false, data: { reload: routed } } satisfies ApiResponse;
+      }
+      const sent = routed === "continue" ? sendNow() : routed === "forwarded";
       if (!sent) {
         reply.code(502);
         return {
@@ -326,22 +382,37 @@ export function registerSessionApi(fastify: FastifyInstance, deps: SessionApiDep
   );
 
   // POST /api/session/spawn
-  fastify.post<{
-    Body: { cwd?: string; agent?: string; initialPrompt?: unknown; joinResWorkflow?: unknown };
-  }>(
+  fastify.post<{ Body: Partial<Record<keyof RestSpawnSessionRequest, unknown>> & { joinResWorkflow?: unknown; creationEntryPoint?: unknown } }>(
     "/api/session/spawn",
     async (request, reply) => {
-      const body: {
-        cwd?: string;
-        agent?: string;
-        initialPrompt?: unknown;
+      const body = (request.body ?? {}) as Partial<Record<keyof RestSpawnSessionRequest, unknown>> & {
         joinResWorkflow?: unknown;
         creationEntryPoint?: unknown;
-      } = request.body ?? {};
-      const { cwd, agent } = body;
+      };
+      const { cwd, agent } = body as { cwd?: string; agent?: string };
       if (!cwd) {
         reply.code(400);
         return { success: false, error: "cwd is required" } satisfies ApiResponse;
+      }
+      // Validate the WHOLE body before any side effect (owner token, queued
+      // intents, spawn). REST is strict: a dropped choice is a 400, never a
+      // silent default-model spawn. Empty strings count as absent.
+      // See change: add-spawn-model-choice (D2, D3).
+      const bodyError = validateRestSpawnBody(body);
+      if (bodyError) {
+        reply.code(400);
+        return { success: false, error: bodyError } satisfies ApiResponse;
+      }
+      const model = nonEmpty(body.model);
+      const thinkingLevel = nonEmpty(body.thinkingLevel);
+      const attachProposal = nonEmpty(body.attachProposal);
+      const { choice, warnings } = resolveSpawnChoice(
+        { model, thinkingLevel },
+        { defaultModel: loadConfig().defaultModel || undefined },
+      );
+      if (warnings.length > 0) {
+        reply.code(400);
+        return { success: false, error: warnings.join("; ") } satisfies ApiResponse;
       }
       // The REST route is also used by tools. Only the dedicated UI stage
       // action declares user creation; generic HTTP spawn stays unclassified.
@@ -354,7 +425,7 @@ export function registerSessionApi(fastify: FastifyInstance, deps: SessionApiDep
       // other non-string, NUL, or >16 KiB value is refused BEFORE any spawn
       // side effect. See tests/stage-session-spawn.test.mjs.
       const rawPrompt = body.initialPrompt;
-      if (rawPrompt !== undefined && typeof rawPrompt !== "string") {
+      if (rawPrompt !== undefined && rawPrompt !== null && typeof rawPrompt !== "string") {
         reply.code(400);
         return { success: false, error: "initialPrompt must be a string" } satisfies ApiResponse;
       }
@@ -526,7 +597,12 @@ export function registerSessionApi(fastify: FastifyInstance, deps: SessionApiDep
         if (initialPrompt !== undefined && spawnToken) {
           deps.pendingInitialPromptRegistry?.remove(cwd, spawnToken);
         }
+        if (attachProposal) pendingAttachRegistry?.withdraw(cwd, attachProposal);
       };
+
+      // Queue intents BEFORE the spawn await so a fast `session_register`
+      // cannot miss them (same race-safe FIFO as the browser road).
+      if (attachProposal) pendingAttachRegistry?.enqueue(cwd, attachProposal);
 
       const doSpawn = async () => {
         const config = loadConfig();
@@ -534,6 +610,7 @@ export function registerSessionApi(fastify: FastifyInstance, deps: SessionApiDep
           ? await spawnAcpSession(cwd, { agent: acpAgent.agent.id, ...(spawnToken ? { spawnToken } : {}) })
           : await spawnPiSession(cwd, {
               strategy: config.spawnStrategy,
+              ...choiceToSpawnOptions(choice),
               ...(spawnToken ? { spawnToken } : {}),
             });
         // REST spawn has no browser socket; the reclaim must run regardless, or
@@ -732,30 +809,6 @@ export function registerSessionApi(fastify: FastifyInstance, deps: SessionApiDep
         return { success: false, error: spawnResult.message } satisfies ApiResponse;
       }
       return { success: true, data: { message: spawnResult.message } } satisfies ApiResponse;
-    },
-  );
-
-  // POST /api/session/:id/flow-control
-  fastify.post<IdParams & { Body: { action?: string } }>(
-    "/api/session/:id/flow-control",
-    async (request, reply) => {
-      const { id } = request.params;
-      const { action } = request.body ?? {};
-      if (action !== "abort" && action !== "toggle_autonomous") {
-        reply.code(400);
-        return { success: false, error: "action must be 'abort' or 'toggle_autonomous'" } satisfies ApiResponse;
-      }
-      const result = getSessionOrFail(sessionManager, id);
-      if ("error" in result) {
-        reply.code(404);
-        return result.error;
-      }
-      if (isAcp(result.session)) {
-        reply.code(409);
-        return { success: false, error: unsupportedMessage("flow_control"), code: UNSUPPORTED_FOR_ACP } as ApiResponse;
-      }
-      piGateway.sendToSession(id, { type: "flow_control", sessionId: id, action });
-      return { success: true } satisfies ApiResponse;
     },
   );
 

@@ -6,6 +6,7 @@
  * See change: configurable-chat-display.
  */
 
+import { useDeclaredToolCallCategories } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import type {
   DisplayPrefs,
   NotifyMinLevel,
@@ -22,10 +23,10 @@ import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDisplayPrefs } from "../../hooks/useDisplayPrefs.js";
 import { usePopoverFlip } from "../../hooks/usePopoverFlip.js";
-import { useDisplayPrefsContext } from "../../lib/state/DisplayPrefsContext.js";
-import { useCustomEventGroups } from "../../lib/state/custom-event-groups.js";
-import { usePopoverBoundary } from "../../lib/state/PopoverBoundaryContext.js";
 import { t as i18nT } from "../../lib/i18n/i18n.js";
+import { useCustomEventGroups } from "../../lib/state/custom-event-groups.js";
+import { useDisplayPrefsContext } from "../../lib/state/DisplayPrefsContext.js";
+import { usePopoverBoundary } from "../../lib/state/PopoverBoundaryContext.js";
 
 type ToolCallPatch = Partial<DisplayPrefs["toolCalls"]>;
 type CustomEventGroupsPatch = Partial<DisplayPrefs["customEventGroups"]>;
@@ -49,12 +50,31 @@ interface Props {
    * fields accumulate rather than replacing each other).
    */
   currentOverride: PartialDisplayPrefs | undefined;
+  /**
+   * Icon-only 44 px trigger (mobile session header). The default trigger is a
+   * 32 px chip whose label hides below a 760 px header container.
+   * See change: reorganize-session-header.
+   */
+  iconOnly?: boolean;
 }
 
-export function ChatViewMenu({ sessionId, send, currentOverride }: Props): React.ReactElement {
+/** Order-insensitive identity of an override; `null`, `undefined` and `{}` are all "no override". */
+function overrideKey(o: PartialDisplayPrefs | null | undefined): string {
+  if (!o) return "";
+  const sortDeep = (v: unknown): unknown =>
+    v && typeof v === "object"
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortDeep((v as Record<string, unknown>)[k])]))
+      : v;
+  const s = JSON.stringify(sortDeep(o));
+  return s === "{}" ? "" : s;
+}
+
+export function ChatViewMenu({ sessionId, send, currentOverride, iconOnly = false }: Props): React.ReactElement {
   const { global } = useDisplayPrefsContext();
   const prefs = useDisplayPrefs(sessionId);
   const customGroups = useCustomEventGroups();
+  // Tool-call categories loaded plugins declare (manifest `toolCallCategories`): one toggle each.
+  const toolCategories = useDeclaredToolCallCategories();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -66,7 +86,7 @@ export function ChatViewMenu({ sessionId, send, currentOverride }: Props): React
     open,
     estimatedWidth: 288, // w-72 natural width (fits the notify select's longest label)
     // The menu (~20 rows) never fits a 200px strip: always open toward the
-    // side with more room (the trigger sits above the composer → up).
+    // side with more room (the trigger sits in the session header → down).
     threshold: Number.POSITIVE_INFINITY,
     boundaryRef,
   });
@@ -87,26 +107,47 @@ export function ChatViewMenu({ sessionId, send, currentOverride }: Props): React
     };
   }, [open]);
 
+  // Last override sent but not yet echoed back (`undefined` = none in flight). The popover
+  // stays open after Reset, so an edit can follow before the echo; basing it on the sent
+  // value keeps it from resurrecting the cleared override.
+  // See change: fix-dock-peek-join-and-view-menu-close.
+  // Cleared only by the MATCHING echo: an older echo arriving later must not drop it.
+  const sentRef = useRef<PartialDisplayPrefs | null | undefined>(undefined);
+  // The menu instance is reused across sessions: a value pending for the old one never applies.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed by the bound session
+  useEffect(() => {
+    sentRef.current = undefined;
+  }, [sessionId]);
+  useEffect(() => {
+    if (sentRef.current !== undefined && overrideKey(currentOverride) === overrideKey(sentRef.current)) {
+      sentRef.current = undefined;
+    }
+  }, [currentOverride]);
+
   const patch = useCallback((delta: DisplayPrefsPatch) => {
+    const base = sentRef.current === undefined ? currentOverride : (sentRef.current ?? undefined);
     const next: PartialDisplayPrefs = {
-      ...(currentOverride ?? {}),
+      ...(base ?? {}),
       ...delta,
     };
     if (delta.toolCalls) {
-      next.toolCalls = { ...(currentOverride?.toolCalls ?? {}), ...delta.toolCalls };
+      next.toolCalls = { ...(base?.toolCalls ?? {}), ...delta.toolCalls };
     }
     if (delta.customEventGroups) {
       next.customEventGroups = {
-        ...(currentOverride?.customEventGroups ?? {}),
+        ...(base?.customEventGroups ?? {}),
         ...delta.customEventGroups,
       };
     }
+    sentRef.current = next;
     send({ type: "setSessionDisplayPrefs", sessionId, override: next });
   }, [currentOverride, send, sessionId]);
 
   const clearOverride = useCallback(() => {
+    // Keeps the popover open: the user sees the rows return to global.
+    // See change: fix-dock-peek-join-and-view-menu-close.
+    sentRef.current = null;
     send({ type: "setSessionDisplayPrefs", sessionId, override: null });
-    setOpen(false);
   }, [send, sessionId]);
 
   /** Promote this session's effective view to the global default, then drop the override. */
@@ -140,7 +181,7 @@ export function ChatViewMenu({ sessionId, send, currentOverride }: Props): React
     [currentOverride, baseline],
   );
   const isToolCallOverridden = useCallback(
-    (key: keyof DisplayPrefs["toolCalls"]) => differs(currentOverride?.toolCalls?.[key], baseline.toolCalls[key]),
+    (key: string) => differs(currentOverride?.toolCalls?.[key], baseline.toolCalls[key] ?? toolCategories.find((c) => c.id === key)?.default),
     [currentOverride, baseline],
   );
   const isCustomGroupOverridden = useCallback(
@@ -157,11 +198,18 @@ export function ChatViewMenu({ sessionId, send, currentOverride }: Props): React
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1 px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] rounded"
+        className={
+          iconOnly
+            ? "inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] rounded-md"
+            : "inline-flex items-center gap-1.5 min-h-8 px-2.5 text-xs font-semibold text-[var(--text-primary)] bg-[var(--bg-tertiary)] border border-[var(--border-secondary)] hover:bg-[var(--bg-hover)] rounded-md whitespace-nowrap @max-[760px]:px-0 @max-[760px]:min-w-8 @max-[760px]:justify-center"
+        }
         title={i18nT("common.viewOptions", undefined, "View options")}
+        aria-label={iconOnly ? i18nT("common.viewOptions", undefined, "View options") : undefined}
+        aria-haspopup="dialog"
+        aria-expanded={open}
       >
-        <Icon path={mdiCog} size={0.6} />
-        <span>{i18nT("common.view", undefined, "View")}</span>
+        <Icon path={mdiCog} size={iconOnly ? 0.83 : 0.67} className="shrink-0" />
+        {!iconOnly && <span className="@max-[760px]:sr-only">{i18nT("common.view", undefined, "View")}</span>}
         {hasChanges && (
           <span
             data-testid="chat-view-modified-pill"
@@ -249,7 +297,15 @@ export function ChatViewMenu({ sessionId, send, currentOverride }: Props): React
           <Row label={i18nT("common.read", undefined, "Read")} value={prefs.toolCalls.read} marked={isToolCallOverridden("read")} onChange={(v) => patch({ toolCalls: { read: v } })} />
           <Row label={i18nT("terminal.bash", undefined, "Bash")} value={prefs.toolCalls.bash} marked={isToolCallOverridden("bash")} onChange={(v) => patch({ toolCalls: { bash: v } })} />
           <Row label={i18nT("common.editWrite", undefined, "Edit / Write")} value={prefs.toolCalls.edit} marked={isToolCallOverridden("edit")} onChange={(v) => patch({ toolCalls: { edit: v } })} />
-          <Row label={i18nT("common.agent", undefined, "Agent")} value={prefs.toolCalls.agent} marked={isToolCallOverridden("agent")} onChange={(v) => patch({ toolCalls: { agent: v } })} />
+          {toolCategories.map((c) => (
+            <Row
+              key={`${c.pluginId}:${c.id}`}
+              label={c.label}
+              value={prefs.toolCalls[c.id] ?? c.default}
+              marked={isToolCallOverridden(c.id)}
+              onChange={(v) => patch({ toolCalls: { [c.id]: v } })}
+            />
+          ))}
           <Row label={i18nT("common.other", undefined, "Other")} value={prefs.toolCalls.generic} marked={isToolCallOverridden("generic")} onChange={(v) => patch({ toolCalls: { generic: v } })} />
           </fieldset>
           </div>

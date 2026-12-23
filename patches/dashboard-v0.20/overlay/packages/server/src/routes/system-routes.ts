@@ -11,17 +11,20 @@ import {
   discoverPlugins,fixturePluginsEnabled, 
   getPluginStatusStore,} from "@blackbelt-technology/dashboard-plugin-runtime/server";
 import type { ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
+import type { HealthClientLocalityField } from "@blackbelt-technology/pi-dashboard-shared/client-locality.js";
 import type { BridgeLoadSource, PluginStatus } from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/plugin-status.js";
 import { parseLaunchSource } from "@blackbelt-technology/pi-dashboard-shared/dashboard-starter.js";
 import { ELECTRON_RESTART_EXIT_CODE, restartsViaElectron } from "@blackbelt-technology/pi-dashboard-shared/electron-restart.js";
-import { whichSync } from "@blackbelt-technology/pi-dashboard-shared/platform/binary-lookup.js";
+import { LOCAL_PROOF_EXPIRED, LOCAL_PROOF_REQUIRED } from "@blackbelt-technology/pi-dashboard-shared/local-proof-signal.js";
+import { GENERIC_NETWORK_DENIED_HINT, type HealthNetworkAccessField, NETWORK_NOT_ALLOWED } from "@blackbelt-technology/pi-dashboard-shared/network-denial-signal.js";
+import { ToolResolver, whichSync } from "@blackbelt-technology/pi-dashboard-shared/platform/binary-lookup.js";
 import { getGitSourceReadout } from "@blackbelt-technology/pi-dashboard-shared/platform/git-source.js";
 import { resolveNativeTsLoader } from "@blackbelt-technology/pi-dashboard-shared/platform/ts-loader-select.mjs";
 import { classifyBridgeSource } from "@blackbelt-technology/pi-dashboard-shared/plugin-bridge-register.js";
-import { RESTART_QUIESCE_MS } from "@blackbelt-technology/pi-dashboard-shared/recovery-timing.js";
+import { RESTART_QUIESCE_MS, SHUTDOWN_QUIESCE_MS } from "@blackbelt-technology/pi-dashboard-shared/recovery-timing.js";
 import type { NetworkInterface, PiMirrorResult, ReservedNameResult } from "@blackbelt-technology/pi-dashboard-shared/rest-api.js";
 import type { ApiResponse } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { AccessGrantHealth } from "../access/access-health.js";
 import {
   computeBindReachability,
@@ -29,7 +32,9 @@ import {
   safeComputeBindReachability,
   sameReachability,
 } from "../auth/bind-reachability-service.js";
-import { canDiscloseAccessPosture, localhostGuard, loopbackCoveringEntries } from "../auth/localhost-guard.js";
+import type { CspReportsSnapshot } from "../auth/csp-report-store.js";
+import { isLocalProofCookieExpired, LOCAL_PROOF_COOKIE, type LocalTrustContext, readCookie } from "../auth/local-proof.js";
+import { canDiscloseAccessPosture, clientLocality, createLocalityInterfaceProvider, type LanInterface, localhostGuard, loopbackCoveringEntries, needsLocalProof } from "../auth/localhost-guard.js";
 import { networkOnlySnapshot } from "../auth/network-trust-telemetry.js";
 import { getRegistryError } from "../auth/provider-auth-registry.js";
 import { effectiveTrustMode } from "../auth/trust-mode.js";
@@ -38,9 +43,11 @@ import type { DirectoryService } from "../directory-service.js";
 import {
   type ClientBuildSnapshot,
   readClientBuildSnapshot,
+  readServedDeclaration,
   runtimePluginRegistryHash,
 } from "../lib/client-dist.js";
 import { bootParentPid, computeBootParentAlive, readLivePpid } from "../lifecycle/boot-parent-liveness.js";
+import { exitBarrier, scheduleExit } from "../lifecycle/credential-exit-barrier.js";
 import { ensureInstanceId, instanceIdHealthFields } from "../lifecycle/instance-id.js";
 import { computeEffectiveLaunchSource } from "../lifecycle/launch-source-effective.js";
 import type { EventLoopSpikeMetrics } from "../metrics/eventloop-spike-metrics.js";
@@ -63,17 +70,18 @@ import {
   readPiCompatibility,
 } from "../pi/pi-version-skew.js";
 import { mirrorDefaultsToPi } from "../pi-agent-settings.js";
+import { notePiMirrorWrite } from "../pi-default-remirror.js";
 import { EMPTY_KEEPER_LOG_STATS, type KeeperLogStats } from "../rpc-keeper/keeper-manager.js";
 import type { ServerConfig } from "../server.js";
 import { serverHeapTelemetry } from "../server-heap-telemetry.js";
-import { projectAcmeConfigured } from "../tls/sources/acme/config-projection.js";
-import { touchesTlsOrPorts, validateTlsConfigWrite } from "../tls/tls-config-validation.js";
-import type { TlsListener } from "../tls/tls-listener.js";
 import type { SessionManager } from "../session/memory-session-manager.js";
 import { heapFallbackStatus } from "../spawn-process/heap-args.js";
 import { spawnRestart } from "../spawn-process/restart-helper.js";
 import { readSpawnFailures } from "../spawn-process/spawn-failure-log.js";
 import { systemOpenCapability } from "../system-open-capability.js";
+import { projectAcmeConfigured } from "../tls/sources/acme/config-projection.js";
+import { touchesTlsOrPorts, validateTlsConfigWrite } from "../tls/tls-config-validation.js";
+import type { TlsListener } from "../tls/tls-listener.js";
 import { connectedProviderIds, connectGateway, createTunnel, deleteTunnel, disconnectResolvedProviders, ensureReservedName, gatewayProviderStatus, getProviderReadiness, getTunnelStatus, getTunnelUrl, getZrokLastError, releaseShare } from "../tunnel/tunnel.js";
 import { acceptTargetFor, blockEvents } from "../tunnel/tunnel-block-events.js";
 import { collectEndpoints, liveReadinessEndpoints } from "../tunnel/tunnel-endpoints.js";
@@ -81,6 +89,7 @@ import { runEnrollStep } from "../tunnel/tunnel-enroll.js";
 import { startTunnelWatchdog, stopTunnelWatchdog } from "../tunnel/tunnel-watchdog.js";
 import { reserveNameAsync } from "../tunnel-providers/zrok.js";
 import { buildNetworkInterfaceList } from "./network-interfaces.js";
+import type { PiTrustLiveCounters } from "./pi-trust-query-routes.js";
 
 /** Heartbeat poll-cost counters summed on /api/health. See change: optimize-polling-hot-paths. */
 const POLL_COST_KEYS = [
@@ -96,6 +105,9 @@ import {
   readRuntimeRequest,
   readRuntimeState,
 } from "@blackbelt-technology/pi-dashboard-shared/runtime-overlay/state.js";
+import { recognizeTrustedTypesMode } from "@blackbelt-technology/pi-dashboard-shared/trusted-types-mode.js";
+import { getPluginEntryStats } from "../plugin-entry-stats.js";
+import { getPluginPolicyRegistry } from "../plugin-policy-registry.js";
 import { createRuntimeHealthProvider, redactRuntimeHealth } from "../runtime-overlay/runtime-health.js";
 import type { NetworkGuard } from "./route-deps.js";
 
@@ -160,10 +172,28 @@ function saveConfigAndMirror(partial: Record<string, any>) {
         console.warn("[pi-settings] default-model mirror threw:", err instanceof Error ? err.message : err);
       }
       if (!piMirror.ok) console.warn(`[pi-settings] default-model mirror failed: ${piMirror.error}`);
+      else notePiMirrorWrite();
     }
     return { ok: true as const, result, reloaded, piMirror };
   };
   return runOnConfigSaveChain(run);
+}
+
+/**
+ * `/api/health` is unauthenticated and tunnel-reachable, so its `plugins[]` stays path- and
+ * hash-free: local-detected rows (they name a session cwd's packages), `shadowed` (carries
+ * `packageDir`) and `client.sha256` are dropped; `source`, `restartRequired`, `hostApi`,
+ * `client.delivery` / `client.refusedReason` and `serveApp` pass through. The guarded
+ * `GET /api/plugins` and `plugins_changed` (authenticated WS) carry the full rows.
+ * See change: decouple-plugins-from-core (task 5.10, design D15).
+ */
+export function toHealthPlugins(statuses: readonly PluginStatus[]): PluginStatus[] {
+  return statuses
+    .filter((s) => s.source !== "local-detected")
+    .map((s) => {
+      const { shadowed: _shadowed, client, ...rest } = s;
+      return client ? { ...rest, client: { delivery: client.delivery, ...(client.refusedReason ? { refusedReason: client.refusedReason } : {}) } } : rest;
+    });
 }
 
 /**
@@ -175,6 +205,13 @@ function saveConfigAndMirror(partial: Record<string, any>) {
  *
  * See change: fix-pi-flows-end-to-end (Group 2, task 2.4).
  */
+/** Does this (already refused) caller present an idle-expired proof cookie? Display-only. */
+function localProofExpired(request: { headers: unknown }, ctx: LocalTrustContext | undefined): boolean {
+  if (!ctx) return false;
+  const cookie = readCookie(request.headers as Record<string, unknown>, LOCAL_PROOF_COOKIE);
+  return isLocalProofCookieExpired(cookie, ctx);
+}
+
 function enrichWithBridgeSource(statuses: PluginStatus[]): PluginStatus[] {
   let settings: unknown = null;
   try {
@@ -211,10 +248,23 @@ export function registerSystemRoutes(
     metaPersistence: MetaPersistence;
     config: ServerConfig;
     networkGuard: NetworkGuard;
+    /** Strict-proof context: `/api/health` adds `localProof: "required"` for a bare-loopback caller that lacks proof. See change: close-container-loopback-impersonation (D3). */
+    localTrust?: LocalTrustContext;
+    /** True when the caller's request would be refused by the REST network guard (pure, no side effects). Absent → no `networkAccess` field. See change: surface-network-denial-on-health (D2). */
+    readNetworkVerdict?: (request: FastifyRequest) => boolean;
+    /** Own interface addresses for `/api/health` `clientLocality` (default: every non-internal interface, 30 s cache). See change: add-client-environment-detection (D4). */
+    localityInterfaces?: () => readonly LanInterface[];
     version?: string;
     directoryService?: DirectoryService;
     /** Called after a `PUT /api/config` that touched `vault`, so delivery switches apply live. See change: add-credential-vault. */
     onVaultConfigChanged?: () => void;
+    /**
+     * Called after a `PUT /api/config` that touched `tls`, BEFORE the listener reconcile: withdraw values from, and
+     * close, TLS-admitted bridges when Accept bridges or the listener turned off. See change: prove-vault-bridge-tls (D2).
+     */
+    onTlsBridgeSwitchChanged?: () => void;
+    /** True while a first-plaintext-exposure registry write has not persisted; reported on `/api/health`. */
+    exposureWritePending?: () => boolean;
     /** Optional TLS listener: status in `/api/health.tls`, endpoints, reconcile after a `tls` config write. See change: add-tailscale-cert-tls. */
     tls?: Pick<TlsListener, "status" | "tlsListenerUrls" | "reconcile">;
     piGateway?: PiGateway;
@@ -249,6 +299,12 @@ export function registerSystemRoutes(
     // `accessGrants`, failure-isolated like every other telemetry read.
     // See change: add-access-grant-dialog (task 9.3).
     readAccessGrants?: () => AccessGrantHealth;
+    // Live pi-trust query counters (`piTrustMirror.live`), same disclosure gate as
+    // `accessGrants`. See change: mirror-dashboard-trust-live-remote (D6).
+    readPiTrustLive?: () => PiTrustLiveCounters;
+    // Persisted baseline CSP report counters (`cspReports`), same disclosure gate as `accessGrants`;
+    // counts only. See change: harden-cors-and-csp-reporting (D8).
+    readCspReports?: () => CspReportsSnapshot;
     // Live trusted-network list (top-level ∪ auth.bypassHosts) for the additive
     // `trustPosture` health field. Falls back to the boot list when unwired.
     // See change: fix-trusted-network-tunnel-bypass (D3).
@@ -292,14 +348,17 @@ export function registerSystemRoutes(
     clientBuild?: ClientBuildSnapshot;
   },
 ) {
-  const { sessionManager, preferencesStore, metaPersistence, config, networkGuard, version, directoryService, piGateway, browserGateway, hydrationMetrics, readEventLoopDelay, eventLoopSpikes, eventStore, toolResultStats, embedLifecycle, keeperLogStats, clientDir, readAccessGrants, readTrustedNetworks, readPushErrors } = deps;
+  const { sessionManager, preferencesStore, metaPersistence, config, networkGuard, version, directoryService, piGateway, browserGateway, hydrationMetrics, readEventLoopDelay, eventLoopSpikes, eventStore, toolResultStats, embedLifecycle, keeperLogStats, clientDir, readAccessGrants, readPiTrustLive, readCspReports, readTrustedNetworks, readPushErrors, readNetworkVerdict } = deps;
+  const localityInterfaces = deps.localityInterfaces ?? createLocalityInterfaceProvider();
 
   // Served-artifact coherence snapshot (design D4): a startup snapshot, never a
   // per-request filesystem read (P1).
+  // The served declaration decides which plugins the server hashes (design D11): read once with the snapshot.
+  const servedDeclaration = readServedDeclaration(clientDir ?? null);
   const clientBuild =
     deps.clientBuild ??
     readClientBuildSnapshot(clientDir ?? null, (policy) =>
-      runtimePluginRegistryHash(policy === "excluded"),
+      runtimePluginRegistryHash(policy === "excluded", servedDeclaration),
     );
 
   // Hoisted for the same reason as `clientBuild`: `runtimePluginRegistryHash`
@@ -312,13 +371,12 @@ export function registerSystemRoutes(
   // Fixture clients are part of a production build only under the opt-in
   // PI_DASHBOARD_FIXTURE_PLUGINS gate (docker test harness) — the same rule
   // the vite plugin applied. See change: expose-plugin-credential-and-oauth-seams (D8).
-  const bundleHash = runtimePluginRegistryHash(!config.dev && !fixturePluginsEnabled());
+  const bundleHash = runtimePluginRegistryHash(!config.dev && !fixturePluginsEnabled(), servedDeclaration);
 
   // Quiesce windows for the bridge `server_restarting` broadcast. See change
   // `fix-restart-bridge-auto-start-race`. Bridges that receive this message
   // suppress only the spawn step in `server-auto-start.ts` for `quiesceMs`;
   // discovery + reconnection still run.
-  const SHUTDOWN_QUIESCE_MS = 60000;
   const announceRestart = (
     reason: "restart" | "shutdown",
     quiesceMs: number,
@@ -438,10 +496,13 @@ export function registerSystemRoutes(
       // render the toggle inert with the reason. See change: ask-agent-file-access-in-chat.
       const gateEnv = process.env.PI_DASHBOARD_AGENT_PATH_GATE?.trim().toLowerCase();
       const agentPathGateEnvOverride = gateEnv === "off" || gateEnv === "on" ? gateEnv : null;
+      // `trustedTypesEnvOverride`: the recognized `PI_DASHBOARD_TRUSTED_TYPES` value (env beats config), else null.
+      // COMPUTED, never persisted. See change: enforce-trusted-types-default (D5).
+      const trustedTypesEnvOverride = recognizeTrustedTypesMode(process.env.PI_DASHBOARD_TRUSTED_TYPES);
       // `tls.sources[].solver.configured` (ACME): projected from the vault listing, never a secret.
       // See change: add-acme-dns01-certs.
       const redacted = await projectAcmeConfigured(readConfigRedacted());
-      return { success: true, data: { ...redacted, reachability, agentPathGateEnvOverride } };
+      return { success: true, data: { ...redacted, reachability, agentPathGateEnvOverride, trustedTypesEnvOverride } };
     },
   );
 
@@ -467,13 +528,17 @@ export function registerSystemRoutes(
       }
       const configModule = await import("@blackbelt-technology/pi-dashboard-shared/config.js");
       const cfg = configModule.loadConfig();
+      const tlsEndpoints = deps.tls?.tlsListenerUrls() ?? [];
       const endpoints = collectEndpoints({
         providerEndpoints,
         publicBaseUrls: configModule.resolvePublicBaseUrls(cfg),
         port: config.port,
-        tlsEndpoints: deps.tls?.tlsListenerUrls() ?? [],
+        tlsEndpoints,
       });
-      return { success: true, data: { endpoints } } satisfies ApiResponse;
+      // `tlsEndpoints` names the certificate-backed listener URLs on their own, so the token dialog can point at
+      // the native HTTPS address (a tunnel endpoint of the same shape is not a bridge target).
+      // See change: prove-vault-bridge-tls (D8).
+      return { success: true, data: { endpoints, tlsEndpoints } } satisfies ApiResponse;
     },
   );
 
@@ -639,6 +704,9 @@ export function registerSystemRoutes(
       // work is scheduled, never awaited here. A reconcile failure is reported in TLS
       // status; the config stays as written. See change: add-tailscale-cert-tls (D7).
       if (partial.tls !== undefined) {
+        // BEFORE the reconcile: closing the listener waits for upgraded (bridge) sockets, which `closeAllConnections`
+        // does not reach, so withdraw values and close TLS-admitted bridges first. See change: prove-vault-bridge-tls (D2).
+        deps.onTlsBridgeSwitchChanged?.();
         try {
           await deps.tls?.reconcile();
         } catch (err) {
@@ -764,6 +832,10 @@ export function registerSystemRoutes(
           source,
           authActive: Boolean((fastify as any)._reloadAuth),
           providerCount: Object.keys(cfg.auth?.providers ?? {}).length,
+          // Live (from the auth plugin's authState, not config.json): providers with no
+          // allowlist/group map; `refused` = public IdP (login refused), `open` = allow-all.
+          // See change: close-security-map-high-findings (D3).
+          openEnrolment: (fastify as any)._authOpenEnrolment?.() ?? [],
         },
       } satisfies ApiResponse;
     },
@@ -1138,6 +1210,17 @@ export function registerSystemRoutes(
     if (canDiscloseAccessPosture(request)) {
       try { accessGrants = readAccessGrants?.() ?? null; } catch { /* keep null */ }
     }
+    // Live pi-trust query counters: same disclosure gate as `accessGrants`.
+    let piTrustMirror: { live: PiTrustLiveCounters } | null = null;
+    if (readPiTrustLive && canDiscloseAccessPosture(request)) {
+      try { piTrustMirror = { live: readPiTrustLive() }; } catch { /* keep null */ }
+    }
+    // Baseline CSP report counters: counts only, same disclosure gate as `accessGrants`. Omitted
+    // (absent, not null) for any other caller or when the read throws. See change: harden-cors-and-csp-reporting (D8).
+    let cspReports: CspReportsSnapshot | null = null;
+    if (readCspReports && canDiscloseAccessPosture(request)) {
+      try { cspReports = readCspReports(); } catch { /* omit */ }
+    }
     // Inert-entry flag: a loopback entry in trustedNetworks/bypassHosts never
     // admits tunnel traffic. Same disclosure gate as `accessGrants`.
     // See change: fix-trusted-network-tunnel-bypass (D3).
@@ -1163,6 +1246,27 @@ export function registerSystemRoutes(
         };
       } catch { /* keep null */ }
     }
+    // Caller's own network-guard verdict (omitted on throw / absent dep).
+    // See change: surface-network-denial-on-health (D3).
+    const networkAccessField = (req: FastifyRequest): HealthNetworkAccessField => {
+      try {
+        if (readNetworkVerdict?.(req)) return { networkAccess: { error: NETWORK_NOT_ALLOWED, hint: GENERIC_NETWORK_DENIED_HINT } };
+      } catch { /* omit */ }
+      return {};
+    };
+    // Caller's own locality (UX hint, never admission). `sameHost` for every caller; `basis` only for an
+    // authenticated caller or a genuinely-local same-host one. A fault answers `sameHost: false` — never
+    // omitted, which a client would read as an older server. See change: add-client-environment-detection (D4, D5).
+    const clientLocalityField = (req: FastifyRequest): HealthClientLocalityField => {
+      try {
+        const verdict = clientLocality({ ip: req.ip, headers: req.headers as Record<string, unknown> }, localityInterfaces);
+        const disclose =
+          (req as { isAuthenticated?: boolean }).isAuthenticated === true || (verdict.sameHost && canDiscloseAccessPosture(req));
+        return { clientLocality: disclose ? verdict : { sameHost: verdict.sameHost } };
+      } catch {
+        return { clientLocality: { sameHost: false } };
+      }
+    };
     // Push errors name local config (file paths, missing keys): same
     // disclosure gate. Absent key when undisclosable or push is disabled.
     // See change: add-server-push-notifications.
@@ -1191,6 +1295,15 @@ export function registerSystemRoutes(
       // Access-grant prompting counters (additive; null when unwired or on a
       // throwing read). See change: add-access-grant-dialog (task 9.3).
       accessGrants,
+      piTrustMirror,
+      ...(cspReports ? { cspReports } : {}),
+      // A bare-loopback caller the strict default refuses for want of proof is told so (the
+      // remedy is `pi-dashboard open`). Absent for every other caller. See change:
+      // close-container-loopback-impersonation (D3).
+      ...(needsLocalProof(request, deps.localTrust)
+        ? { localProof: localProofExpired(request, deps.localTrust) ? LOCAL_PROOF_EXPIRED : LOCAL_PROOF_REQUIRED }
+        : networkAccessField(request)),
+      ...clientLocalityField(request),
       ...(tlsStatus ? { tls: tlsStatus } : {}),
       // Loopback-trusted-entry posture (additive; null unless disclosable).
       // See change: fix-trusted-network-tunnel-bypass (D3).
@@ -1299,7 +1412,7 @@ export function registerSystemRoutes(
       // server log so it is discoverable live, not only post-mortem.
       // See change: bound-session-heap-and-gc-telemetry (D3a).
       sessionHeapFallback: heapFallbackStatus(),
-      plugins: enrichWithBridgeSource(getPluginStatusStore().listAll()),
+      plugins: toHealthPlugins(enrichWithBridgeSource(getPluginStatusStore().listAll())),
       bundleHash,
       // Served-artifact coherence (design D4). Additive; `bundleHash` above
       // keeps its shape and meaning. No filesystem path is exposed.
@@ -1307,8 +1420,12 @@ export function registerSystemRoutes(
       clientBuild,
       proxy: getModelProxyStatus(),
       // Windows-only: active git/sh source readout for Settings + Diagnostics.
-      // null on macOS/Linux. See change: embed-git-bash-on-windows.
-      gitSource: getGitSourceReadout(whichSync),
+      // null on macOS/Linux. `shellPath` is the bash.exe pi would resolve over the
+      // same env a real spawn gets (buildSpawnEnv). See change:
+      // embed-git-bash-on-windows, fix-windows-bundled-bash-exe.
+      gitSource: getGitSourceReadout(whichSync, {
+        spawnEnv: () => new ToolResolver({ processExecPath: process.execPath }).buildSpawnEnv(process.env),
+      }),
       // Event-loop delay (ms) over the window since the last /api/health read.
       // Correlates hydration spikes with real main-loop lag. Additive field.
       // See change: instrument-session-hydration-timing.
@@ -1327,6 +1444,9 @@ export function registerSystemRoutes(
       // Pi runtime divergence, under two distinct labels (see readPiDivergence).
       // See change: select-pi-runtime-install (design D5).
       piRuntime: readPiDivergence(),
+      // A first plaintext-exposure write has not persisted: the hub refuses all remote vault delivery while true.
+      // See change: prove-vault-bridge-tls (D4).
+      pairing: { exposureWritePending: deps.exposureWritePending?.() === true },
       // Per-hop dropped-frame counters (observability for silently-dropped
       // WS frames). `serverToBrowser` = frames the fanout skipped under
       // back-pressure, split transcript vs blocking; `bridgeToServer` = the max
@@ -1355,6 +1475,10 @@ export function registerSystemRoutes(
           // See change: fix-backpressure-status-and-subagent-frames.
           statusReconcileQueued: serverToBrowser.statusReconcileQueued,
           statusReconcileSent: serverToBrowser.statusReconcileSent,
+          // Plugin-owned frames deferred instead of shed, by owner id. Not a
+          // drop. See changes: fix-background-subagent-ghost-rows (D6),
+          // externalize-flows-and-subagents (D5).
+          deferredFramesByOwner: serverToBrowser.deferredFramesByOwner,
         };
       })(),
       // Browser-socket `bufferedAmount` occupancy. The drop counters are
@@ -1368,24 +1492,6 @@ export function registerSystemRoutes(
       // not typecheck `b`, so an inline literal could silently drift.
       // See change: fix-backpressure-status-and-subagent-frames.
       socketBufferOccupancy: browserGateway?.getSocketBufferOccupancy?.() ?? EMPTY_SOCKET_BUFFER_OCCUPANCY,
-      // Subagent-tick throttle counters, summed across active bridges. Rides
-      // the heartbeat `processMetrics` transport, so the per-session breakdown
-      // is already in `agents[]` above and this block is the session-agnostic
-      // roll-up. `tickDiscardedAtTerminal` + `tickDroppedNotReady` are the
-      // throttle's only two information-loss modes; they sit here beside the
-      // other silent-loss counters for exactly that reason.
-      // See change: reduce-bridge-tick-bandwidth (D6).
-      subagentTickThrottle: activeSessions.reduce(
-        (acc, s) => {
-          const m = s.processMetrics as Record<string, number | undefined> | undefined;
-          acc.tickForwarded += m?.tickForwarded ?? 0;
-          acc.tickCoalesced += m?.tickCoalesced ?? 0;
-          acc.tickDiscardedAtTerminal += m?.tickDiscardedAtTerminal ?? 0;
-          acc.tickDroppedNotReady += m?.tickDroppedNotReady ?? 0;
-          return acc;
-        },
-        { tickForwarded: 0, tickCoalesced: 0, tickDiscardedAtTerminal: 0, tickDroppedNotReady: 0 },
-      ),
       // Plugin event-forward registry counters summed across active bridges
       // (declared channels, rejected declaration entries, conflicts, retained +
       // dropped stream/latest messages). See change: add-plugin-bridge-contributions.
@@ -1401,6 +1507,22 @@ export function registerSystemRoutes(
         },
         { declared: 0, rejected: 0, conflicts: 0, retained: 0, dropped: 0 },
       ),
+      // Plugin tool-update filters summed across active bridges (declared filters,
+      // refused declarations, applied drops). See change: move-subagents-to-plugin (D5).
+      pluginToolUpdateFilter: activeSessions.reduce(
+        (acc, s) => {
+          const m = s.processMetrics as Record<string, number | undefined> | undefined;
+          acc.declared += m?.toolUpdateFilterDeclared ?? 0;
+          acc.refused += m?.toolUpdateFilterRefused ?? 0;
+          acc.applied += m?.toolUpdateFilterApplied ?? 0;
+          return acc;
+        },
+        { declared: 0, refused: 0, applied: 0 },
+      ),
+      // Plugin entry replay + rejected plugin actions: declared replay entry
+      // types (gauge), replayed plugin entries and rejected plugin_action /
+      // plugin-route commands (cumulative). See change: update-flows-plugin (task 1.7).
+      pluginEntries: getPluginEntryStats(),
       // Poll-cost counters (SUM across live sessions, not max).
       // See change: optimize-polling-hot-paths.
       pollCost: activeSessions.reduce(
@@ -1429,6 +1551,8 @@ export function registerSystemRoutes(
       // Cumulative tool-result route answers: `202` still running, `410`
       // recorded eviction. See change: distinguish-tool-result-pending-vs-gone (D6).
       toolResult: { pending: toolResultStats?.pending ?? 0, gone: toolResultStats?.gone ?? 0 },
+      // Plugin windowed-replay carry counters. See change: move-subagents-to-plugin (D2).
+      pluginReplayCarry: getPluginPolicyRegistry().stats().replayCarry,
       // Store-derived retention signals (D4), DELIBERATELY separate from the
       // cumulative `storeTrim` counters: a gauge, a set of configuration
       // constants and a boolean latch all break the "never reset on read"
@@ -1490,7 +1614,13 @@ export function registerSystemRoutes(
       // Tear down the zrok tunnel (and sweep orphans on our port) so restarts
       // don't leak reservations that leave stale URLs backed by nothing.
       try { await deleteTunnel(config.port); } catch { /* best-effort */ }
-      setTimeout(() => process.exit(0), 100);
+      // Point of no return: refuse new credential work, then exit only after
+      // in-flight writes (a rotated single-use refresh token) settle. The reply
+      // goes out first, so the caller's fetch timeout is not spent on the wait.
+      // See change: settle-server-credential-writes-on-exit.
+      exitBarrier.closeGate();
+      exitBarrier.commitExit(0);
+      scheduleExit(0, 100);
       return { ok: true };
     },
   );
@@ -1562,7 +1692,12 @@ export function registerSystemRoutes(
       // runtime identity and its watchdog). `cli start` would come back Standalone.
       // See change: electron-runtime-overlay-updates.
       if (restartsViaElectron(process.env)) {
-        setTimeout(() => process.exit(ELECTRON_RESTART_EXIT_CODE), 200);
+        // Latch the code now: the orchestrator's SIGTERM may land inside the
+        // settle window and must not turn this restart into a plain exit 0.
+        // See change: settle-server-credential-writes-on-exit.
+        exitBarrier.closeGate();
+        exitBarrier.commitExit(ELECTRON_RESTART_EXIT_CODE);
+        scheduleExit(ELECTRON_RESTART_EXIT_CODE, 200);
         return { ok: true };
       }
 
@@ -1589,21 +1724,31 @@ export function registerSystemRoutes(
       // polls the port via net, spawns the new server, polls /api/health
       // via http. No dependency on sh/lsof/curl — works on Windows too.
       // See change: fix-windows-server-parity.
-      spawnRestart({
-        cliPath,
-        loader,
-        port: config.port,
-        // Carry the bound gateway port across the restart. Without it the new
-        // process re-resolves it from the file config (which usually has no
-        // `piPort`), lands on the 9999 default, and every live pi bridge — still
-        // dialling the old port — fails to re-register.
-        // See change: restore-ask-user-tool-state-on-reconnect.
-        piPort: config.piPort,
-        extraArgs,
-        dev: useDev,
-      });
-
-      setTimeout(() => process.exit(0), 200);
+      // Point of no return (every refusal above left the gate open): refuse
+      // new credential work before the orchestrator can SIGTERM us.
+      // See change: settle-server-credential-writes-on-exit.
+      exitBarrier.closeGate();
+      exitBarrier.commitExit(0);
+      try {
+        spawnRestart({
+          cliPath,
+          loader,
+          port: config.port,
+          // Carry the bound gateway port across the restart. Without it the new
+          // process re-resolves it from the file config (which usually has no
+          // `piPort`), lands on the 9999 default, and every live pi bridge — still
+          // dialling the old port — fails to re-register.
+          // See change: restore-ask-user-tool-state-on-reconnect.
+          piPort: config.piPort,
+          extraArgs,
+          dev: useDev,
+        });
+      } catch (err) {
+        // A refused spawn must not strand a running server with a closed gate.
+        exitBarrier.reopen();
+        throw err;
+      }
+      scheduleExit(0, 200);
       return { ok: true };
     },
   );

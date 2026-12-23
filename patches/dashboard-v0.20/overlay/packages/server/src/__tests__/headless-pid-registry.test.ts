@@ -1,10 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { createHeadlessPidRegistry } from "../spawn-process/headless-pid-registry.js";
-import { EventEmitter } from "node:events";
-import { join } from "node:path";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
 import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createHeadlessPidRegistry } from "../spawn-process/headless-pid-registry.js";
 
 function mockProcess(): ChildProcess {
   return new EventEmitter() as any;
@@ -120,7 +120,7 @@ describe("HeadlessPidRegistry", () => {
     expect(registry.size()).toBe(0);
   });
 
-  it("should kill all tracked processes", () => {
+  it("should kill all tracked processes", async () => {
     const registry = createHeadlessPidRegistry({ pidFilePath: join(makeTempDir(), "pids.json") });
     const proc1 = mockProcess();
     const proc2 = mockProcess();
@@ -128,10 +128,13 @@ describe("HeadlessPidRegistry", () => {
     registry.register(200, "/b", proc2);
 
     const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
-    registry.killAll();
-    expect(killSpy).toHaveBeenCalledTimes(2);
-    expect(registry.size()).toBe(0);
-    killSpy.mockRestore();
+    try {
+      await registry.killAll();
+      expect(killSpy).toHaveBeenCalledTimes(2);
+      expect(registry.size()).toBe(0);
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 });
 
@@ -221,7 +224,10 @@ describe("HeadlessPidRegistry orphan cleanup", () => {
     // If termination regresses, turn later probes dead so the test finishes
     // promptly and reports the unauthorized signal. All calls remain fake.
     let sigtermSent = false;
-    const killSpy = vi.spyOn(process, "kill").mockImplementation((_p, sig) => {
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((p, sig) => {
+      // The test process does not lead its own process group: a -pid probe
+      // finds no group, so killProcess keeps the single-pid ladder (#912).
+      if (p < 0) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
       if (sig === 0) {
         if (sigtermSent) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
         return true;
@@ -229,7 +235,14 @@ describe("HeadlessPidRegistry orphan cleanup", () => {
       if (sig === "SIGTERM") sigtermSent = true;
       return true;
     });
-    const registry = createHeadlessPidRegistry({ pidFilePath: pidFile });
+    // The orphan VERIFIES: its start precedes the 8-day-old anchor. (With the
+    // real probe the test process started now ⇒ mismatch ⇒ never killed — the
+    // pre-change code SIGTERMed its own server here.) See change:
+    // guard-restored-headless-identity.
+    const registry = createHeadlessPidRegistry({
+      pidFilePath: pidFile,
+      probe: () => Date.now() - 9 * 24 * 60 * 60 * 1000,
+    });
     await registry.cleanupOrphans();
 
     expect(killSpy.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
@@ -638,6 +651,7 @@ describe("HeadlessPidRegistry: discovery reconciliation", () => {
   }
 
   it("E7 / E11: reclaimed keeper entry with piPid unset is filled from the sidecar", async () => {
+    const anchor = Date.now();
     const { registry, pidFile } = reclaimedRegistry({
       pid: process.pid, cwd: "/proj", spawnedAt: new Date().toISOString(),
       keeperPid: process.pid, keeperSockPath: "/tmp/s.sock",
@@ -645,11 +659,16 @@ describe("HeadlessPidRegistry: discovery reconciliation", () => {
     await registry.cleanupOrphans(); // reclaim (restores keeperPid → old guard would skip)
     registry.setKeeperWriter({
       discoverExistingKeepers: vi.fn(async () => [
-        { sessionId: "transport-1", keeperPid: process.pid, sockPath: "/tmp/s.sock", piPid: 5050 },
+        // The restored entry records the sidecar pid only when it verifies
+        // against the sidecar mtime (a live pid that started before it).
+        // See change: guard-restored-headless-identity.
+        { sessionId: "transport-1", keeperPid: process.pid, sockPath: "/tmp/s.sock", piPid: process.pid, piPidAnchorMs: anchor },
       ]),
     });
     await registry.cleanupKeeperOrphans();
-    expect(JSON.parse(readFileSync(pidFile, "utf-8")).entries[0].piPid).toBe(5050);
+    const persisted = JSON.parse(readFileSync(pidFile, "utf-8")).entries[0];
+    expect(persisted.piPid).toBe(process.pid);
+    expect(persisted.piLinkedAt).toBe(new Date(anchor).toISOString());
   });
 
   it("E8: sidecar does not override an already-set piPid", async () => {

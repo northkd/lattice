@@ -4,7 +4,7 @@ import { ResearchAgentDetail, instanceKey, type ResearchAgentInstance } from "..
 import type { ResearchExecution } from "../research-projection.js";
 
 const { map, navigate } = vi.hoisted(() => ({ map: new Map(), navigate: vi.fn() }));
-vi.mock("@blackbelt-technology/dashboard-plugin-runtime", () => ({ useSessionSubagents: () => map }));
+vi.mock("@blackbelt-technology/dashboard-plugin-runtime", () => ({ useSessionPluginState: () => map }));
 vi.mock("wouter", () => ({ useLocation: () => ["/", navigate] }));
 vi.mock("../../preview/MarkdownContent.js", () => ({ MarkdownContent: ({ content }: { content: string }) => <div>{content}</div> }));
 

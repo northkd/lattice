@@ -39,6 +39,8 @@ interface Props {
   /** Sidebar rows open the menu directly with pointer or keyboard. */
   showTrigger?: boolean;
   infoExtra?: React.ReactNode;
+  /** The card-section outline part this trigger belongs to (settings preview). */
+  cardPart?: string;
 }
 
 function focusRegion(): void {
@@ -46,7 +48,7 @@ function focusRegion(): void {
   region?.focus({ preventScroll: true });
 }
 
-export function SessionActionsMenu({ session, groups, ctx, open, source, point, opener, cardRef, onOpenChange, pluginContainer, showTrigger = true, infoExtra }: Props) {
+export function SessionActionsMenu({ session, groups, ctx, open, source, point, opener, cardRef, onOpenChange, pluginContainer, showTrigger = true, infoExtra, cardPart }: Props) {
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const panelRef = React.useRef<HTMLDivElement>(null);
   const label = i18nT("sessionMenu.sessionActions", undefined, "Session actions");
@@ -110,6 +112,7 @@ export function SessionActionsMenu({ session, groups, ctx, open, source, point, 
         aria-label={label}
         title={label}
         data-testid={`session-actions-trigger-${session.id}`}
+        data-card-part={cardPart}
         onPointerEnter={prefetchSessionActionsPanel}
         onFocus={prefetchSessionActionsPanel}
         onClick={(e) => {
@@ -125,7 +128,7 @@ export function SessionActionsMenu({ session, groups, ctx, open, source, point, 
             close(true);
           }
         }}
-        className="focus-ring relative inline-flex items-center justify-center flex-shrink-0 w-[13px] h-[26px] rounded-lg bg-[var(--bg-primary)] border border-[var(--border-subtle)] text-[var(--text-tertiary)] group-hover/card:text-[var(--text-secondary)] group-hover/card:border-[var(--border-primary)] focus-visible:text-[var(--text-secondary)] focus-visible:border-[var(--border-primary)] aria-expanded:text-[var(--text-secondary)] aria-expanded:border-[var(--border-primary)] hover:bg-[var(--bg-hover)] before:content-[''] before:absolute before:top-0 before:bottom-0 before:right-0 before:w-[24px]"
+        className="focus-ring relative inline-flex items-center justify-center flex-shrink-0 w-[13px] h-[26px] rounded-lg bg-[var(--bg-primary)] border border-[var(--border-subtle)] text-[var(--text-tertiary)] group-hover/card:text-[var(--text-secondary)] group-hover/card:border-[var(--border-primary)] focus-visible:text-[var(--text-secondary)] focus-visible:border-[var(--border-primary)] aria-expanded:text-[var(--text-secondary)] aria-expanded:border-[var(--border-primary)] hover:[background-image:linear-gradient(var(--bg-hover),var(--bg-hover))] before:content-[''] before:absolute before:top-0 before:bottom-0 before:right-0 before:w-[24px]"
       >
         <svg width="3" height="13" viewBox="0 0 3 13" fill="currentColor" aria-hidden="true" focusable="false">
           <circle cx="1.5" cy="1.5" r="1.5" />

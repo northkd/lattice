@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ResearchPipelinePage } from "../components/research/ResearchPipelinePage.js";
 import type { CollaborationSnapshot } from "../components/research/use-research-collaboration.js";
-vi.mock("@blackbelt-technology/dashboard-plugin-runtime", () => ({ useSessionSubagents: () => new Map(), randomUuid: () => "fixture-request-id", usePluginSocket: () => null, useShellConnectionStatus: () => "connected" }));
+vi.mock("@blackbelt-technology/dashboard-plugin-runtime", () => ({ useSessionPluginState: () => undefined, randomUuid: () => "fixture-request-id", usePluginSocket: () => null, useShellConnectionStatus: () => "connected" }));
 const CWD = "/research-project";
 const charter = { objective: "验证科学记录与执行观测分别更新", successCriteria: ["有可追溯证据"], revision: 1 };
 const state = { charter, phase: 2, claims: [] as unknown[] };
@@ -110,11 +110,14 @@ describe("ResearchPipelinePage formal science and actual executions", () => {
     fireEvent.click(screen.getByRole("button", { name: "跟随当前实际记录" })); expect(screen.getByTestId("research-workflow-step-fallback")).toBeTruthy();
   });
   it("shows every claim gate independently and exposes only safe evidence in the same pane", async () => {
-    const open = vi.fn(); fakeApi({ initialState: { ...state, claims: [{ id: "accepted", statement: "one fact", status: "supported", acceptance: { verdict: "accepted", counterexample: { status: "completed" } }, publication: { authorized: true } }, { id: "blocked", statement: "still unresolved", status: "proposed", evidence: ["runs/result.csv", "../secret"], acceptance: { verdict: "blocked", diagnostics: ["second family missing"] } }] }, events: [{ kind: "review-gate", detail: { verdict: "blocked", diagnostics: ["review not complete"] } }] });
+    const open = vi.fn(); fakeApi({ initialState: { ...state, claims: [{ id: "accepted", statement: "one fact", status: "supported", acceptance: { verdict: "accepted", counterexample: { status: "completed" } }, publication: { authorized: true }, effectiveState: { schema: "pi-research-loop.claim-effective-projection.v1", projectedBy: "research-host", internallyAccepted: true, publicationAuthorized: true, acceptanceStatus: "accepted", publicationStatus: "authorized", evidenceStatus: "verified" } }, { id: "blocked", statement: "still unresolved", status: "proposed", evidence: ["runs/result.csv", "../secret"], acceptance: { verdict: "blocked", diagnostics: ["second family missing"] }, effectiveState: { schema: "pi-research-loop.claim-effective-projection.v1", projectedBy: "research-host", internallyAccepted: false, publicationAuthorized: false, acceptanceStatus: "blocked", publicationStatus: "unauthorized", evidenceStatus: "unchecked" } }] }, events: [{ kind: "review-gate", detail: { verdict: "blocked", diagnostics: ["review not complete"] } }] });
     render(<ResearchPipelinePage cwd={CWD} onOpenArtifact={open} />); await flush(); expect(screen.getAllByTestId("research-claim-gate")).toHaveLength(2);
-    expect(screen.getByText(/1 \/ 2 条主张/)).toBeTruthy(); expect(screen.getByText("second family missing")).toBeTruthy(); expect(screen.getByText("review not complete")).toBeTruthy();
+    expect(screen.getByText(/1 \/ 2 条主张当前内部验收有效/)).toBeTruthy(); expect(screen.getByText("second family missing")).toBeTruthy(); expect(screen.getByText("review not complete")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "runs/result.csv" })); expect(open).toHaveBeenCalledWith("runs/result.csv"); expect(screen.queryByText("../secret")).toBeNull();
-    expect(within(screen.getByTestId("research-claims")).getByText("发表授权：已授权（非实际发表）")).toBeTruthy();
+    const claimGates = within(screen.getByTestId("research-claims"));
+    expect(claimGates.getByText("内部验收：内部验收有效")).toBeTruthy();
+    expect(claimGates.getByText("发表授权：已授权（非实际发表）")).toBeTruthy();
+    expect(claimGates.getByText("内部验收：已阻断")).toBeTruthy();
   });
   it("does not call an adopted directory unstarted and prepares continuation after checking current tasks", async () => {
     fakeApi({ adopted: true }); render(<ResearchPipelinePage cwd={CWD} />); await flush();

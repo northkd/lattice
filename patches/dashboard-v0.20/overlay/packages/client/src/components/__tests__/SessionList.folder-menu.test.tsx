@@ -9,7 +9,10 @@
  * See change: move-slot-actions-to-menu.
  */
 
-import { createFolderMenuStore, FolderMenuProvider } from "@blackbelt-technology/dashboard-plugin-runtime";
+import {
+  createFolderMenuStore,
+  FolderMenuProvider,
+} from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import type { DashboardSession, OpenSpecData } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type React from "react";
@@ -18,6 +21,7 @@ import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 import { SessionList } from "../session/SessionList.js";
 import { ThemeProvider } from "../settings/ThemeProvider.js";
+import { setSidebarSearch } from "./sidebar-search-helper.js";
 
 const CWD = "/home/user/project";
 
@@ -117,43 +121,26 @@ describe("OPEN group (test-plan #E4, #E12)", () => {
   });
 });
 
-describe("the single folder refresh (test-plan #E9, #E21)", () => {
-  it("E9: exactly one plain refresh item renders", () => {
+// Retired by redesign-settings-ux-and-onboarding (task 16.2 / test-plan AE49): the folder-cog menu no longer
+// carries Refresh folder, Project setup, Pin / Unpin or Group sessions by (they move to Folder settings, 16.3).
+describe("the folder-cog menu leads with Folder settings (test-plan AE49)", () => {
+  it("AE49: Folder settings is first; Refresh folder / Project setup / Pin / Group sessions by are gone", () => {
     renderList({ openspecMap: new Map([[CWD, openspec]]), onOpenSpecRefresh: vi.fn() });
     openMenu();
-    expect(itemIds().filter((id) => id === "refresh-folder")).toHaveLength(1);
-    // The pre-change per-slot refreshes are gone from the card entirely.
+    const ids = itemIds();
+    expect(ids[0]).toBe("directory-settings");
+    expect(screen.getByTestId("folder-menu-item-directory-settings").textContent).toBe("Folder settings");
+    for (const gone of ["refresh-folder", "project-setup", "pin"]) expect(ids).not.toContain(gone);
+    expect(screen.queryByTestId("folder-menu-group-maintenance")).toBeNull();
+    expect(screen.queryByTestId("folder-menu-radio-group-group-by")).toBeNull();
+    expect(screen.queryByText("Directory Settings")).toBeNull();
+    // The pre-change per-slot refreshes stay gone from the card.
     expect(screen.queryByTestId("folder-openspec-refresh")).toBeNull();
-  });
-
-  it("E21: activating it runs every registered refresher AND the host OpenSpec refresher", () => {
-    const onOpenSpecRefresh = vi.fn();
-    const automations = vi.fn();
-    const goals = vi.fn();
-    const store = createFolderMenuStore();
-    store.registerRefresher(CWD, automations);
-    store.registerRefresher(CWD, goals);
-    renderList({ openspecMap: new Map([[CWD, openspec]]), onOpenSpecRefresh }, store);
-    openMenu();
-    fireEvent.click(screen.getByTestId("folder-menu-item-refresh-folder"));
-    expect(automations).toHaveBeenCalledTimes(1);
-    expect(goals).toHaveBeenCalledTimes(1);
-    expect(onOpenSpecRefresh).toHaveBeenCalledWith(CWD);
-  });
-
-  it("a refresher registered for ANOTHER folder is not reached", () => {
-    const other = vi.fn();
-    const store = createFolderMenuStore();
-    store.registerRefresher("/some/other/folder", other);
-    renderList({ onOpenSpecRefresh: vi.fn() }, store);
-    openMenu();
-    fireEvent.click(screen.getByTestId("folder-menu-item-refresh-folder"));
-    expect(other).not.toHaveBeenCalled();
   });
 });
 
 describe("Pi Resources keeps exactly one home (test-plan #E13)", () => {
-  it("routes from the DIRECTORY group's Directory Settings item and nowhere else", () => {
+  it("routes from the Folder settings item, first in the menu, and nowhere else", () => {
     const onOpenDirectorySettings = vi.fn();
     renderList({
       openspecMap: new Map([[CWD, openspec]]),
@@ -163,10 +150,7 @@ describe("Pi Resources keeps exactly one home (test-plan #E13)", () => {
     });
     openMenu();
     const settings = screen.getByTestId("folder-menu-item-directory-settings");
-    expect(
-      screen.getByTestId("folder-menu-group-directory").contains(settings),
-      "Directory Settings lives in the DIRECTORY group",
-    ).toBe(true);
+    expect(screen.getByTestId("folder-menu-group-__first").contains(settings)).toBe(true);
     // No duplicate destination in OPEN.
     const openGroup = screen.getByTestId("folder-menu-group-open");
     expect(openGroup.contains(settings)).toBe(false);
@@ -207,7 +191,9 @@ describe("stub groups + ended paging (fix-connect-snapshot-frame-loss)", () => {
     expect(screen.queryByTestId("folder-openspec-refresh")).toBeNull();
   });
 
-  it("E36: an unpinned stub group renders and sorts last in recency mode", () => {
+  // An unpinned stub is hidden by default; a Folders filter reveals it.
+  // See change: fix-sidebar-folder-visibility.
+  it("E36: an unpinned stub group is hidden by default, and sorts last once a Folders filter reveals it", () => {
     renderList({
       sessions: [session], // live session under CWD
       endedTotalsMap: new Map([["/old", 3]]),
@@ -224,6 +210,7 @@ describe("stub groups + ended paging (fix-connect-snapshot-frame-loss)", () => {
     renderList({
       sessions: [],
       endedTotalsMap: new Map([["/old", 5]]),
+      pinnedDirectories: ["/old"],
       pagedCount: new Map(),
       onSessionsPage,
     });
@@ -232,6 +219,7 @@ describe("stub groups + ended paging (fix-connect-snapshot-frame-loss)", () => {
     expect(onSessionsPage).toHaveBeenCalledWith("/old", 0);
   });
 
+  // #X3 — on an unpinned folder revealed by a Folders filter.
   it("does not page when every ended session is already held", () => {
     const onSessionsPage = vi.fn();
     const ended = { ...session, id: "e1", status: "ended" as const, cwd: "/done" };
@@ -240,10 +228,12 @@ describe("stub groups + ended paging (fix-connect-snapshot-frame-loss)", () => {
       endedTotalsMap: new Map([["/done", 1]]),
       onSessionsPage,
     });
+    setSidebarSearch("folders", "/done");
     fireEvent.click(screen.getByTestId("folder-ended-toggle-/done"));
     expect(onSessionsPage).not.toHaveBeenCalled();
   });
 
+  // #X2 — on a stub revealed by a Folders filter.
   it("X6: a lost sessions_page reply is retried with the same offset after the 15 s in-flight timeout", () => {
     vi.useFakeTimers();
     try {
@@ -255,6 +245,7 @@ describe("stub groups + ended paging (fix-connect-snapshot-frame-loss)", () => {
         onSessionsPage,
         connected: true,
       });
+      setSidebarSearch("folders", "/old");
       fireEvent.click(screen.getByTestId("folder-ended-toggle-/old"));
       expect(onSessionsPage).toHaveBeenCalledTimes(1);
       expect(onSessionsPage).toHaveBeenCalledWith("/old", 0);

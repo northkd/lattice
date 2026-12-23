@@ -17,18 +17,19 @@
  */
 
 import type { loadConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
-import type { FlowInfo } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AbortLatch } from "../abort-latch.js";
 import type { AutoNamer, PersistedNamerState } from "../auto-session-namer.js";
 import type { BridgeContext } from "../bridge-context.js";
 import type { createPollingHolder } from "../bridge-polling.js";
+import type { BtwController } from "../btw-controller.js";
 import type { createCommandHandler } from "../command-handler.js";
 import type { ConnectionManager } from "../connection.js";
 import type { EmptyActionableGuard } from "../empty-actionable-guard.js";
 import type { resolveEndpoint } from "../endpoint-resolution.js";
 import type { createFollowupBuffer } from "../followup-buffer.js";
 import type { GitTracker } from "../git-tracker.js";
+import type { InboundLimits } from "../inbound-limits.js";
 import type { ReadFileOutcome } from "../markdown-image-inliner.js";
 import type { createMcpDashboardRegistrar } from "../mcp-token-delivery.js";
 import type { MessageUpdateCoalescer } from "../message-update-coalescer.js";
@@ -36,19 +37,20 @@ import type { createPathGate } from "../path-gate/index.js";
 import type { Suppression } from "../path-gate/suppression.js";
 import type { PluginForwardRegistry } from "../plugin-event-forward-registry.js";
 import type { createPluginRequestClient } from "../plugin-request-client.js";
-import type { VaultDelivery } from "../vault-delivery.js";
 import type { PrStatusScheduler } from "../pr-status.js";
 import type { PromptBus } from "../prompt-bus.js";
 import type { RetryTracker } from "../retry-tracker.js";
-import type { FanoutAdmissionGate } from "../subagent-fanout-admission.js";
-import type { SubagentFrameBuffer } from "../subagent-frame-buffer.js";
-import type { SubagentTickThrottle } from "../subagent-tick-throttle.js";
+import type { SteerBuffer } from "../steer-buffer.js";
+import type { ToolUpdateFilterRegistry } from "../tool-update-filter-registry.js";
 import type { createTransportDiagnostics } from "../transport-diagnostics.js";
 import type { UiModulesBridgeCtx } from "../ui-modules.js";
-import type { UsageDrain } from "../usage-drain.js";
+import type { CompactionFlushPoint, UsageDrain } from "../usage-drain.js";
+import type { VaultDelivery } from "../vault-delivery.js";
 
 export interface BridgeState {
   cleanup?: () => void;
+  /** Reason of the `session_shutdown` that released ownership (`reload|new|resume|fork`). */
+  shutdownReason?: string;
   sessionId?: string;
   ctx?: any;
   modelRegistry?: any;
@@ -61,6 +63,8 @@ export interface BridgeState {
   pi?: ExtensionAPI;
   /** All connection instances from any bridge incarnation (for cleanup) */
   connections?: ConnectionManager[];
+  /** Process-wide inbound limiter (see `BridgeInstance.inboundLimits`). */
+  inboundLimits?: InboundLimits;
   /** All interval timers from any bridge incarnation (for cleanup) */
   timers?: ReturnType<typeof setInterval>[];
   /**
@@ -72,6 +76,8 @@ export interface BridgeState {
   disposables?: Array<() => void>;
   /** True when the agent is currently in a turn (between agent_start and agent_end) */
   isAgentStreaming?: boolean;
+  /** True between `session_before_compact` and `session_compact[_failed]`. See change: fix-reload-during-run. */
+  isCompacting?: boolean;
   /**
    * The auto-namer's durable state set, carried across reload as VALUES. The
    * namer OBJECT is deliberately not carried: its closures would hold a stale
@@ -85,6 +91,13 @@ export interface BridgeState {
    * var is gone. See change: fix-spawn-token-env-leak.
    */
   dashboardSpawned?: boolean;
+  /**
+   * Last Claude subscription compat value relayed by the server, mirrored
+   * process-globally so a subagent child (whose `initBridge` returns early on
+   * re-entry) can answer the compat probe on its own `pi.events`.
+   * See change: seed-claude-compat-on-upgrade.
+   */
+  claudeSubscriptionCompat?: boolean;
   /**
    * Dashboard-attached OpenSpec change name persisted across reload so the
    * `before_agent_start` injector keeps the fragment after `npm run reload`
@@ -114,16 +127,27 @@ export interface BridgeInstance {
   sessionReady: boolean;
   usageDrain: UsageDrain;
   drainUsage: (ctx: any) => void;
+  /**
+   * Record the entry id of a real `session_compact` (before redaction) so the
+   * bridge does not re-announce it. See change: context-manager-blackhole-fork (B10).
+   */
+  noteCompactionAnnounced: (id: string) => void;
+  /**
+   * Flush unannounced `compaction` entries as synthesized `session_compact`
+   * events (`turn_start` also peeks past the usage cursor; `shutdown` clears the
+   * per-session state). Never throws. See change: context-manager-blackhole-fork (B10).
+   */
+  flushCompactions: (ctx: any, point: CompactionFlushPoint) => void;
   lastSessionFile: string | undefined;
   lastSessionDir: string | undefined;
   lastFirstMessage: string | undefined;
   cachedCwd: string | undefined;
   pendingDefaultModel: string | null;
   applyDefaultModel: () => string | null;
-  getFlowsList: () => FlowInfo[];
-  sendFlowsList: () => void;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   gitPollTimer: ReturnType<typeof setInterval> | null;
+  /** Provider change pump (D7). See change: package-registered-provider-loading. */
+  providerPump?: ReturnType<typeof import("../session-sync.js").createProviderChangePump>;
   polling: ReturnType<typeof createPollingHolder>;
   previousProcessPids: string;
   trackedPgids: Set<number>;
@@ -135,12 +159,16 @@ export interface BridgeInstance {
   prStatus: PrStatusScheduler;
   lastSessionName: string | undefined;
   autoNameSessions: boolean;
+  /** Claude subscription compat switch relayed by the server; default false. See change: retire-anthropic-messages-bridge. */
+  claudeSubscriptionCompat: boolean;
   autoNamer: AutoNamer | undefined;
   namerState: PersistedNamerState | undefined;
   cachedHasUI: boolean | undefined;
   cachedModelRegistry: any | undefined;
   cachedCtx: any | undefined;
   lastModel: string | undefined;
+  /** Window last sent beside `lastModel` (dedup state). See change: authoritative-context-window. */
+  lastContextWindow?: number;
   lastThinkingLevel: string | undefined;
   dashboardSpawned: boolean;
   activationCwd: string;
@@ -148,13 +176,14 @@ export interface BridgeInstance {
   retryTracker: RetryTracker;
   emptyActionableGuard: EmptyActionableGuard;
   abortLatch: AbortLatch;
-  subagentFrameBuffer: SubagentFrameBuffer;
   mcpRegistrar: ReturnType<typeof createMcpDashboardRegistrar>;
-  subagentTickThrottle: SubagentTickThrottle<unknown>;
   coalescer: MessageUpdateCoalescer<Record<string, unknown>>;
   assistantMessageGen: number;
   messageKeyOf: (gen: number, message: unknown) => string;
-  bridgeSteering: string[];
+  /** Bridge-held steers (cancellable until hand-off). See change: bridge-owned-cancellable-steer. */
+  bridgeSteer: SteerBuffer;
+  /** Emit `prompt_received { fresh:false, promptId }` for a steer handed to pi. */
+  ackSteerDelivered: (promptId: string | undefined) => void;
   bridgeFollowUp: ReturnType<typeof createFollowupBuffer>;
   emitQueueUpdate: () => void;
   sendCommandFeedback: (command: string, message: string) => void;
@@ -185,10 +214,20 @@ export interface BridgeInstance {
   uiModulesBridgeCtx: UiModulesBridgeCtx;
   pluginRequests: ReturnType<typeof createPluginRequestClient>;
   pathGate: ReturnType<typeof createPathGate>;
+  /** Reserve-path link (D9): answers the `mock-site:base-reservation` probe from the server's decision. */
+  previewPathLink: import("../preview-path-link.js").PreviewPathLink;
   /** Credential-vault env delivery (bridge half). See change: add-credential-vault. */
   vaultDelivery: VaultDelivery;
   connection: ConnectionManager;
+  /** Single `session_heartbeat` builder (settling + background work). See change: fix-reload-during-run. */
+  heartbeat?: import("../heartbeat.js").Heartbeat;
   commandHandler: ReturnType<typeof createCommandHandler>;
+  /**
+   * Process-wide inbound bounds (bash concurrency + per-connection prompt
+   * bucket); the single instance lives in `shared.inboundLimits` so `/reload`
+   * keeps the allowance. See change: harden-bridge-inbound-and-discovery (D17).
+   */
+  inboundLimits: InboundLimits;
   syncBc: () => BridgeContext;
   applyBc: (bc: BridgeContext) => void;
   /** `liveTailOpen`: keep in-flight tail calls open. See change: fix-replay-fabricates-orphan-end-for-live-calls. */
@@ -196,17 +235,18 @@ export interface BridgeInstance {
   sendModelUpdateIfChanged: () => void;
   sendSessionNameIfChanged: () => void;
   getAutoNamer: () => AutoNamer;
+  /** Side-thread (`/btw`) controller. See change: add-btw-side-thread. */
+  btw: BtwController;
   runAutoNameOnTurnEnd: () => void;
   sendCwdMissingIfChanged: (cwd: string) => void;
   sendPiVersionIfChanged: () => void;
-  fanoutAdmission: FanoutAdmissionGate;
-  sendEventForward: (channel: string, data: Record<string, unknown>) => void;
-  flushPendingSubagentFrames: () => void;
   /** Query the native subagents adapter now (session start / reconnect kick). */
   refreshNativeSubagents?: () => void;
   /** Re-sync thinking-translator status once bridge readiness/connection are established. */
   requestTranslationStatus?: (options?: { invalidate?: boolean }) => void;
   pluginForwardRegistry: PluginForwardRegistry;
+  /** Plugin-declared per-tool `tool_execution_update` filters. See change: move-subagents-to-plugin (D5). */
+  toolUpdateFilters: ToolUpdateFilterRegistry;
 }
 
 /**

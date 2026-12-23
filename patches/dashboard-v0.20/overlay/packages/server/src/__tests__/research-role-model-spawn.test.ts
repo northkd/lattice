@@ -5,7 +5,7 @@ import { buildHeadlessArgs, buildInteractivePiArgs } from "../spawn-process/proc
 
 it("passes the policy model as one Pi argument and preserves it in session provenance", () => {
   const result = resolveRoleModel("research-theory", loadResearchModelPolicy());
-  const model = "cliproxy/gpt-6.2-astra(xhigh)[1m]";
+  const model = "cliproxy/gpt-6.3-astra(xhigh)[1m]";
   expect(result).toEqual({ model, modelTier: "intelligence" });
   expect(buildHeadlessArgs({ model })).toEqual(["--mode", "rpc", "--model", model]);
   expect(buildInteractivePiArgs({ model })).toEqual(["--model", model]);

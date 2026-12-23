@@ -6,7 +6,10 @@
  */
 
 import { loadConfig, resolveDashboardPorts } from "@blackbelt-technology/pi-dashboard-shared/config.js";
+import { DASHBOARD_SESSION_READY_CHANNEL } from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/bridge-seams.js";
+import { formatHostPort } from "@blackbelt-technology/pi-dashboard-shared/host-port.js";
 import { discoverDashboard } from "@blackbelt-technology/pi-dashboard-shared/mdns-discovery.js";
+import { processPidNamespace } from "@blackbelt-technology/pi-dashboard-shared/pid-namespace.js";
 import { isDashboardRunning } from "@blackbelt-technology/pi-dashboard-shared/server-identity.js";
 import { Loader } from "@earendil-works/pi-tui";
 import { cleanupAttachmentsForSession, } from "../ask-user-attachments.js";
@@ -15,21 +18,24 @@ import { extractFirstMessage, filterHiddenCommands, getCurrentModelString, isHea
 import { hasExplicitModelArg, shouldApplyDefaultModel } from "../bridge-default-model-gate.js";
 import { drainDisposables } from "../bridge-polling.js";
 import { registerCanvasTool } from "../canvas-tool.js";
+import { buildUserMessageContent } from "../command-handler.js";
+import { contextWindowField } from "../context-window.js";
 import { DashboardDefaultAdapter } from "../dashboard-default-adapter.js";
 import { decideRetarget } from "../endpoint-resolution.js";
 import { mapEventToProtocol } from "../event-forwarder.js";
 import { bridgeExtensionIdentity } from "../extension-identity.js";
-import { registerFlowEventListeners } from "../flow-event-wiring.js";
+import { registerCommandsChangedListener } from "../flow-event-wiring.js";
 import { createGitPollState, runGitPollTick } from "../git-poll.js";
 import { flipHasUI } from "../hasui-flip.js";
-import { healthUrlForInstance, probeEndpointReachability, verifyInstanceIdentity } from "../instance-verification.js";
+import { healthUrlForInstance, verifyInstanceIdentity } from "../instance-verification.js";
 import { sendPiVersionIfChanged as _sendPiVersionIfChanged } from "../model-tracker.js";
 import { provisionOpenspecCli } from "../openspec-cli-shim.js";
 import { pollCost } from "../poll-cost.js";
 import { collectMetrics, startMetricsMonitor, stopMetricsMonitor } from "../process-metrics.js";
 import { createProcessScanScheduler } from "../process-scan-scheduler.js";
 import { scanChildProcessesAsync } from "../process-scanner.js";
-import { decideBridgeProjectTrust, readEventCwd } from "../project-trust.js";
+import { decideBridgeProjectTrust, type ProjectTrustDeps, readEventCwd } from "../project-trust.js";
+import { createHttpLiveQuery, isRemoteBridge } from "../project-trust-live.js";
 import { PromptBus } from "../prompt-bus.js";
 import { buildProviderCatalogue, reloadProviders, toModelInfo } from "../provider-register.js";
 import { gateRemoteRegistration, isRemoteEndpoint } from "../remote-registration-gate.js";
@@ -37,8 +43,10 @@ import { registerRoleModelTools } from "../role-model-tools.js";
 import { autoStartServer } from "../server-auto-start.js";
 import { launchServer } from "../server-launcher.js";
 import { loadServerPins, notePinEndpoint, serverPinsPath } from "../server-pin-store.js";
-import { branchFingerprint, handleSessionChange as _handleSessionChange, consumeSpawnToken, filterByEnabledModels, isLive } from "../session-sync.js";
+import { verifyDiscoveredCandidate } from "../server-proof-probe.js";
+import { handleSessionChange as _handleSessionChange, branchFingerprint, btwCapabilityField, consumeSpawnToken, createProviderChangePump, filterByEnabledModels, isLive } from "../session-sync.js";
 import { detectSessionSource } from "../source-detector.js";
+import type { SteeringMode } from "../steer-buffer.js";
 import { consumePendingReloadOnSessionStart, releaseBridgeOwnerOnShutdown, reloadCompletedFeedback } from "../terminal-reload.js";
 import { registerTodoWriteTool } from "../todo-write-tool.js";
 import { refreshUiModules, subscribeUiInvalidate } from "../ui-modules.js";
@@ -46,7 +54,6 @@ import { runUiSafely } from "../ui-stale-guard.js";
 import { sendShutdownUsageThenUnregister, type UsageDrain } from "../usage-drain.js";
 import { detectIsGitRepo } from "../vcs-info.js";
 import { buildVisibilityRegisterFields } from "../visibility-intent.js";
-import { formatHostPort } from "@blackbelt-technology/pi-dashboard-shared/host-port.js";
 import type { BridgeInstance } from "./instance.js";
 import { patchUiForPromptBus } from "./ui-prompt-patch.js";
 
@@ -90,15 +97,6 @@ function handleSessionChange(inst: BridgeInstance, ctx: any, usageSeed?: ReturnT
   // sessionId on its session_register. See change: inject-session-context-into-agent.
   inst.attachedChange = null;
   inst.shared.attachedChange = null;
-  // Drop retained subagent frames/snapshots on a real session switch — the
-  // new/fork/resumed session's subagents are unrelated to the outgoing one.
-  // See change: fix-subagent-live-detail-reliability.
-  inst.subagentFrameBuffer.reset();
-  // Same disposal point for the tick throttle: clear every armed trailing
-  // timer and drop every held frame, so nothing from the outgoing session
-  // can fire against the new one.
-  // See change: reduce-bridge-tick-bandwidth (D3).
-  inst.subagentTickThrottle.reset();
   // A session boundary invalidates the CONTENT itself (unlike a reconnect), so
   // drop any parked text snapshot and cancel its window rather than flushing
   // it into the new session. See change:
@@ -117,17 +115,18 @@ function handleSessionChange(inst: BridgeInstance, ctx: any, usageSeed?: ReturnT
   inst.autoNamer = undefined;
   inst.namerState = undefined;
   inst.shared.namerState = undefined;
-  // Bridge shadow queues reset on session change so the new session
-  // starts with empty chips. See change: add-followup-edit-and-steer-cancel.
-  if (inst.bridgeSteering.length > 0 || inst.bridgeFollowUp.length > 0) {
-    inst.bridgeSteering = [];
-    // Drops every entry AND its image bytes, releasing the byte budget.
+  // Bridge-owned queues reset on session change so the new session
+  // starts with empty chips. See change: add-followup-edit-and-steer-cancel,
+  // bridge-owned-cancellable-steer.
+  if (inst.bridgeSteer.length > 0 || inst.bridgeFollowUp.length > 0) {
+    // Both drop every entry AND its image bytes, releasing the byte budgets.
+    inst.bridgeSteer.clear();
     inst.bridgeFollowUp.reset();
     inst.emitQueueUpdate();
   }
   inst.renewGitTracker();
   const bc = inst.syncBc();
-  _handleSessionChange(bc, ctx, inst.getFlowsList, usageSeed);
+  _handleSessionChange(bc, ctx, usageSeed);
   inst.applyBc(bc);
   // A new session id needs its own `pi_version_update` (below-floor flag).
   // After applyBc, so syncBc() carries the NEW session id.
@@ -183,23 +182,49 @@ export function registerSessionInfoChanged(inst: BridgeInstance): void {
   } catch { /* older pi: no session_info_changed — poll fallback covers it */ }
 }
 
-/** `project_trust`: trust-gate decision for the dashboard-spawned project. */
-export function registerProjectTrust(inst: BridgeInstance): void {
+/**
+ * `project_trust`: trust-gate decision for the dashboard-spawned project.
+ *
+ * pi awaits this handler, so it may be asynchronous: on a snapshot miss the
+ * decision runs a live trust query bounded by `piTrustMirror.liveQueryTimeoutMs`
+ * (default 300 ms local / 1000 ms remote). The body has its own try/catch and
+ * every path resolves to `{ trusted: "undecided" }` or a per-run yes — it never
+ * relies on `safe()` or pi's runner to contain a failure. A bridge replaced while
+ * the query was pending (reload) answers undecided. See change: mirror-dashboard-trust-live-remote.
+ */
+export function registerProjectTrust(inst: BridgeInstance, overrides: Partial<ProjectTrustDeps> = {}): void {
   const pi = inst.pi;
   try {
-    pi.on("project_trust" as any, inst.safe((event: any, ctx: any) => {
+    pi.on("project_trust" as any, inst.safe(async (event: any, ctx: any) => {
       // Return the pi trust decision. A newer bridge taking over, or any
       // non-match, defers. `remember:false` = trust for THIS run only.
-      if (!inst.isActive()) return { trusted: "undecided" };
-      const decision = decideBridgeProjectTrust({
-        dashboardSpawned: inst.dashboardSpawned,
-        isHeadless: isHeadlessRpcSession(),
-        eventCwd: readEventCwd(event, ctx),
-        activationCwd: inst.activationCwd,
-      });
-      return decision.trusted === "yes"
-        ? { trusted: "yes", remember: false }
-        : { trusted: "undecided" };
+      try {
+        if (!inst.isActive()) return { trusted: "undecided" };
+        const decision = await decideBridgeProjectTrust(
+          {
+            dashboardSpawned: inst.dashboardSpawned,
+            isHeadless: isHeadlessRpcSession(),
+            eventCwd: readEventCwd(event, ctx),
+            activationCwd: inst.activationCwd,
+          },
+          {
+            isRemoteBridge: () => isRemoteBridge(inst.dashboardUrl),
+            liveQuery: createHttpLiveQuery({
+              endpoint: () => inst.dashboardUrl,
+              httpPort: () => inst.rendezvous?.httpPort,
+              env: process.env,
+            }),
+            ...overrides,
+          },
+        );
+        // The instance may have been replaced while the live query was pending.
+        if (!inst.isActive()) return { trusted: "undecided" };
+        return decision.trusted === "yes"
+          ? { trusted: "yes", remember: false }
+          : { trusted: "undecided" };
+      } catch {
+        return { trusted: "undecided" };
+      }
     }));
   } catch { /* older pi: no project_trust event — no-op */ }
 }
@@ -215,6 +240,9 @@ export function registerSessionStart(inst: BridgeInstance): void {
     if (!inst.isActive()) return;
     const newSessionId = ctx.sessionManager.getSessionId();
     inst.pathGate.onSessionStart();
+    // A new session has no settle window or compaction in flight. See change: fix-reload-during-run.
+    inst.heartbeat?.setSettling(false);
+    inst.shared.isCompacting = false;
     // Credential vault: resolve the project from THIS session's own cwd (never the
     // launch directory) on every start reason; an unreadable cwd withdraws all.
     // See change: add-credential-vault (D2, D3).
@@ -254,12 +282,23 @@ export function registerSessionStart(inst: BridgeInstance): void {
       // legitimate turn aborted by the agent_start/message_start latch hooks.
       // See change: unify-error-retry-lifecycle.
       inst.abortLatch.clear(inst.sessionId);
+      // The outgoing session's side thread must not be reported by the switch register.
+      inst.btw?.reset();
       handleSessionChange(inst, ctx, usageSeed);
     }
 
     inst.cachedHasUI = ctx.hasUI;
     inst.cachedCtx = ctx;
     inst.sessionId = newSessionId;
+    // Side thread: rebuild from ALL session entries BEFORE any register goes out
+    // (the `btw` capability is reported only after this). A session switch
+    // drops the outgoing thread first. See change: add-btw-side-thread (D3).
+    inst.btw?.reset();
+    try {
+      inst.btw?.hydrate();
+    } catch (err) {
+      console.error("[dashboard] btw hydrate failed:", err);
+    }
 
     // Provision the openspec CLI: drop a shim on process.env.PATH so the
     // generated openspec-* skills' bare `openspec` resolves in-session. Runs on
@@ -312,10 +351,11 @@ export function registerSessionStart(inst: BridgeInstance): void {
     registerCanvasTool(pi);
     registerTodoWriteTool(pi);
 
-    // Register the agent-facing role/model tools (list_models, list_roles,
-    // update_roles). list_models reads the in-process session registry via a
-    // live getter so its refs match the human Model Selector exactly.
-    // See change: add-agent-role-model-tools.
+    // Register the agent-facing `list_models` tool. It reads the in-process
+    // session registry via a live getter so its refs match the human Model
+    // Selector exactly. `list_roles` / `update_roles` come only from the roles
+    // plugin bridge entry. See change: add-agent-role-model-tools,
+    // extract-roles-from-core (P7).
     registerRoleModelTools(pi, {
       getRegistry: () => inst.cachedModelRegistry,
       // Live scope read at call time from the latest captured ctx (dynamic via
@@ -450,6 +490,7 @@ export function registerSessionStart(inst: BridgeInstance): void {
         const verdict = await gateRemoteRegistration({
           endpoint: inst.dashboardUrl,
           store: loadServerPins(pinsFile),
+          env: process.env,
         });
         // Task 10.3: the cause is distinguishable in the log, not folded into
         // a generic connection failure.
@@ -535,7 +576,11 @@ export function registerSessionStart(inst: BridgeInstance): void {
     inst.lastSessionName = pi.getSessionName() ?? "";
     const initialModel = getCurrentModelString(inst.syncBc());
     const initialThinkingLevel = (pi as any).getThinkingLevel?.() ?? undefined;
+    // The model's real window beside the model (the incoming ctx is cached above).
+    // See change: authoritative-context-window.
+    const initialWindowField = contextWindowField(ctx, initialModel);
     inst.lastModel = initialModel;
+    inst.lastContextWindow = initialWindowField.contextWindow;
     inst.lastThinkingLevel = initialThinkingLevel;
 
     // Include eventCount (+ leaf id, liveTailOpen) so server can skip event wipe
@@ -562,6 +607,7 @@ export function registerSessionStart(inst: BridgeInstance): void {
       name: inst.lastSessionName || undefined,
       source: detectSessionSource(inst.cachedHasUI, sessionFile),
       model: initialModel,
+      ...initialWindowField,
       thinkingLevel: initialThinkingLevel,
       sessionFile,
       sessionDir,
@@ -578,6 +624,10 @@ export function registerSessionStart(inst: BridgeInstance): void {
       // fresh session, did not.
       // See change: fix-tmux-session-shutdown-leak (D6).
       pid: process.pid,
+      // Which pid namespace `pid` lives in. See change: scope-pids-to-namespace.
+      pidNamespace: processPidNamespace(),
+      // See change: prove-vault-bridge-tls (D7).
+      ...(inst.connection.certValidation ? { certValidation: "enforced" as const } : {}),
       // The spawn correlation token, echoed back so the server can match THIS
       // register to the spawn that produced it. This is a fresh session's FIRST
       // register, and it omitted the token entirely: tier-1 correlation never
@@ -596,6 +646,8 @@ export function registerSessionStart(inst: BridgeInstance): void {
       // Applied server-side only for an id it has no record of.
       // See change: count-non-message-usage.
       ...(usageSeed ? { usageSeed } : {}),
+      // `btw: 1` only once the thread was rebuilt above; omitted when team-confined.
+      ...btwCapabilityField(inst.syncBc()),
     });
 
     // The register above just went out (live socket, or buffered for the
@@ -606,6 +658,13 @@ export function registerSessionStart(inst: BridgeInstance): void {
 
     // Allow event forwarding now that session_register is buffered
     inst.sessionReady = true;
+    // Re-announce the bridge's queues (empty included) on every register so
+    // the server cache never shows a previous bridge's held steers.
+    // See change: bridge-owned-cancellable-steer (D7).
+    inst.emitQueueUpdate();
+    // Immediate heartbeat right behind the register so the server has settling/backgroundWork
+    // truth at once. See change: fix-reload-during-run.
+    inst.heartbeat?.sendNow();
     // Emit initial thinking-translator status now that sessionReady + sessionId are settled
     // (thinking-translator may load before the dashboard extension and have dropped session_start).
     inst.requestTranslationStatus?.({ invalidate: true });
@@ -621,15 +680,15 @@ export function registerSessionStart(inst: BridgeInstance): void {
     inst.connection.send({
       type: "plugin_pi_message",
       sessionId: inst.sessionId,
-      pluginId: "mcp-server",
+      pluginId: "dashboard-bridge",
       messageType: "mcp/mint-token",
       payload: {},
     });
 
-    // Flush any subagent frames buffered during the not-ready window (D1) so a
-    // reconnect/discovery/reload gap self-heals instead of leaving a running
-    // subagent's detail empty. See change: fix-subagent-live-detail-reliability.
-    inst.flushPendingSubagentFrames();
+    // Flush plugin latest/stream messages retained during the not-ready window
+    // so a reconnect/discovery/reload gap self-heals. See change:
+    // add-plugin-bridge-contributions, move-subagents-to-plugin.
+    inst.pluginForwardRegistry.flush();
 
     // Replay full session history so the dashboard has all messages. A turn
     // still running across a `/reload` keeps its in-flight calls open instead
@@ -637,6 +696,8 @@ export function registerSessionStart(inst: BridgeInstance): void {
     // fix-replay-fabricates-orphan-end-for-live-calls (D3).
     inst.replaySessionEntries({ liveTailOpen });
     inst.connection.send({ type: "replay_complete", sessionId: inst.sessionId });
+    // Authoritative side-thread state (after the replay's thread/staleness snapshot).
+    inst.btw?.sendState(true);
     // First load / session resume: query the native adapter AFTER the replay
     // window closes. The server drops forwarded events inside that window, and
     // the observer intentionally has no idle poll to recover — this kick is the
@@ -660,9 +721,6 @@ export function registerSessionStart(inst: BridgeInstance): void {
       sessionId: inst.sessionId,
       commands,
     });
-
-    // Send initial flows list
-    inst.sendFlowsList();
 
     // Send available models
     inst.cachedModelRegistry = (ctx as any).modelRegistry;
@@ -703,20 +761,11 @@ export function registerSessionStart(inst: BridgeInstance): void {
       inst.pendingDefaultModel = inst.applyDefaultModel();
     }
 
-    // Send initial roles
+    // Tell plugin bridge entries the session is ready so each can push its own
+    // initial state (e.g. through `dashboard:plugin-message`). The bridge names
+    // no plugin. See change: decouple-roles-plugin-bridge-wiring.
     if (pi.events) {
-      const rolesData: any = {};
-      pi.events.emit("roles:get-all", rolesData);
-      if (rolesData.roles) {
-        inst.connection.send({
-          type: "roles_list",
-          sessionId: inst.sessionId,
-          roles: rolesData.roles ?? {},
-          presets: rolesData.presets ?? [],
-          activePreset: rolesData.activePreset ?? null,
-          builtinRoleNames: rolesData.builtinRoleNames ?? [],
-        });
-      }
+      pi.events.emit(DASHBOARD_SESSION_READY_CHANNEL, { sessionId: inst.sessionId });
     }
 
     // Discover or auto-start server (non-blocking — connection will reconnect)
@@ -843,7 +892,11 @@ export function registerSessionStart(inst: BridgeInstance): void {
         inst.connection
           .retargetTo(candidateUrl, {
             trigger,
-            verify: () => probeEndpointReachability({ healthUrl }),
+            // Reachable AND — when this bridge holds the local token — able to
+            // return a valid server counter-proof: a healthy answer is not an
+            // identity. A refusal keeps the established connection and is logged
+            // with its named cause. See change: harden-bridge-inbound-and-discovery (D19).
+            verify: () => verifyDiscoveredCandidate({ healthUrl, candidateUrl }),
           })
           .then((accepted) => {
             console.log(`[dashboard] re-target ${inst.dashboardUrl} -> ${candidateUrl}: ${accepted ? "accepted" : "refused by migration gate"}`);
@@ -868,28 +921,14 @@ export function registerSessionStart(inst: BridgeInstance): void {
     inst.heartbeatTimer = setInterval(() => {
       if (!inst.isActive()) return;
       inst.vaultDelivery.tick();
-      inst.connection.send({
-        type: "session_heartbeat",
-        sessionId: inst.sessionId,
-        // Liveness truth for the server's status reconcile: `streaming` is
-        // otherwise a one-way latch and a single dropped `agent_end` sticks
-        // the card on `Thinking…` forever.
-        // `=== true` because the flag is optional and is `undefined` before
-        // the first turn: sent raw it would serialize away and read as "old
-        // bridge, no liveness truth" instead of "idle".
-        // See change: fix-stuck-streaming-status-latch.
-        agentRunning: inst.shared.isAgentStreaming === true,
-        // Fold the bridge→server ring-buffer eviction count into the heartbeat
-        // so it reaches `/api/health`. See change:
-        // fix-stuck-tool-card-on-dropped-event.
+      // One builder for every heartbeat: agentRunning (liveness truth, see change:
+      // fix-stuck-streaming-status-latch), settling, backgroundWork, sampledAt.
+      // See change: fix-reload-during-run.
+      inst.connection.send(inst.heartbeat!.build({
         metrics: {
           ...collectMetrics(),
           droppedBufferedFrames: inst.connection.getDroppedBufferedCount(),
           refusedInboundFrames: inst.connection.getDroppedInboundCount(),
-          // Subagent-tick throttle counters ride the same transport, so the
-          // throttle's two information-loss modes are observable in production
-          // instead of only at L1. See change: reduce-bridge-tick-bandwidth (D6).
-          ...inst.subagentTickThrottle.stats,
           // Plugin event-forward registry counters. See change:
           // add-plugin-bridge-contributions.
           pluginForwardDeclared: inst.pluginForwardRegistry.stats.declared,
@@ -899,11 +938,10 @@ export function registerSessionStart(inst: BridgeInstance): void {
           pluginForwardRetained: inst.pluginForwardRegistry.stats.buffer.retained,
           pluginForwardDropped:
             inst.pluginForwardRegistry.stats.buffer.dropped + inst.pluginForwardRegistry.stats.buffer.keyRejected,
-          // Subagent fan-out admission counters ride the same transport, so a
-          // narrowed fan-out is observable instead of looking like a model that
-          // chose not to parallelize. See change:
-          // bound-subagent-fanout-under-host-pressure (D7).
-          ...inst.fanoutAdmission.counters,
+          // Plugin tool-update filter counters (D5). See change: move-subagents-to-plugin.
+          toolUpdateFilterDeclared: inst.toolUpdateFilters.stats.declared,
+          toolUpdateFilterRefused: inst.toolUpdateFilters.stats.refused,
+          toolUpdateFilterApplied: inst.toolUpdateFilters.stats.applied,
           // Agent path gate counters (in-root decisions are counted, not logged).
           pathGateInRoot: inst.pathGate.counters.inRoot,
           pathGateAsked: inst.pathGate.counters.asked,
@@ -913,7 +951,7 @@ export function registerSessionStart(inst: BridgeInstance): void {
           // See change: optimize-polling-hot-paths.
           ...pollCost,
         },
-      });
+      }));
     }, HEARTBEAT_INTERVAL);
     inst.shared.timers!.push(inst.heartbeatTimer);
 
@@ -952,8 +990,8 @@ export function registerSessionStart(inst: BridgeInstance): void {
     inst.polling.replaceProcessScan(scheduler);
     scheduler.start();
 
-    // Register flow event listeners (pi-flows emits these via pi.events)
-    registerFlowEventListeners(inst.syncBc(), () => inst.sessionReady, inst.getFlowsList);
+    // Generic commands-list resend seam (plugins emit dashboard:commands-changed).
+    registerCommandsChangedListener(inst.syncBc(), () => inst.sessionReady);
 
     // Extension UI System (Phase 1): subscribe to invalidate once per
     // session, then run the discovery probe. The probe is synchronous
@@ -961,10 +999,72 @@ export function registerSessionStart(inst: BridgeInstance): void {
     // See change: add-extension-ui-modal.
     subscribeUiInvalidate(inst.uiModulesBridgeCtx);
     refreshUiModules(inst.uiModulesBridgeCtx);
+
+    // Provider change pump: baseline what the register just sent, then push
+    // providers_list + models_list only on change (agent_end / 30 s idle).
+    // See change: package-registered-provider-loading (D7).
+    inst.providerPump?.stop();
+    inst.providerPump = createProviderChangePump(() => inst.syncBc());
+    inst.providerPump.baseline();
+    inst.providerPump.start();
   }));
 }
 
-/** `turn_end`: stop-after-turn latch, auto-name, usage drain. */
+/**
+ * Hand held steers to pi inside the awaited `turn_end` handler — pi awaits
+ * extension `turn_end` handlers BEFORE it polls its steering queue on a
+ * completed turn (`pi-agent-core` agent-loop), so this is the single race-free
+ * hand-off point. Aborted / errored turns never drain in pi; held steers then
+ * wait for the settle drain.
+ *
+ * Remove-first (design D2): the entries leave the buffer and `queue_update`
+ * goes out in ONE synchronous step, BEFORE any send, so a cancel processed
+ * during the yields below finds nothing ("already sent or cancelled"). One
+ * macrotask yield after each send lets pi's async `prompt()` chain (input
+ * handlers → `_queueSteer`) enqueue before the next send / before pi drains.
+ * See change: bridge-owned-cancellable-steer (D1, D2, D3).
+ */
+/** The slice of pi 1.5's ExtensionAPI the hand-off uses (`getSettings`, two-arg `sendUserMessage`). */
+interface SteerHandOffApi {
+  getSettings?: () => { steeringMode?: string } | undefined;
+  sendUserMessage: (content: ReturnType<typeof buildUserMessageContent>, options: { deliverAs: "steer" }) => unknown;
+}
+
+export async function handOffHeldSteers(inst: BridgeInstance, outcome: unknown): Promise<void> {
+  if (outcome !== "completed" || inst.bridgeSteer.length === 0) return;
+  const api = inst.pi as unknown as SteerHandOffApi;
+  // A session switch during the yields below must not deliver the rest into
+  // the new session (the reset clears only the buffer, not `taken`).
+  const originSessionId = inst.sessionId;
+  let mode: SteeringMode = "one-at-a-time";
+  try {
+    if (api.getSettings?.()?.steeringMode === "all") mode = "all";
+  } catch { /* settings probe failure → pi's default */ }
+  const taken = inst.bridgeSteer.take(mode);
+  inst.emitQueueUpdate();
+  for (const [index, entry] of taken.entries()) {
+    if (inst.sessionId !== originSessionId) {
+      console.warn(`[dashboard] steer hand-off: session changed mid-hand-off — ${taken.length - index} steer(s) dropped`);
+      break;
+    }
+    try {
+      const result = api.sendUserMessage(
+        buildUserMessageContent(entry.text, entry.images),
+        { deliverAs: "steer" },
+      );
+      // pi's wrapper already swallows async failures; guard a raw promise too.
+      if (result instanceof Promise) result.catch(() => {});
+      // Ack only a steer pi accepted (same as the settle drain).
+      inst.ackSteerDelivered(entry.promptId);
+    } catch (err) {
+      // INTENTIONAL: no re-push (double delivery is worse than a drop), no ack.
+      console.warn("[dashboard] steer hand-off: pi.sendUserMessage threw — entry lost:", err);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+/** `turn_end`: stop-after-turn latch, auto-name, usage drain, steer hand-off. */
 export function registerTurnEnd(inst: BridgeInstance): void {
   const pi = inst.pi;
   pi.on("turn_end", inst.safe(async (event: any, ctx: any) => {
@@ -988,6 +1088,8 @@ export function registerTurnEnd(inst: BridgeInstance): void {
       }
     }
 
+    // Last: every other turn_end duty has run even if the hand-off yields.
+    await handOffHeldSteers(inst, event?.outcome);
   }));
 }
 
@@ -1002,7 +1104,11 @@ export function registerSessionShutdown(inst: BridgeInstance): void {
     // Remove this session's pi-dashboard MCP registration (a reloaded
     // instance re-registers on its own mint). See change: migrate-mcp-to-pi-builtin (D1).
     inst.mcpRegistrar.onSessionShutdown();
+    // Stop any in-flight side-thread call without persisting into a dying session.
+    inst.btw?.reset();
     inst.shared.isAgentStreaming = false;
+    inst.shared.isCompacting = false;
+    inst.heartbeat?.setSettling(false);
     stopMetricsMonitor();
     if (inst.heartbeatTimer) {
       clearInterval(inst.heartbeatTimer);
@@ -1012,23 +1118,24 @@ export function registerSessionShutdown(inst: BridgeInstance): void {
       clearInterval(inst.gitPollTimer);
       inst.gitPollTimer = null;
     }
+    inst.providerPump?.stop();
     drainDisposables(inst.shared);
     // Flush undrained entry usage BEFORE session_unregister (which ends the
     // session server-side), on every shutdown reason: quit, reload and
     // session replacement (new/resume/fork). See change: count-non-message-usage.
     sendShutdownUsageThenUnregister(
-      () => inst.drainUsage(ctx),
+      () => {
+        inst.drainUsage(ctx);
+        // Announce a compaction persisted on the last turn, then clear the
+        // per-session state. See change: context-manager-blackhole-fork (B10).
+        inst.flushCompactions(ctx, "shutdown");
+      },
       () => inst.connection.send({
         type: "session_unregister",
         sessionId: inst.sessionId,
       }),
     );
 
-    // Drop retained subagent frames/snapshots on shutdown.
-    // See change: fix-subagent-live-detail-reliability.
-    inst.subagentFrameBuffer.reset();
-    // See change: reduce-bridge-tick-bandwidth (D3).
-    inst.subagentTickThrottle.reset();
     // A shutdown is a session boundary: discard parked text, cancel the window.
     // See change: coalesce-bridge-message-update-snapshots (D8).
     inst.coalescer.clear();

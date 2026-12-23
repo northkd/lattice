@@ -19,17 +19,22 @@
  * narration.
  *
  * Default open state: `expanded = override ?? ((toolGroupDefaultCollapsed ||
- * isMobile) ? false : isRunning)`. The pref only changes the body's default
- * open state; the live header + animation key off `isRunning`, not `expanded`.
- * On mobile viewports a running group never auto-expands (caps DOM growth in
- * the non-virtualized streaming tail); a tap still opens it.
+ * isMobile) ? false : isRunning && visibleMembers.length <= MAX)` (MAX =
+ * `RUNNING_AUTO_OPEN_MAX_MEMBERS`). The pref only
+ * changes the body's default open state; the live header + animation key off
+ * `isRunning`, not `expanded`. On mobile viewports a running group never
+ * auto-expands (caps DOM growth in the non-virtualized streaming tail); a tap
+ * still opens it. See change: harden-ios-safari-memory-and-ws-diagnostics.
+ * A running group above `RUNNING_AUTO_OPEN_MAX_MEMBERS` visible members (the
+ * running one included) stays collapsed too, so a new tool call never mounts a
+ * large burst in full (#1100). See change: fix-chat-transcript-layout (D1).
  * Errors and ask_user rows remain mounted and visible when the ordinary
  * records fold; expanding the group never duplicates these attention rows.
- * See change: harden-ios-safari-memory-and-ws-diagnostics.
  *
  * See change: enhance-tool-call-grouping (was: group-tool-call-bursts).
  */
 
+import { useSlotClaimsVersion, useSlotRegistryOrNull } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { toolCallPrefKey } from "@blackbelt-technology/pi-dashboard-shared/display-prefs.js";
 import { mdiAlertCircleOutline, mdiCheck, mdiChevronDown, mdiChevronRight, mdiConsoleLine, mdiLoading, mdiMinusCircleOutline } from "@mdi/js";
 import { Icon } from "@mdi/react";
@@ -41,7 +46,7 @@ import { CHAT_CUE_CLASS, CHAT_ENTER_CLASS, useCompletionCue, useGroupEntering } 
 import type { ChatMessage } from "../../lib/chat/event-reducer.js";
 import type { ToolBurstGroup as ToolBurstGroupData } from "../../lib/chat/group-tool-bursts.js";
 import type { ChatItem, ToolCallGroup } from "../../lib/chat/group-tool-calls.js";
-import { getSummary, getToolIcon } from "../../lib/chat/tool-summary.js";
+import { getClaimDisplayCategory, getSummary, getToolIcon, isToolCallKindVisible, type ToolClaimSource } from "../../lib/chat/tool-summary.js";
 import { t as i18nT } from "../../lib/i18n/i18n.js";
 import { MarkdownContent } from "../preview/MarkdownContent.js";
 import type { ToolContext } from "../tool-renderers/index.js";
@@ -60,6 +65,9 @@ interface Props {
   onAbort?: () => void;
   onForceKill?: () => void;
 }
+
+/** Largest running burst (visible members, running one included) that auto-expands. */
+const RUNNING_AUTO_OPEN_MAX_MEMBERS = 8;
 
 function isGroup(item: ChatItem): item is ToolCallGroup {
   return (item as ToolCallGroup).type === "group";
@@ -82,13 +90,13 @@ function formatDuration(ms: number): string {
 }
 
 /** Per-tool-kind icon + count breakdown, insertion-ordered by first appearance. */
-function breakdown(members: ChatMessage[]): { name: string; icon: string; count: number }[] {
+function breakdown(members: ChatMessage[], registry: ToolClaimSource | null): { name: string; icon: string; count: number }[] {
   const counts = new Map<string, number>();
   for (const m of members) {
     const name = m.toolName ?? "unknown";
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
-  return [...counts.entries()].map(([name, count]) => ({ name, icon: getToolIcon(name), count }));
+  return [...counts.entries()].map(([name, count]) => ({ name, icon: getToolIcon(name, registry), count }));
 }
 
 /** Wall-clock span when timestamps exist, else sum of member durations. */
@@ -172,12 +180,14 @@ function GroupFrame({
 export function ToolBurstGroup({ burst, toolContext, onAbort, onForceKill }: Props) {
   const prefs = useDisplayPrefs();
   const isMobile = useMobile();
+  useSlotClaimsVersion();
+  const registry = useSlotRegistryOrNull();
 
   // Gate members by tool-kind toggle (mirrors CollapsedToolGroup). `ask_user`
   // is never gated (toolCallPrefKey → null). Count/render reflect VISIBLE only.
   const isVisible = (name: string | undefined) => {
-    const key = toolCallPrefKey(name ?? "");
-    return key === null || prefs.toolCalls[key];
+    const key = toolCallPrefKey(name ?? "", getClaimDisplayCategory(name ?? "", registry));
+    return key === null || isToolCallKindVisible(prefs.toolCalls, key, registry);
   };
   const visibleMembers = underlyingCalls(burst.items).filter((m) => isAttentionTool(m) || isVisible(m.toolName));
   const hasAttention = visibleMembers.some(isAttentionTool);
@@ -190,12 +200,16 @@ export function ToolBurstGroup({ burst, toolContext, onAbort, onForceKill }: Pro
   const entering = useGroupEntering(memberIds);
   const [initialMemberIds] = useState<ReadonlySet<string> | null>(() => (entering ? new Set(memberIds) : null));
 
+
   const [override, setOverride] = useState<boolean | null>(null); // null = follow auto
   const isRunning = visibleMembers.some((m) => m.toolStatus === "running");
   // Pref only changes the body's default open state; the live header keys off
   // isRunning, not expanded. Manual override always wins. Mobile never
-  // auto-expands a running group.
-  const autoOpen = prefs.toolGroupDefaultCollapsed || isMobile ? false : isRunning;
+  // auto-expands a running group, and neither does a large one (#1100).
+  const autoOpen =
+    prefs.toolGroupDefaultCollapsed || isMobile
+      ? false
+      : isRunning && visibleMembers.length <= RUNNING_AUTO_OPEN_MAX_MEMBERS;
   const expanded = override ?? autoOpen;
   // One stop state per burst, shared by header + running rows. Called before
   // the vanish early-return (rules of hooks). See change: fix-chat-burst-tool-stop.
@@ -258,7 +272,7 @@ export function ToolBurstGroup({ burst, toolContext, onAbort, onForceKill }: Pro
   ).length;
   const failedCount = visibleMembers.filter((m) => m.toolStatus === "error").length;
   const runningMember = visibleMembers.find((m) => m.toolStatus === "running");
-  const liveCommand = runningMember ? getSummary(runningMember.toolName ?? "unknown", runningMember.args) : "";
+  const liveCommand = runningMember ? getSummary(runningMember.toolName ?? "unknown", runningMember.args, registry) : "";
   const durationMs = totalDuration(visibleMembers);
   const single = total === 1;
   const soleMember = visibleMembers[0];
@@ -285,7 +299,7 @@ export function ToolBurstGroup({ burst, toolContext, onAbort, onForceKill }: Pro
               : hasElided
               ? mdiMinusCircleOutline
               : single
-                ? getToolIcon(soleMember.toolName ?? "unknown")
+                ? getToolIcon(soleMember.toolName ?? "unknown", registry)
                 : mdiCheck
         }
         size={0.55}
@@ -318,6 +332,7 @@ export function ToolBurstGroup({ burst, toolContext, onAbort, onForceKill }: Pro
     durationMs,
     soleMember,
     members: visibleMembers,
+    registry,
   });
   const motionClass = isRunning ? "tool-group-shimmer" : "";
 
@@ -451,6 +466,7 @@ function headerSlots(p: {
   durationMs: number;
   soleMember: ChatMessage;
   members: ChatMessage[];
+  registry: ToolClaimSource | null;
 }): { title: ReactNode; meta: ReactNode } {
   if (p.isRunning) {
     return {
@@ -477,7 +493,7 @@ function headerSlots(p: {
     return {
       title: (
         <span className="truncate text-[var(--text-secondary)]" data-testid="tool-burst-summary">
-          {getSummary(p.soleMember.toolName ?? "unknown", p.soleMember.args)}
+          {getSummary(p.soleMember.toolName ?? "unknown", p.soleMember.args, p.registry)}
         </span>
       ),
       meta: (
@@ -495,7 +511,7 @@ function headerSlots(p: {
         className="ml-1.5 flex items-center gap-2 flex-wrap min-w-0 text-[var(--text-muted)]"
         data-testid="tool-burst-breakdown"
       >
-        {breakdown(p.members).map((b) => (
+        {breakdown(p.members, p.registry).map((b) => (
           <span key={b.name} className="inline-flex items-center gap-0.5" title={b.name}>
             <Icon path={b.icon} size={0.5} />
             <span className="tabular-nums text-[var(--text-tertiary)]">{b.count}</span>

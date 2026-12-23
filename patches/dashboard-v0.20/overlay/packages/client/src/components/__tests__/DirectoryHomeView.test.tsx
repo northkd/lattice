@@ -11,7 +11,10 @@ import type React from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
+import { _setAcpAgentsForTests } from "../../hooks/useAcpAgents.js";
+import { yoloStatus } from "../../lib/access-grants/yolo-status.js";
 import { folderPaneId } from "../../lib/layout/folder-pane-id.js";
+import { scopedSession } from "../access-grant/__tests__/yolo-test-server.js";
 import { DirectoryHomeView } from "../folder/DirectoryHomeView.js";
 import { FolderSplitProvider } from "../folder/FolderSplitProvider.js";
 
@@ -102,6 +105,48 @@ describe("spawn-mode adapter", () => {
   });
 });
 
+// See change: fix-input-state-consistency (#1136) — spawn takes text only.
+describe("image-only send is not offered on the directory home", () => {
+  async function pasteImage() {
+    let pendingOnload: (() => void) | null = null;
+    vi.stubGlobal(
+      "FileReader",
+      class {
+        result = "data:image/png;base64,iVBORw0KGgo=";
+        onload: (() => void) | null = null;
+        readAsDataURL() {
+          pendingOnload = () => this.onload?.();
+        }
+      },
+    );
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "test.png", { type: "image/png" });
+    fireEvent.paste(screen.getByRole("textbox"), {
+      clipboardData: { items: [{ type: "image/png", getAsFile: () => file, kind: "file" }] },
+    });
+    await act(async () => {
+      pendingOnload?.();
+    });
+  }
+
+  it("S8: only a pasted image never spawns (button disabled, Enter and click are no-ops)", async () => {
+    const { onSpawnSession, container } = renderView();
+    await pasteImage();
+    expect(container.querySelector("img.h-16")).not.toBeNull();
+    expect((screen.getByTestId("send-button") as HTMLButtonElement).disabled).toBe(true);
+    send();
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(onSpawnSession).not.toHaveBeenCalled();
+  });
+
+  it("S9: text still spawns with initialPrompt", () => {
+    const { onSpawnSession } = renderView({ cwd: "/a" });
+    typePrompt("hi");
+    send();
+    expect(onSpawnSession).toHaveBeenCalledTimes(1);
+    expect(onSpawnSession.mock.calls[0]?.[2]).toMatchObject({ initialPrompt: "hi" });
+  });
+});
+
 describe("E18: model / thinking defaults", () => {
   it("(a) default model + thinking: sent explicitly, both chips tagged default", () => {
     const { onSpawnSession } = renderView({ defaultModel: "anthropic/claude-opus-5-5", defaultThinkingLevel: "medium" });
@@ -122,6 +167,16 @@ describe("E18: model / thinking defaults", () => {
     send();
     const opts = onSpawnSession.mock.calls[0]?.[2];
     expect(opts).toEqual({ initialPrompt: "hi", model: "anthropic/claude-opus-5-5" });
+    expect(opts).not.toHaveProperty("thinkingLevel");
+  });
+
+  // See change: default-model-follows-role (test-plan #E11).
+  it("E11 role default with no thinking default: @role sent, no thinkingLevel key", () => {
+    const { onSpawnSession } = renderView({ defaultModel: "@planning", defaultThinkingLevel: "" });
+    typePrompt("hi");
+    send();
+    const opts = onSpawnSession.mock.calls[0]?.[2];
+    expect(opts).toEqual({ initialPrompt: "hi", model: "@planning" });
     expect(opts).not.toHaveProperty("thinkingLevel");
   });
 
@@ -491,5 +546,39 @@ describe("folder split host (F17)", () => {
     expect(screen.getByTestId("split-chat-pane").classList.contains("hidden")).toBe(true);
     expect(screen.getByTestId("split-editor-pane").classList.contains("hidden")).toBe(false);
     act(() => {});
+  });
+});
+
+describe("composer dock footer (F15)", () => {
+  afterEach(() => {
+    yoloStatus.publish({ available: true, durationsMinutes: [15], session: null });
+  });
+
+  it("YOLO active for the folder: a dock with only the footer sits directly above the composer card", () => {
+    yoloStatus.publish({ available: true, durationsMinutes: [15], session: scopedSession(Date.now(), "/a") });
+    renderView({ cwd: "/a" });
+    const dock = screen.getByTestId("composer-dock");
+    expect(dock.getAttribute("data-footer-only")).toBe("true");
+    expect(dock.querySelector('[data-testid="composer-dock-scroll"]')).toBeNull();
+    expect(dock.querySelector('[data-testid="yolo-composer-strip"]')).not.toBeNull();
+    expect(dock.nextElementSibling).toBe(screen.getByTestId("composer-root"));
+  });
+
+  it("no YOLO for the folder: no dock renders", () => {
+    renderView({ cwd: "/a" });
+    expect(screen.queryByTestId("composer-dock")).toBeNull();
+  });
+});
+
+// test-plan #E45 — see change: add-spawn-model-choice.
+describe("E45: an ACP agent drops the composer model", () => {
+  afterEach(() => _setAcpAgentsForTests(null));
+  it("sends agent and no model / thinkingLevel", () => {
+    _setAcpAgentsForTests([{ id: "qmt", name: "querymt" }]);
+    const { onSpawnSession } = renderView({ defaultModel: "anthropic/claude-opus-5-5", defaultThinkingLevel: "medium" });
+    fireEvent.change(screen.getByTestId("agent-select"), { target: { value: "qmt" } });
+    typePrompt("hi");
+    send();
+    expect(onSpawnSession).toHaveBeenCalledWith("/a", undefined, { initialPrompt: "hi", agent: "qmt" });
   });
 });

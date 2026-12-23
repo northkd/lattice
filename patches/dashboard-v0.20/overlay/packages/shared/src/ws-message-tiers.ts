@@ -11,8 +11,10 @@
  *  - `operate` — process kill, terminals, trust grants, real-browser input,
  *    role/plugin configuration.
  *
- * Fail-closed: an UNLISTED type (incl. plugin-registered types) is `operate`.
- * A coverage test asserts every protocol type is listed.
+ * Fail-closed: an UNLISTED type is `operate`. A plugin's own frame types are not
+ * listed here: the plugin declares them at load (`registerPluginWsTier`, fed by
+ * the server's `registerPluginWsMessageScope`). A coverage test asserts every
+ * core protocol type is listed.
  */
 import type { Tier } from "./tiers.js";
 
@@ -24,6 +26,7 @@ export const WS_MESSAGE_TIERS: Readonly<Record<string, Tier>> = {
   science_view_unsubscribe: "observe",
   fetch_content: "observe",
   history_backfill: "observe",
+  live_preview_accept: "observe",
   list_files: "observe",
   list_sessions: "observe",
   openspec_get: "observe",
@@ -31,11 +34,9 @@ export const WS_MESSAGE_TIERS: Readonly<Record<string, Tier>> = {
   request_commands: "observe",
   request_models: "observe",
   request_providers: "observe",
-  request_roles: "observe",
   session_unview: "observe",
   session_view: "observe",
   sessions_page: "observe",
-  subagent_resync_request: "observe",
   subscribe: "observe",
   unsubscribe: "observe",
   watch_files: "observe",
@@ -46,10 +47,11 @@ export const WS_MESSAGE_TIERS: Readonly<Record<string, Tier>> = {
   abort: "control",
   accept_replace_proposal: "control",
   add_folder_to_workspace: "control",
-  architect_prompt_response: "control",
   archive_session: "control",
   attach_proposal: "control",
+  btw_command: "control",
   clear_followup_entries: "control",
+  clear_steering_entries: "control",
   create_workspace: "control",
   delete_workspace: "control",
   detach_proposal: "control",
@@ -57,17 +59,20 @@ export const WS_MESSAGE_TIERS: Readonly<Record<string, Tier>> = {
   edit_followup_entry: "control",
   extension_ui_response: "control",
   favorite_model: "control",
-  flow_control: "control",
-  flow_management: "control",
   move_folder_to_workspace: "control",
   openspec_bulk_archive: "control",
   openspec_refresh: "control",
   pin_directory: "control",
   promote_followup_entry: "control",
   prompt_response: "control",
+  sudo_credential_cancel: "control",
+  sudo_credential_forget: "control",
+  sudo_credential_response: "control",
+  sudo_credential_shown: "control",
   recovery_dismiss: "control",
   remove_folder_from_workspace: "control",
   remove_followup_entry: "control",
+  remove_steering_entry: "control",
   remove_tag_globally: "control",
   rename_session: "control",
   rename_workspace: "control",
@@ -117,14 +122,12 @@ export const WS_MESSAGE_TIERS: Readonly<Record<string, Tier>> = {
   kill_process: "operate",
   kill_terminal: "operate",
   open_inline_terminal: "operate",
+  pipeline_trust_open: "operate",
+  pipeline_trust_response: "operate",
   plugin_action: "operate",
   plugin_config_write: "operate",
+  provision_response: "operate",
   rename_terminal: "operate",
-  role_preset_delete: "operate",
-  role_preset_load: "operate",
-  role_preset_save: "operate",
-  role_remove: "operate",
-  role_set: "operate",
 };
 
 /** Live dev-server preview (`/live/*` HTTP proxy + WS upgrade). */
@@ -132,7 +135,21 @@ export const LIVE_PREVIEW_TIER: Tier = "control";
 /** Terminal PTY WebSocket (shell I/O). */
 export const TERMINAL_TIER: Tier = "operate";
 
+/** Plugin-declared tiers (change: decouple-browser-plugin-protocol). Core entries always win. */
+const PLUGIN_WS_TIERS = new Map<string, Tier>();
+
+/** Record a plugin frame type's tier. A core entry in `WS_MESSAGE_TIERS` always wins. */
+export function registerPluginWsTier(type: string, tier: Tier): void {
+  PLUGIN_WS_TIERS.set(type, tier);
+}
+
+/** Drop a plugin frame type's tier (back to fail-closed `operate`). */
+export function unregisterPluginWsTier(type: string): void {
+  PLUGIN_WS_TIERS.delete(type);
+}
+
 /** Required tier for a browser→server message type. Unlisted → `operate`. */
 export function wsMessageTier(type: string): Tier {
-  return Object.hasOwn(WS_MESSAGE_TIERS, type) ? WS_MESSAGE_TIERS[type]! : "operate";
+  if (Object.hasOwn(WS_MESSAGE_TIERS, type)) return WS_MESSAGE_TIERS[type]!;
+  return PLUGIN_WS_TIERS.get(type) ?? "operate";
 }

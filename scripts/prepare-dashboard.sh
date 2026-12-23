@@ -16,11 +16,16 @@ if [[ -e "$HOST_MODULE" || -L "$HOST_MODULE" ]]; then
   [[ "$HOST_MODULE" -ef "$ROOT/extensions/research-host" ]] || { printf 'Conflicting research-host path: %s\n' "$HOST_MODULE" >&2; exit 1; }
 fi
 PIN="$(node -p 'require(process.argv[1]).upstreamCommit' "$MANIFEST")"
-TAG="$(node -p 'require(process.argv[1]).upstreamTag' "$MANIFEST")"
 mkdir -p "$(dirname -- "$DEST")"
-git clone --depth 1 --branch "$TAG" --filter=blob:none --sparse https://github.com/BlackBeltTechnology/pi-agent-dashboard.git "$DEST"
-[[ "$(git -C "$DEST" rev-parse HEAD)" == "$PIN" ]] || { printf 'Dashboard upstream tag does not match the release manifest.\n' >&2; exit 1; }
+# Fetch the exact pinned commit rather than the release tag: the pinned base can
+# sit on upstream develop after the tag, and a tag head is not a stable pin.
+git init -q "$DEST"
+git -C "$DEST" remote add origin https://github.com/BlackBeltTechnology/pi-agent-dashboard.git
+git -C "$DEST" sparse-checkout init --cone
 git -C "$DEST" sparse-checkout set packages scripts patches public
+git -C "$DEST" fetch --depth 1 --filter=blob:none origin "$PIN"
+git -C "$DEST" checkout -q --detach FETCH_HEAD
+[[ "$(git -C "$DEST" rev-parse HEAD)" == "$PIN" ]] || { printf 'Dashboard upstream checkout does not match the pinned commit.\n' >&2; exit 1; }
 node "$ROOT/scripts/apply-dashboard-v020.mjs" "$DEST"
 # The Dashboard server imports the harness services as a sibling of its checkout.
 if [[ ! -e "$HOST_MODULE" ]]; then ln -s "$ROOT/extensions/research-host" "$HOST_MODULE"; fi

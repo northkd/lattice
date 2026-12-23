@@ -1,5 +1,5 @@
 /** Frame rendering and finite viewer input; owns no session, socket or navigation. */
-import type { BrowserRelayInputMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
+import type { BrowserRelayInputMessage } from "../protocol.js";
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
 
@@ -17,6 +17,8 @@ export interface BrowserFrameSurfaceProps {
   empty?: React.ReactNode;
   overlay?: React.ReactNode;
   testIdPrefix?: string;
+  /** Optional ref to the frame area element (used by the embedded-browser placement effect). */
+  areaRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 const RESIZE_THROTTLE_MS = 500;
@@ -28,8 +30,9 @@ function keyText(keyType: "keyDown" | "keyUp", event: React.KeyboardEvent): stri
   return [...event.key].length === 1 ? event.key : undefined;
 }
 
-export function BrowserFrameSurface({ jpeg, canInput, fit, resizeEnabled, onInput, frameAlt, textBridgeLabel, empty, overlay, testIdPrefix = "browser-pane" }: BrowserFrameSurfaceProps): React.ReactElement {
-  const areaRef = useRef<HTMLDivElement | null>(null);
+export function BrowserFrameSurface({ jpeg, canInput, fit, resizeEnabled, onInput, frameAlt, textBridgeLabel, empty, overlay, testIdPrefix = "browser-pane", areaRef: externalAreaRef }: BrowserFrameSurfaceProps): React.ReactElement {
+  const ownAreaRef = useRef<HTMLDivElement | null>(null);
+  const areaRef = externalAreaRef ?? ownAreaRef;
   const boxRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [bridgeValue, setBridgeValue] = useState("");

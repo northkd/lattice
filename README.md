@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-D97757?style=flat-square" alt="License: Apache 2.0"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%E2%89%A522.19-1C1917?style=flat-square" alt="Node.js >= 22.19"></a>
   <a href="#安装与启动"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-1C1917?style=flat-square" alt="Platform: Linux | macOS"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.31.0-78716C?style=flat-square" alt="Version 0.31.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.32.0-78716C?style=flat-square" alt="Version 0.32.0"></a>
   <a href="docs/DEVELOPMENT.md"><img src="https://img.shields.io/badge/PRs-welcome-D97757?style=flat-square" alt="PRs welcome"></a>
   <a href="https://github.com/northkd/lattice/stargazers"><img src="https://img.shields.io/github/stars/northkd/lattice?style=flat-square&color=D97757" alt="GitHub stars"></a>
 </p>
@@ -349,11 +349,11 @@ node scripts/create-demo-project.mjs /tmp/lattice-demo
 
 ## 版本与兼容性
 
-**当前版本：0.31.0（Lattice）。** 这是一次品牌、README 与发布结构的更新；协议层保留的旧名是兼容性 API，不是未完成的更名。
+**当前版本：0.32.0（Lattice）。** 本版把默认安装的 Pi Research Dashboard 升级到 0.12.1，并同步本地定制覆盖层与对应安装校验；协议层保留的旧名是兼容性 API，不是未完成的更名。
 
 | 分支 / 版本 | 内容 |
 | --- | --- |
-| `main` | Lattice 0.31.0，新品牌、新版 README 与同步后的研究 harness 能力 |
+| `main` | Lattice 0.32.0，Dashboard 0.12.1 与同步后的本地定制覆盖层 |
 | `0.30` | 旧 `main` 的原样归档，作为 0.30 线回退使用；其中 `package.json` 的版本号仍为 `0.20.0` |
 | `0.20` | 更早的历史快照 |
 

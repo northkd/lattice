@@ -2,30 +2,38 @@
  * Dashboard HTTP + WebSocket server.
  */
 
-import { readFileSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { createGatedProviderAuth, createIsPiExtensionInstalled, createServerPluginContext, discoverPlugins, fixtureEntryAllowed, getFileValidatorPool, getFileValidatorRegistry, getPluginStatusStore, getWsRouteRegistry, loadServerEntries, pluginSpawnToSessionOptions, redactPluginConfigForClient, refreshRequirementProbesFor, resolvePluginEnabled } from "@blackbelt-technology/dashboard-plugin-runtime/server";
+import { createAliasProviderRegistry, createGatedProviderAuth, createIsPiExtensionInstalled, createProvidersFileService, gateProvidersFile, createPluginServiceRegistry, createPluginSessionManager, createServerPluginContext, discoverPlugins, fixtureEntryAllowed, getFileValidatorPool, getFileValidatorRegistry, getLoadedPluginEventGroups, getPluginStatusStore, getWsRouteRegistry, isUnsupportedPlatform, loadServerEntries, pluginServerAllowed, redactPluginConfigForClient, refreshRequirementProbesFor, registerPluginAssetsRoute, resolvePluginEnabled, type ServerLoadDeps, setDeclaredBundledPluginIds } from "@blackbelt-technology/dashboard-plugin-runtime/server";
 import {
   createMcpClientConfigService,
   createRealConfigIO,
-} from "@blackbelt-technology/pi-dashboard-mcp-client-plugin/core";
+} from "@blackbelt-technology/pi-dashboard-mcp-core";
 import type { ExitIntent } from "@blackbelt-technology/pi-dashboard-shared/boot-state.js";
 import { isRecoveryAllowed } from "@blackbelt-technology/pi-dashboard-shared/boot-state.js";
 import { findBundledExtension, registerBridgeExtension } from "@blackbelt-technology/pi-dashboard-shared/bridge-register.js";
-import type { PackageOperationCompleteMessage, ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
+import type {
+  PackageOperationCompleteMessage,
+  PackageQueueDrainedMessage,
+  PackageQueueStateMessage,
+  PackageReloadSettledMessage,
+  ServerToBrowserMessage,
+} from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
 import type { AuthConfig, DashboardConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import { CONFIG_DIR, CONFIG_FILE, getPluginConfig as getPluginConfigFromFile, loadConfig, resolvePublicBaseUrls, writeConfigFileSecure } from "@blackbelt-technology/pi-dashboard-shared/config.js";
+import { MODEL_ALIASES_SERVICE } from "@blackbelt-technology/pi-dashboard-shared/model-alias.js";
+import { setModelAliases } from "./model-aliases.js";
 import { CustomEventGroupsStore } from "@blackbelt-technology/pi-dashboard-shared/custom-event-groups-store.js";
 import { parseFileHandlerClaimKey } from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/file-handler.js";
+import { computeReplayEntryTypes } from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/replay-entry-types.js";
 import { parseLaunchSource } from "@blackbelt-technology/pi-dashboard-shared/dashboard-starter.js";
 import type { HostAction, HostResource, Principal } from "@blackbelt-technology/pi-dashboard-shared/identity.js";
 import { advertiseDashboard, createBrowser, type DashboardBrowser, type DiscoveredServer, resolveAdvertisedAddresses, stopAdvertising } from "@blackbelt-technology/pi-dashboard-shared/mdns-discovery.js";
 import { DEFAULT_MEMORY_LIMITS } from "@blackbelt-technology/pi-dashboard-shared/memory-limits.js";
-import { setWindowsGitSourceSetting } from "@blackbelt-technology/pi-dashboard-shared/platform/git-source.js";
 import { isProcessAlive } from "@blackbelt-technology/pi-dashboard-shared/platform/process.js";
 import {
   deregisterPluginBridge,
@@ -53,8 +61,8 @@ import fastifyCookie from "@fastify/cookie";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
-import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
-import { listGrants as listAccessGrants, setGrantsChangedListener } from "./access/access-grants.js";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import { listGrants as listAccessGrants, setGrantsChangedListener, setSessionGrantsChangedListener } from "./access/access-grants.js";
 import { snapshotAccessGrantHealth } from "./access/access-health.js";
 import { AccessPlaneRegistry, isGrantPromptKilled } from "./access/access-plane.js";
 import { shouldIssuePromptCapability } from "./access/capability-issuance.js";
@@ -64,16 +72,23 @@ import { createCwdHold } from "./access/cwd-verdict.js";
 import { installGrantCoordinator } from "./access/denial-hold.js";
 import { GrantCoordinator } from "./access/grant-coordinator.js";
 import { ensureGrantStoreId } from "./access/grant-store-id.js";
+import { createPiTrustLiveProvider } from "./access/pi-trust-live.js";
 import { createPiTrustMirrorService, setPiTrustMirror } from "./access/pi-trust-mirror-service.js";
-import { createCorsPlane, createCwdPlane, createFilesystemPlane, createNetworkPlane } from "./access/planes.js";
+import { installPipelineTrust } from "./access/pipeline-trust-wiring.js";
+import { createCorsPlane, createCwdPlane, createFilesystemPlane, createNetworkPlane, createPreviewEgressPlane } from "./access/planes.js";
+import { projectEgressGrants } from "./access/preview-egress-store.js";
 import { promptChannelCount } from "./access/prompt-channel.js";
+import { createDefaultProvisioningGrantStore } from "./access/provisioning.js";
+import { installProvisioning } from "./access/provisioning-wiring.js";
 import { clearRefusal, isRefused, listRefusals, recordRefusal } from "./access/refusal-ledger.js";
 import { sourceChannel } from "./access/source-channel.js";
 import { YOLO_ENV } from "./access/yolo-env.js";
 import { YoloController } from "./access/yolo-session.js";
 import { scanAcpSessions } from "./acp-bridge/acp-restore.js";
 import { stopAllLocalAcpSessions } from "./acp-bridge/local-host.js";
+import { createAgentEventHub } from "./agent-events/agent-event-hub.js";
 import { createFitWorkerPool } from "./attachments/fit-worker-pool.js";
+import { auditPrefix } from "./auth/audit-log.js";
 import { resolveRedirectBase } from "./auth/auth.js";
 import { authorizeWsUpgrade, buildLoginAvailable, effectiveSessionTier, registerAuthPlugin } from "./auth/auth-plugin.js";
 import { registerBearerAuth, registerDeviceSessionRoutes } from "./auth/bearer-auth.js";
@@ -83,7 +98,9 @@ import {
   formatBindReachabilityWarning,
   initBindReachability,
 } from "./auth/bind-reachability-service.js";
-import { decideBridgeTicketMint } from "./auth/bridge-ticket-eligibility.js";
+import { createTicketRefusalLog, decideBridgeTicketMint } from "./auth/bridge-ticket-eligibility.js";
+import { createCapabilityRegistry, createCapabilityStamper, createHostCapabilityRoute } from "./auth/capability-routes.js";
+import { capabilityStampOf } from "./auth/capability-stamp.js";
 import {
   CORS_ALLOWED_METHODS,
   type CorsOriginOptions,
@@ -92,7 +109,14 @@ import {
   isWsOriginTrusted,
   sanitizeHeaderForLog,
 } from "./auth/cors-origin.js";
-import { registerCsp, resolveCspMode } from "./auth/csp.js";
+import { getCredentialCodec, type InitCredentialKeyOptions, initCredentialKey } from "./auth/credential-key.js";
+import { migrateCredentialFiles } from "./auth/credential-migration.js";
+import { cspNonceFor, markViteProxied, registerCsp, resolveCspMode, resolveTrustedTypesMode } from "./auth/csp.js";
+import { registerCspReportSink } from "./auth/csp-report-sink.js";
+import { CspReportStore } from "./auth/csp-report-store.js";
+import { stateCallerFor } from "./auth/dashboard-state-caller.js";
+import { createDuplicateCookieGate, refuseDuplicateCookieUpgrade } from "./auth/duplicate-cookie-gate.js";
+import { classifyAdmittedHostname, isHostAdmitted } from "./auth/host-admission.js";
 import {
   createHostGate,
   evaluateHostGate,
@@ -105,27 +129,39 @@ import {
 import { ensureServerIdentity } from "./auth/identity.js";
 import { createLocalCredentialVerifier, hasLocalCredential, listenWithProofFloor } from "./auth/local-credential.js";
 import { createLocalTrustContext, LocalProofCodeStore } from "./auth/local-proof.js";
+import { createLocalProofRefusalLogger } from "./auth/local-proof-refusal-log.js";
 import { ensureLocalToken } from "./auth/local-token.js";
 import {
   createLanInterfaceProvider,
   createNetworkGuard,
   createNetworkGuardHook,
+  evaluateNetworkPass,
+  isLocallyTrusted,
   isPluginScopePeerLocal,
+  isTrustedSource,
+  needsLocalProof,
   noteTrustedList,
   parseGuardTarget,
+  registerPublicPluginCallbackPaths,
+  setLocalProofRefusalObserver,
   setNetworkDenialObserver,
 } from "./auth/localhost-guard.js";
 import { createMutationOriginGate } from "./auth/mutation-origin-gate.js";
+import { NavIntents } from "./auth/nav-intent.js";
 import { PasskeyService } from "./auth/passkey/passkey-service.js";
 import { resolveRpContext } from "./auth/passkey/rp-context.js";
 import { UserDirectory } from "./auth/passkey/user-directory.js";
 import type { OAuthLoginFlow } from "./auth/pi-oauth-types.js";
 import { createPluginCredentialStore } from "./auth/plugin-credential-store.js";
-import { setOAuthRegistryRuntimeSource } from "./auth/provider-auth-registry.js";
-import { readAuthJson } from "./auth/provider-auth-storage.js";
+import { createRepinEligibility, createRepinHook } from "./auth/plugin-repin.js";
+import { isServerTrusted } from "./auth/plugin-server-trust.js";
+import { bearerChannelOf, } from "./auth/proven-tls.js";
+import { setOAuthRegistryRuntimeSource, setPackageProviderIdsSource } from "./auth/provider-auth-registry.js";
+import { hasAnthropicCredential, readAuthJson } from "./auth/provider-auth-storage.js";
 import { countReloads, type RadiusMcpService } from "./auth/radius-mcp.js";
 import { createRouteTierGate } from "./auth/route-tier-gate.js";
-import { createHostServeApp } from "./auth/serve-app-host.js";
+import { RotationError, rotateSecretsOnce } from "./auth/secret-rotation.js";
+import { createHostServeApp, createPluginTrustCheck } from "./auth/serve-app-host.js";
 import { mintSpawnToken } from "./auth/spawn-token.js";
 import { admissionTrustedNetworks, effectiveTrustMode } from "./auth/trust-mode.js";
 import { decideBootTrustMode } from "./auth/trust-mode-boot.js";
@@ -133,6 +169,7 @@ import {
   type CoreWsRouteScope,
   extractTicket,
   isCoreWsRouteScope,
+  mintBridgeTicket,
   routeScopeForUrl,
   setPluginScopeResolver,
   type WsRouteScope,
@@ -144,20 +181,26 @@ import {
   forceKillSession,
   isSessionProcessGone,
   type ReloadHostContext,
-  respawnForRuntimeSwap,
+  routeReloadPrompt,
 } from "./browser-handlers/session-action-handler.js";
 import { runLifecycleAction } from "./browser-handlers/session-lifecycle.js";
+import { sendPromptExplainingBtwRefusal } from "./btw-gate.js";
+import { buildPluginSendPrompt } from "./build-plugin-send-prompt.js";
 import { createCommitDraftRelay } from "./commit-draft-relay.js";
-import { readRawConfig, writeConfigPartial } from "./config-api.js";
+import { readRawConfig, seedWindowsSourceSettings, writeConfigPartial } from "./config-api.js";
 import {
+  getResolvedPreviewOrigins,
   liveAcceptLanRequests,
   liveAllowedHosts,
   liveCorsAllowedOrigins,
+  liveCorsAllowZrokWildcard,
   liveHostGateMode,
+  livePreviewExposureOverride,
   livePublicBaseUrls,
   liveRequireLocalProof,
   liveTrustedNetworks,
   rawConfigHasHostGateMode,
+  setPreviewOriginsRuntime,
 } from "./config-snapshot.js";
 // pending-load-manager removed — server loads sessions directly via DirectoryService
 import { createDirectoryService, type DirectoryService } from "./directory-service.js";
@@ -166,8 +209,16 @@ import { createPluginSessionCloseApi, createSessionCloserRegistry } from "./embe
 import { wireEvents } from "./event-wiring.js";
 import { createReplayState } from "./session/hydration-state.js";
 import { createFileWatchManager } from "./file-watch-manager.js";
+import { ensureWorktree } from "./git-worktree/ensure-worktree.js";
+import { resolveMainPath } from "./git-worktree/git-operations.js";
+import { awaitInitRun, startWorktreeInit } from "./git-worktree/start-worktree-init.js";
 import { createWorktreeInitRegistry } from "./git-worktree/worktree-init-registry.js";
-import { listPersistedTrust as listPersistedWorktreeTrust, setTrustChangedListener } from "./git-worktree/worktree-init-trust.js";
+import {
+  listPersistedTrust as listPersistedWorktreeTrust,
+  listSessionTrust as listSessionWorktreeTrust,
+  setSessionTrustChangedListener,
+  setTrustChangedListener,
+} from "./git-worktree/worktree-init-trust.js";
 import { identityDisarmedWarning, isIdentityEnforced } from "./identity/activation.js";
 import { buildAuthContext } from "./identity/auth-context.js";
 import { type BootstrapGrants, DENY_ALL_GRANTS, decideBootstrapGrants } from "./identity/bootstrap-grants.js";
@@ -181,6 +232,7 @@ import { identityMe } from "./identity/identity-me.js";
 import { IdentityRegistrationTracker, releaseFailedIdentityRegistrations } from "./identity/identity-registration-tracker.js";
 import { createIdentityRoadGate } from "./identity/identity-road-gate.js";
 import { createPluginIdentity } from "./identity/plugin-identity.js";
+import { createPluginRequestPrincipal } from "./identity/plugin-request-principal.js";
 import { PolicyRegistry } from "./identity/policy-registry.js";
 import { registerResolverHook } from "./identity/resolver-hook.js";
 import { ResolverRegistry } from "./identity/resolver-registry.js";
@@ -188,16 +240,24 @@ import { getRouteOwnerRegistry } from "./identity/route-owner-registry.js";
 import { canAccessSession, isLocalOperator, markLocalOperator, sessionPrincipalOf } from "./identity/session-access.js";
 import { scheduleAtExpiry } from "./identity/socket-lifetime.js";
 import { authorizeRoadUpgrade } from "./identity/upgrade-gate.js";
+import { registerPluginWsMessageScope } from "./identity/ws-message-scope.js";
 import { createKnownServerMoves } from "./known-server-moves.js";
 import { buildBrowseRootSources, resolveBrowseRoots } from "./lib/browse-roots.js";
 import {
   clientBuildDiagnostic,
   clientBuildSnapshotFor,
+  readServedBundledPluginIds,
   resolveStaticClientDir,
 } from "./lib/client-dist.js";
+import { readFileGuarded as guardedReadFile, runWithStateCaller } from "./lib/dashboard-state-guard.js";
+import { createFolderHomeRegistry } from "./lib/folder-home.js";
 import { collectRuleSources } from "./lib/folder-project.js";
+import { resolveFramePolicyTestSeam } from "./lib/frame-policy-test-seam.js";
+import { createIndexHtmlSender } from "./lib/index-html.js";
+import { listKnownFolderCwds, type RouteAdmissionDeps } from "./lib/route-admission.js";
 import { bootParentPid, isBootParentProvablyDead } from "./lifecycle/boot-parent-liveness.js";
 import { runBoundedStartup } from "./lifecycle/bounded-startup.js";
+import { exitBarrier } from "./lifecycle/credential-exit-barrier.js";
 import { startEphemeralParentWatch } from "./lifecycle/ephemeral-parent-watch.js";
 import { ensureInstanceId } from "./lifecycle/instance-id.js";
 import {
@@ -207,32 +267,53 @@ import {
   redactCapability,
   sessionKeyOf,
 } from "./live-server/live-capability.js";
+import { createReservedHandler } from "./live-server/live-csp-report.js";
+import { createEgressGrantRequester, createPreviewEgress, requestOriginsOf } from "./live-server/live-egress.js";
+import { createPreviewExposure, wirePreviewExposure } from "./live-server/live-exposure.js";
+import { liveLog } from "./live-server/live-log.js";
 import { createLiveServerManager } from "./live-server/live-server-manager.js";
-import { handleLiveServerUpgrade, registerLiveServerProxy } from "./live-server/live-server-proxy.js";
+import { handleLiveServerUpgrade, type LiveProxyDeps, registerLiveServerProxy } from "./live-server/live-server-proxy.js";
+import { createPreviewDispatch, type PreviewDispatch, previewServerFactory, routePreviewUpgrade } from "./live-server/preview-dispatch.js";
+import { createPreviewObserver, type PreviewObserver } from "./live-server/preview-observe.js";
+import { isPreviewShapedOriginUrl, previewLogHash } from "./live-server/preview-origin.js";
+import { parsePreviewPath } from "./live-server/preview-path.js";
+import { PreviewPathStore } from "./live-server/preview-path-store.js";
+import { createPreviewPool, type PreviewPool } from "./live-server/preview-pool.js";
+import { createPreviewPreflight } from "./live-server/preview-preflight.js";
+import { hasTier5Viewer, stampPreviewViewer } from "./live-server/preview-viewers.js";
+import { createPreviewWsRegistry } from "./live-server/preview-ws-registry.js";
 import { startEventLoopSampler } from "./metrics/eventloop-sampler.js";
 import { createEventLoopSpikeMetrics } from "./metrics/eventloop-spike-metrics.js";
 import { createHydrationMetrics } from "./metrics/hydration-metrics.js";
 import { createModelProxyAuthGate } from "./model-proxy/auth-gate.js";
-import { getModelRegistry, getStreamSimpleFn } from "./model-proxy/registry-singleton.js";
-import { getServerModelRuntime } from "./model-proxy/server-model-runtime.js";
+import { configurePackageModelRefresh } from "./model-proxy/package-model-refresh.js";
+import { packageProviderIds, watchSessionPackageProviders } from "./model-proxy/package-provider-ids.js";
+import {
+  getPackageProviderLoader,
+  startPackageProviderLoad,
+} from "./model-proxy/package-provider-loader.js";
+import { getModelRegistry, getStreamSimpleFn, refreshModelRegistry } from "./model-proxy/registry-singleton.js";
+import { getServerModelRuntime, setSharedModelsIds } from "./model-proxy/server-model-runtime.js";
 import { callPiAiStreamSimple } from "./model-proxy/streamer.js";
 import { currentGlobalWorkflowSignature } from "./openspec/global-signature.js";
 import { createOpenSpecGroupStore, joinGroupIdsToOpenSpecData } from "./openspec/openspec-group-store.js";
 import { fetchPackageMeta } from "./package/npm-search-proxy.js";
 import { logPackageHealthAtBoot } from "./package/package-health-scanner.js";
 import { type OperationResult, PackageManagerWrapper } from "./package/package-manager-wrapper.js";
+import { setProbeSelfPort } from "./package/provider-probe.js";
 import { type BrowserGateway, createBrowserGateway } from "./pairing/browser-gateway.js";
+import { createDeviceTokenServices } from "./pairing/device-token-services.js";
 import { createRequestAccessAvailable, type KnockPeerDeps } from "./pairing/knock-admission.js";
 import { PairedDeviceRegistry } from "./pairing/paired-devices.js";
 import { PairingManager, wirePendingHint } from "./pairing/pairing.js";
 import { stampSocketLocality } from "./pairing/socket-locality.js";
-import type { TieredSocket } from "./pairing/ws-tier-gate.js";
+import { closeDeviceSockets, sweepRevokedSockets, type TieredSocket } from "./pairing/ws-tier-gate.js";
 import { buildSelfServer, wirePeerServers } from "./peer-servers.js";
 import { createPendingArchiveIntentRegistry } from "./pending/pending-archive-intent-registry.js";
 import { createPendingAttachRegistry } from "./pending/pending-attach-registry.js";
 import { createPendingClientCorrelations } from "./pending/pending-client-correlations.js";
 import { createPendingForkRegistry } from "./pending/pending-fork-registry.js";
-import { createPendingInitialPromptRegistry } from "./pending/pending-initial-prompt-registry.js";
+import { createPendingInitialPromptRegistry, type PendingInitialPromptRegistry } from "./pending/pending-initial-prompt-registry.js";
 import { createPendingPluginRefRegistry } from "./pending/pending-plugin-ref-registry.js";
 import { createPendingPrincipalOwnerRegistry } from "./pending/pending-principal-owner-registry.js";
 import { createPendingPromptAcks } from "./pending/pending-prompt-acks.js";
@@ -244,15 +325,27 @@ import { createMetaPersistence } from "./persistence/meta-persistence.js";
 import { migrateCustomEntryFallbackOverrides } from "./persistence/migrate-custom-entry-fallback.js";
 import { needsMigration, runMigration } from "./persistence/migrate-persistence.js";
 import { createPreferencesStore } from "./persistence/preferences-store.js";
+import { CONTENTION_RATE_LIMIT } from "./pi/bridge-contention.js";
 import { loadHostProjectTrustService } from "./pi/host-project-trust.js";
 import { PiCoreChecker } from "./pi/pi-core-checker.js";
 import { PiCoreUpdater } from "./pi/pi-core-updater.js";
-import { createPiGateway } from "./pi/pi-gateway.js";
+import { createPiGateway, type GatewayConn } from "./pi/pi-gateway.js";
+import { readPiPackageVersion } from "./pi/pi-package-dir.js";
 import { listGlobalSkills } from "./pi/pi-resource-scanner.js";
+import { createPiDefaultRemirror, seedOnFirstAtProvider, setActivePiDefaultRemirror } from "./pi-default-remirror.js";
+import { createPluginEventAppender } from "./plugin-append-event.js";
+import { createPackageCompletionHandler, createPluginDiscoveryWiring, type PluginDiscoveryWiring } from "./plugin-discovery-wiring.js";
+import { getReplayEntryTypes, recordRejectedPluginAction, setReplayEntryTypesProvider } from "./plugin-entry-stats.js";
 import * as pluginEventSeam from "./plugin-event-seam.js";
 import { pluginIntentCache } from "./plugin-intent-cache.js";
+import { createHostLocalRequest, HOST_LOCAL_REQUEST_KEY } from "./plugin-local-request.js";
+import { buildPluginOwnership, createPluginOwnership } from "./plugin-ownership.js";
+import { getPluginPolicyRegistry } from "./plugin-policy-registry.js";
 import { createPluginRequestLane } from "./plugin-request-lane.js";
+import { getRuntimeClientRegistry, installRuntimeClientRegistry, logRuntimeAdmissions } from "./plugin-runtime-clients.js";
+import { configureProjectSeed, resolveAutoSeedEnabled, sweepKnownProjects } from "./project-seed.js";
 import { createPushService, type PushService } from "./push/push-service.js";
+import { completeBrief, resolveBriefModel } from "./questions/brief-runtime.js";
 import type { SessionPresence } from "./questions/question-files.js";
 import { registerQuestionRoutes } from "./questions/question-routes.js";
 import { createQuestionStack, persistedPresence } from "./questions/question-stack.js";
@@ -261,12 +354,16 @@ import { registerAccessRoutes } from "./routes/access-routes.js";
 import { registerAcmeRoutes } from "./routes/acme-routes.js";
 import { registerAcpRoutes } from "./routes/acp-routes.js";
 import { registerAddonsRoutes } from "./routes/addons-routes.js";
+import { registerAgentEventStreamRoutes } from "./routes/agent-event-stream-routes.js";
 import { registerAttachmentRoutes } from "./routes/attachment-routes.js";
 import { registerCanvasTypesRoutes } from "./routes/canvas-types-routes.js";
+import { registerCspViolationRoutes } from "./routes/csp-violations-routes.js";
 import { registerCustomEventGroupsRoutes } from "./routes/custom-event-groups-routes.js";
 import { registerDoctorRoutes } from "./routes/doctor-routes.js";
-import { registerFileRoutes } from "./routes/file-routes.js";
+import { denialBody, gateFilePath, registerFileRoutes } from "./routes/file-routes.js";
+import { registerFolderHomeRoutes } from "./routes/folder-home-routes.js";
 import { registerFolderProjectRoutes } from "./routes/folder-project-routes.js";
+import { registerFramePolicyRoutes } from "./routes/frame-policy-routes.js";
 import { registerResWorkflowRoutes } from "./routes/res-workflow-routes.js";
 import { createResearchNative } from './rpc-keeper/research-native.js';
 import { createDashboardResearchEventSubscriber, createResearchSessionResumer, registerResWorkflowResearchSessionRoutes } from "./routes/res-workflow-research-session-routes.js";
@@ -292,10 +389,12 @@ import { registerModelProxyDiagnosticsRoutes } from "./routes/model-proxy-diagno
 import { registerModelProxyRefreshRoutes } from "./routes/model-proxy-refresh-routes.js";
 import { registerModelProxyRoutes } from "./routes/model-proxy-routes.js";
 import { registerModelsIntrospectionRoute } from "./routes/models-introspection-routes.js";
+import { registerNavIntentRoutes } from "./routes/nav-intent-routes.js";
 import { registerNodeRuntimeRoutes } from "./routes/node-runtime-routes.js";
 import { registerOpenSpecGroupRoutes } from "./routes/openspec-group-routes.js";
 import { registerOpenSpecRoutes } from "./routes/openspec-routes.js";
 import { registerPackageHealthRoutes } from "./routes/package-health-routes.js";
+import { registerPackageProvidersRoutes } from "./routes/package-providers-routes.js";
 import { registerPackageRoutes } from "./routes/package-routes.js";
 import { PUBLIC_PAIRING_PREFIXES, registerPairingRoutes } from "./routes/pairing-routes.js";
 import { registerPiChangelogRoutes } from "./routes/pi-changelog-routes.js";
@@ -303,12 +402,17 @@ import { registerPiCoreRoutes } from "./routes/pi-core-routes.js";
 import { registerPiRetryRoutes } from "./routes/pi-retry-routes.js";
 import { registerPiRuntimeRoutes } from "./routes/pi-runtime-routes.js";
 import { registerPiSettingsRoutes } from "./routes/pi-settings-routes.js";
-import { registerPluginActivationRoutes, setPluginsEnabled } from "./routes/plugin-activation-routes.js";
+import { registerPiTrustQueryRoutes } from "./routes/pi-trust-query-routes.js";
+import { registerPipelineTrustRoutes } from "./routes/pipeline-trust-routes.js";
+import { onPluginsDisabled, registerPluginActivationRoutes, setPluginsEnabled } from "./routes/plugin-activation-routes.js";
 import { registerPluginConfigRoutes } from "./routes/plugin-config-routes.js";
+import { registerPluginRuntimeClientRoutes } from "./routes/plugin-runtime-client-routes.js";
 import { registerPreferencesAutoNameRoutes } from "./routes/preferences-auto-name-routes.js";
+import { registerPreferencesClaudeCompatRoutes } from "./routes/preferences-claude-compat-routes.js";
 import { registerPreferencesDisplayRoutes } from "./routes/preferences-display-routes.js";
 import { registerPreferencesWorktreeInitRoutes } from "./routes/preferences-worktree-init-routes.js";
 import { registerProviderAuthRoutes } from "./routes/provider-auth-routes.js";
+import { registerProviderOverrideRoutes } from "./routes/provider-override-routes.js";
 import { registerProviderRoutes } from "./routes/provider-routes.js";
 import { registerPushRoutes } from "./routes/push-routes.js";
 import { invalidateRecommendedCache, registerRecommendedRoutes } from "./routes/recommended-routes.js";
@@ -320,10 +424,13 @@ import { registerTlsRoutes } from "./routes/tls-routes.js";
 import { registerToolRoutes } from "./routes/tool-routes.js";
 import { registerUserRoutes } from "./routes/user-routes.js";
 import {
+  classifyReload,
+  type DispatchReloadOptions,
   dispatchReload as dispatchReloadRaw,
   reloadTargetSessionIds,
 } from "./rpc-keeper/dispatch-reload.js";
 import { activeExtensionFromEnv, createExtensionReloadGuard } from "./runtime-overlay/extension-reload.js";
+import { createPackageDrainReload } from "./runtime-overlay/package-drain-reload.js";
 import { buildRuntimeDoctorCheck, bundledFallbackIntact } from "./runtime-overlay/runtime-doctor.js";
 import { buildRuntimeHealth, type RuntimeHealth } from "./runtime-overlay/runtime-health.js";
 import { createStagerDeps, runtimeReleaseFeeds } from "./runtime-overlay/runtime-io.js";
@@ -335,6 +442,7 @@ import { servicesPaths } from "./services/paths.js";
 import { registerServiceRoutes } from "./services/routes.js";
 import { ServiceManager } from "./services/service-manager.js";
 import { createArchiveSweeper } from "./session/archive-sweeper.js";
+import { startContextWindowSettlePass } from "./session/context-window-settle.js";
 import { CustomEventGroupMatcher } from "./session/custom-event-group-matcher.js";
 import { CustomEventGroupResolver } from "./session/custom-event-group-resolver.js";
 import { deriveEndedAt } from "./session/derive-ended-at.js";
@@ -358,32 +466,45 @@ import { setLocalAcpHost, spawnAcpSession, validatePluginAcpSpawn } from "./spaw
 import { CwdPolicyRegistry } from "./spawn-process/cwd-policy.js";
 import { keeperOptsFromSpawnResult } from "./spawn-process/headless-pid-registry.js";
 import { createIdleTimer } from "./spawn-process/idle-timer.js";
+import { createPluginSpawnHook } from "./spawn-process/plugin-spawn-worktree.js";
 import { researchTracker } from './spawn-process/research-tracking.js';
 import { getKeeperManager, setCwdPolicyRegistry, spawnPiSession } from "./spawn-process/process-manager.js";
 import { removePid, writePid } from "./spawn-process/server-pid.js";
 import { createSessionTerminator } from "./spawn-process/session-terminator.js";
 import { registerSpawnEnvContributorForPlugin, setSpawnEnvPluginEnabledCheck } from "./spawn-process/spawn-env-contributors.js";
 import { armSpawnWatchdog, getSpawnRegisterWatchdog } from "./spawn-process/spawn-register-watchdog.js";
+import { createSudoCredentialRelay } from "./sudo-credential/relay.js";
 import { createTerminalGateway } from "./terminal/terminal-gateway.js";
 import { createTerminalManager, deriveTranscriptCapBytes } from "./terminal/terminal-manager.js";
 import { createAcmeCredentials } from "./tls/sources/acme/credentials.js";
 import { acmeGc } from "./tls/sources/acme/gc.js";
 import { configureAcmeRuntime } from "./tls/sources/acme/runtime.js";
+import { onTlsBridgeSwitchChanged, routeBridgeUpgrade } from "./tls/tls-bridge-route.js";
 import {
   MAIN_CONNECTION_TIMEOUT_MS,
   MAIN_KEEP_ALIVE_TIMEOUT_MS,
   TlsListener,
 } from "./tls/tls-listener.js";
 import { cleanupStaleZrok, createTunnel, deleteTunnel, detectZrokBinary, ensureReservedName, getTunnelUrl, liveTunnelOrigins, scavengeOrphanZrokProcesses } from "./tunnel/tunnel.js";
+import { collectEndpoints } from "./tunnel/tunnel-endpoints.js";
 import { startTunnelWatchdog, stopTunnelWatchdog } from "./tunnel/tunnel-watchdog.js";
+import { startDeviceExpirySweep } from "./vault/device-expiry-sweep.js";
 import { createVaultDeliveryHub } from "./vault/vault-delivery-hub.js";
 import { createVaultImport, defaultKnownLocations } from "./vault/vault-import.js";
 import { createPluginVaultReader } from "./vault/vault-plugin-read.js";
 import { createVaultProjects } from "./vault/vault-projects.js";
 import { createVaultManageGuard, registerVaultRoutes } from "./vault/vault-routes.js";
 import { createVaultStore } from "./vault/vault-store.js";
+import { createWatchFilesHandler, type WatchFilesMessage } from "./watch-files-handler.js";
+import { getWelcomeDir, isFirstPartyWelcome, isWelcomeDir, syncShippedWelcome } from "./welcome/welcome-seed.js";
 
 export interface ServerConfig {
+  /**
+   * Test seam for the credential data key (key file env, stub keychain, log sink, home dir).
+   * Production leaves it unset: `initCredentialKey()` then reads `process.env` and the real home.
+   * See change: encrypt-credentials-at-rest (D4, D9).
+   */
+  credentialKey?: InitCredentialKeyOptions;
   /** Explicit server-owned private connection; absent until Science runtime gates pass. */
   scienceViewHost?: ScienceViewHost;
   /** Trusted independent Science registry; absent means records unavailable. */
@@ -534,6 +655,8 @@ export interface DashboardServer {
   browserGateway: BrowserGateway;
   /** Resolved HTTP port after start() (useful for port:0 in tests). Returns null if not listening. */
   httpPort(): number | null;
+  /** @internal Tests only: `fastify.inject` on the wired app, so a test can present a non-loopback peer (`remoteAddress`). See change: surface-network-denial-on-health. */
+  inject: FastifyInstance["inject"];
   /** The optional TLS listener (off by default). See change: add-tailscale-cert-tls. */
   readonly tls: TlsListener;
   /** Resolved pi gateway port after start(). Returns null if not listening. */
@@ -546,6 +669,13 @@ export interface DashboardServer {
    * See change: fix-dashboard-spawn-correlation-by-token.
    */
   pendingDashboardSpawns: Map<string, number>;
+  /**
+   * Pending initial-prompt intents per cwd. Exposed for in-process tests that
+   * pin register-time ordering (preferences snapshot before `send_prompt`).
+   * Not part of the public API — do not depend on this from production code.
+   * See change: retire-anthropic-messages-bridge.
+   */
+  pendingInitialPromptRegistry: PendingInitialPromptRegistry;
   /**
    * In-process OpenSpec poll cache + discovery service. Exposed for tests
    * that need to stub `getOpenSpecData` (e.g. the deleted-proposal bypass).
@@ -563,27 +693,13 @@ export interface DashboardServer {
 
 
 /**
- * pi-coding-agent version as resolved from this server (its `exports` hide
- * package.json, so walk the resolution paths). Cached. See change:
- * electron-runtime-overlay-updates.
+ * pi-coding-agent version as resolved by the tool registry (the install the
+ * server loads). Cached. See changes: electron-runtime-overlay-updates,
+ * package-registered-provider-loading.
  */
 let piVersionCache: string | null | undefined;
 function resolvedPiVersion(): string | undefined {
-  if (piVersionCache === undefined) {
-    piVersionCache = null;
-    for (const dir of createRequire(import.meta.url).resolve.paths("@earendil-works/pi-coding-agent") ?? []) {
-      const file = path.join(dir, "@earendil-works", "pi-coding-agent", "package.json");
-      try {
-        const v = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version;
-        if (typeof v === "string") {
-          piVersionCache = v;
-          break;
-        }
-      } catch {
-        // not in this node_modules — keep walking
-      }
-    }
-  }
+  if (piVersionCache === undefined) piVersionCache = readPiPackageVersion() ?? null;
   return piVersionCache ?? undefined;
 }
 
@@ -616,6 +732,34 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // the server listens (so no operator write can race it). Never re-derived
   // from the list afterwards. See change: retire-trusted-networks-bypass (D2).
   decideBootTrustMode();
+  // The exit barrier is a module singleton: a new server must never inherit a
+  // gate closed by a previous create/stop cycle in this process (tests, embeds).
+  // Cycles are strictly sequential. See change: settle-server-credential-writes-on-exit.
+  exitBarrier.reopen();
+  // One-shot rotation of the local token + auth secret that a bare-loopback caller
+  // may already have read through the `~/.pi` anchor. Must precede every read of
+  // either value (the token below, `config.authConfig.secret`). Failure is closed:
+  // exit 1 before listening. See change: close-container-loopback-impersonation (D11).
+  try {
+    const rotation = await rotateSecretsOnce();
+    if (rotation.rotated) {
+      console.log("[rotation] local token and auth secret rotated once; existing sessions and proof cookies are invalidated");
+      if (rotation.newSecret && config.authConfig) config.authConfig.secret = rotation.newSecret;
+    }
+  } catch (err) {
+    if (err instanceof RotationError) {
+      console.error(err.describe());
+      process.exit(1);
+    }
+    throw err;
+  }
+  // Resolve the credential data key BEFORE anything builds or reads a credential store
+  // (vault, ACME runtime, plugin load) and before `listen`, then migrate plaintext
+  // credential files to envelopes. One 10 s total deadline bounds init; a keychain failure
+  // only leaves the stores locked, it never stops the server from booting. Neither call throws.
+  // See change: encrypt-credentials-at-rest (D4, D7, D11).
+  await initCredentialKey(config.credentialKey);
+  await migrateCredentialFiles({ home: config.credentialKey?.homeDir, log: config.credentialKey?.log });
   // Ensure bridge extension is registered in pi's global settings
   // (needed for bundled installs where pi can't discover it from package.json)
   //
@@ -644,7 +788,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // Seed Windows git/bash source from config so spawn-env augmentation
   // (ToolResolver.buildSpawnEnv + PTY) picks bundled vs host correctly.
   // No-op on macOS/Linux. See change: embed-git-bash-on-windows.
-  setWindowsGitSourceSetting(loadConfig().windowsGitSource);
+  seedWindowsSourceSettings();
 
   // Run migration from sessions.json + state.json if needed
   if (needsMigration()) {
@@ -659,6 +803,8 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   const customEventGroupResolver = new CustomEventGroupResolver(
     customEventGroupsStore.list(),
     customEventGroupMatcher,
+    // Plugin-declared entry types are never grouped. See change: update-flows-plugin (D3).
+    { isPluginEntryType: (t) => getReplayEntryTypes().hidden.includes(t) },
   );
 
   migrateCustomEntryFallbackOverrides(undefined, undefined, Object.fromEntries(
@@ -669,10 +815,19 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // process (restart-to-apply, design D6); the resolver owns the memo +
   // quarantine over the matcher's worker thread (design D3).
 
+  // Copy the shipped welcome tutorial into ~/.pi/dashboard/welcome (version-gated, atomic) BEFORE the
+  // store loads, so the one-time welcome pin sees the directory. No-op without a built tutorial.
+  // See change: add-welcome-tutorial.
+  syncShippedWelcome();
   const preferencesStore = createPreferencesStore(undefined, {
-    customEventGroupDefaults: Object.fromEntries(
-      customEventGroupsStore.definitions().map((g) => [g.id, g.default]),
-    ),
+    welcomeDir: getWelcomeDir(),
+    // A getter: plugin groups merge after this store exists (before `listen`).
+    // See change: externalize-flows-and-subagents (D4).
+    customEventGroupDefaults: () =>
+      Object.fromEntries(customEventGroupsStore.definitions().map((g) => [g.id, g.default])),
+    // One-time compat-switch seed for upgraders with an anthropic sign-in.
+    // See change: seed-claude-compat-on-upgrade (design D2).
+    hasAnthropicCredential,
   });
   // Single cwd-policy registry (Part B — host-cwd-policy). Recognized workspace
   // roots = pinned directories + every folder in a folder-workspace, evaluated
@@ -686,6 +841,16 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     ],
   });
   setCwdPolicyRegistry(cwdPolicyRegistry);
+  // Auto-seed pi project defaults (change: auto-seed-project-defaults). The
+  // boot sweep covers folders the dashboard ALREADY knows about — pinned dirs +
+  // workspace folders, the same set `recognizedRoots` spans; folders learned
+  // later are covered by the pin handler and bridge registration. Each dir is
+  // deferred onto its own tick, so a large pin list never stalls startup.
+  configureProjectSeed(resolveAutoSeedEnabled(loadConfig(), CONFIG_FILE));
+  sweepKnownProjects([
+    ...preferencesStore.getPinnedDirectories(),
+    ...preferencesStore.getWorkspaces().flatMap((w) => w.folders),
+  ]);
   // Server identity + device pairing (D2/D5/D6). Additive; independent of OAuth.
   const serverIdentity = ensureServerIdentity();
   const pairedDeviceRegistry = new PairedDeviceRegistry();
@@ -745,7 +910,11 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   let tlsBoundAt = 0;
   // Strict local-proof context (`requireLocalProof`, live config read). Threaded to
   // every genuinely-local admission site. See change: harden-trust-and-credential-boundaries (D2).
-  const localTrust = createLocalTrustContext(localToken, liveRequireLocalProof);
+  // The proof cookie is bound to the listener's port; `0` until `listen` runs (inject() in tests).
+  let httpListenPort = 0;
+  /** Rate-limited (per device) below-operate bridge-ticket refusal line (D2). */
+  const logTicketRefusal = createTicketRefusalLog({ windowMs: CONTENTION_RATE_LIMIT, prefix: (id) => auditPrefix(id) });
+  const localTrust = createLocalTrustContext(localToken, liveRequireLocalProof, () => httpListenPort);
   const localProofCodes = new LocalProofCodeStore();
   const pairingManager = new PairingManager({
     registry: pairedDeviceRegistry,
@@ -823,6 +992,12 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // so `worktree_init_*` events stream only to the dialog that
   // initiated the run. See change: generalize-worktree-init-hook.
   const worktreeInitRegistry = createWorktreeInitRegistry();
+  // Latched at the top of `stop()`: the plugin spawn hook refuses a launch that resumes after it
+  // (its child would escape the shutdown sweeps). See change: add-plugin-spawn-worktree.
+  let serverStopping = false;
+  // Cancels the deferred registry build + the settle-pass subscription (set in `_startCore`).
+  // See change: authoritative-context-window.
+  let stopContextWindowSettlePass: (() => void) | undefined;
 
   // Restore sessions from per-session .meta.json files (scans ~/.pi/agent/sessions/)
   const scanStartedAt = Date.now();
@@ -970,7 +1145,10 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     // (heartbeat tail, click-induced state sync, late bridge events) do
     // NOT re-fire it.
     // See changes: pin-and-search-sessions, simplify-session-card-ordering.
-    const wasEnded = endedSessionIds.has(sessionId);
+    // `priorStatus === "ended"` covers an ended record `restore()`d after the
+    // boot snapshot (on-demand discovery seed, unarchive, late boot seed),
+    // which the set never saw. See change: fix-discovery-resurrects-archived.
+    const wasEnded = endedSessionIds.has(sessionId) || ctx?.priorStatus === "ended";
     const isEnded = session.status === "ended";
     if (isEnded && !wasEnded) {
       // Just transitioned alive→ended. The id STAYS in the order map
@@ -1072,9 +1250,11 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       }
     }
   };
-  // Track which session ids we've seen as ended at least once, so the
-  // onChange hook can detect actual alive→ended transitions vs. mere
-  // re-emits of the ended state.
+  // Ids seen as ended: the boot snapshot plus every alive→ended `onChange`,
+  // so the hook can tell a real alive→ended transition from a re-emit of the
+  // ended state. Ended records `restore()`d after this snapshot are NOT in
+  // it; their ended→alive register is detected via `ctx.priorStatus`.
+  // See change: fix-discovery-resurrects-archived.
   const endedSessionIds = new Set<string>(
     sessionManager.listAll().filter((s) => s.status === "ended").map((s) => s.id),
   );
@@ -1256,7 +1436,15 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   /** This process's place in the per-HOME rendezvous (task 2.0a). */
   let homeRendezvous: import("./lifecycle/home-rendezvous.js").HomeRendezvous | null = null;
 
+  /** Live `tls.enabled && tls.acceptBridges`: the one read behind bridge routing, vault trust and the switch hook. */
+  const tlsBridgesLive = (): boolean => {
+    const live = loadConfig().tls;
+    return live.enabled && live.acceptBridges;
+  };
+  // The vault hub is created further down; the gateway reports routing changes through this late binding.
+  let onVaultRoutingChanged: ((sessionId: string, declared?: { certValidation?: "enforced" }) => void) | undefined;
   const piGateway = createPiGateway(sessionManager, {
+    onRoutingChanged: (sessionId, declared) => onVaultRoutingChanged?.(sessionId, declared),
     ...(config.pingInterval !== undefined ? { pingInterval: config.pingInterval } : {}),
     // The identity a move TARGET announces on `provisional_accepted`, so the
     // mover can prove it reached the instance it named (D14). Unset, every
@@ -1372,7 +1560,20 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   const terminalGateway = createTerminalGateway(terminalManager);
 
   // Live-server-preview manager (loopback dev-server allowlist + proxy).
-  const liveServerManager = createLiveServerManager(preferencesStore);
+  // Ports the dashboard itself listens on are never previewable (a loopback origin is trusted
+  // by its CORS / mutation gates). See change: improve-canvas-html-and-url-ux (D1).
+  // Tier 3 pool (D5) + the proxy deps it forwards through: both late-bound (the manager's `ownPorts` reads the pool at seed time).
+  let previewPool: PreviewPool | undefined;
+  // Late-bound like `previewPool`: the observer is built with the dispatcher, after the store whose `onDelete` feeds it.
+  let previewObserver: PreviewObserver | undefined;
+  let liveProxyDepsRef: LiveProxyDeps | undefined;
+  const liveServerManager = createLiveServerManager(preferencesStore, {
+    ownPorts: () => {
+      const tls = loadConfig().tls;
+      // Pool ports (tier 3) are the dashboard's own: no target may point at one (D5).
+      return [config.port, config.piPort, ...(tls?.enabled ? [tls.port] : []), ...(previewPool?.poolPorts() ?? [])];
+    },
+  });
 
   // ACP host A (in-process): attach virtual connections to THIS gateway.
   // See change: add-acp-session-driver (D1).
@@ -1404,6 +1605,20 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
 
   const replayState = createReplayState(config.replayTimings);
   const browserGateway = createBrowserGateway(sessionManager, eventStore, piGateway, undefined, pendingForkRegistry, sessionOrderManager, preferencesStore, directoryService, terminalManager, pendingDashboardSpawns, config.maxWsBufferBytes, pendingAttachRegistry, pendingInitialPromptRegistry, pendingResumeIntents, pendingClientCorrelations, pendingWorktreeBaseRegistry, metaPersistence, fitWorkerPool, config.maxReplayEvents, config.replayWindowMode, sessionArchive, pendingArchiveIntents, remoteTranscriptStore, pendingPrincipalOwnerRegistry, identityEnforced, undefined, questionStore, browseRoots, replayState);
+  // A revoke closes every open socket of that device (4401 / `device revoked`): browser sockets (tagged at
+  // upgrade from the ticket) and bridge sockets. See change: device-key-mutual-check (D7).
+  pairedDeviceRegistry.onRevoked((deviceId) => {
+    const closed = closeDeviceSockets(browserGateway.wss.clients, deviceId) + piGateway.closeDeviceSockets(deviceId);
+    if (closed > 0) console.log(`[ws-gate] device revoke closed ${closed} socket(s)`);
+  });
+  // Transition-only feed behind `GET /api/events/stream` (registry frames + question changes).
+  // See change: add-agent-event-stream.
+  const agentEventHub = createAgentEventHub({
+    listQuestionRows: () => questionStore.listRows(),
+    ownerOf: (sessionId) => sessionManager.get(sessionId)?.principalOwner,
+  });
+  browserGateway.onRegistryFrame(agentEventHub.onRegistryFrame);
+  questionStore.onChange(agentEventHub.onQuestionChange);
   // App-wide pairing approval dialog: a content-free hint on every pending
   // change; operator browsers refetch the guarded list (D1).
   // See change: add-pairing-approval-dialog.
@@ -1429,21 +1644,6 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     isViewed: (id) => browserGateway.viewedSessionTracker.isViewedByAnyone(id),
   });
 
-  // Editor-pane changed-on-disk watch: the browser declares its open files via
-  // `watch_files`; the server watches exactly those and pushes `file_changed`.
-  // Torn down on disconnect so no fd leaks. See change: split-editor-workspace.
-  const fileWatchManager = createFileWatchManager();
-  browserGateway.registerHandler("watch_files", (msg: { sessionId?: string; cwd?: string; paths?: unknown }, _ws) => {
-    if (!msg?.sessionId || !msg?.cwd) return;
-    // Gate: only watch under a known session cwd (mirrors /api/file).
-    if (!sessionManager.listAll().some((s) => s.cwd === msg.cwd)) return;
-    // Harden against a malformed client payload: keep only string rel-paths.
-    const paths = Array.isArray(msg.paths) ? msg.paths.filter((p): p is string => typeof p === "string") : [];
-    fileWatchManager.setWatched(_ws, msg.sessionId, msg.cwd, paths, (sessionId, path) =>
-      browserGateway.broadcast({ type: "file_changed", sessionId, path }),
-    );
-  });
-  browserGateway.registerDisconnectHandler((ws) => fileWatchManager.clearConnection(ws));
 
   // Resolve package version once at startup
   const __require = createRequire(import.meta.url);
@@ -1557,6 +1757,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // death signal, even when no terminal pi event was forwarded.
   // See change: finalize-automation-run-on-session-death.
   const pluginSessionEndSubs = new Set<(sessionId: string) => void>();
+  // Plugin status-ended subscribers (ServerPluginContext.onSessionStatusEnded). Fired
+  // from sessionManager.onEnded via wireEvents on EVERY end transition (unregister,
+  // status set to ended, end-reason re-fire; not a relocation). Handlers are idempotent.
+  // See change: move-subagents-to-plugin (D4).
+  const pluginSessionStatusEndSubs = new Set<(sessionId: string) => void>();
+  // Post-boot plugin discovery (refreshPluginDiscovery + local-scope detection); built right
+  // after the boot `loadServerEntries` pass. See change: decouple-plugins-from-core (5.5, 5.9).
+  let pluginDiscovery: PluginDiscoveryWiring | undefined;
   // Plugin shutdown subscribers (ServerPluginContext.onShutdown). Dispatched
   // in server stop() at the exact point the goal supervisor disposes today —
   // BEFORE piGateway.stop() tears bridges down — so plugin backoff timers /
@@ -1577,25 +1785,62 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // loader's topological order guarantees a provider's registerPlugin runs
   // before a dependent's consume. In-process only.
   // See change: register-plugin-automation-events.
-  const pluginServiceRegistry = new Map<string, unknown>();
+  // Records the PROVIDER plugin per key and enforces service-key
+  // ownership (provider id MUST equal <source>). Host-set entries
+  // (`.set`) carry provider "host". See change: harden-git-terminal-plugin-boundaries (D16).
+  const pluginServiceRegistry = createPluginServiceRegistry();
+  // Manifest `emits` per plugin, recorded at context creation. A plugin's types
+  // count only while it is LOADED (status store, live), so an unloaded or
+  // disabled provider's types leave every allowlist at once.
+  const pluginManifestEmits = new Map<string, readonly string[]>();
+  const loadedManifestEmits = (pluginId: string): readonly string[] | undefined =>
+    getPluginStatusStore().getStatus(pluginId)?.loaded === true ? pluginManifestEmits.get(pluginId) : undefined;
+  // Manifest `consumesServicePrefix` per plugin (same lifecycle as `emits`):
+  // the namespace whose providers widen that plugin's emit allowlist.
+  // See change: decouple-automation-plugin-core-hooks.
+  const pluginServicePrefixes = new Map<string, string>();
+  const loadedServicePrefix = (pluginId: string): string | undefined =>
+    getPluginStatusStore().getStatus(pluginId)?.loaded === true ? pluginServicePrefixes.get(pluginId) : undefined;
+  // Read-only lookup for the consuming plugin's action registry subset check.
+  pluginServiceRegistry.set("host.pluginManifestEmits", loadedManifestEmits);
   // Host-provided known-folder set for plugin cwd validation: session cwds ∪
   // pinned directories, as a LIVE getter (not a boot-time snapshot) so plugins
   // see folders added later. kb-plugin consumes this to guard its /api/kb/*
   // routes against arbitrary-path indexing — a session-less worktree appears
   // only via pinned dirs, unreachable from the plugin sessionManager surface.
   // See change: add-kb-folder-slot.
-  pluginServiceRegistry.set("host.knownFolderCwds", (): string[] => {
-    const set = new Set<string>();
-    for (const s of sessionManager.listAll()) if (s.cwd) set.add(s.cwd);
-    for (const d of preferencesStore.getPinnedDirectories()) set.add(d);
-    return [...set];
-  });
+  // The ONE known-set function: core git/openspec/folder-project route admission uses it
+  // too. See change: core-cwd-admission.
+  const knownFolderCwds = (): string[] => listKnownFolderCwds({ sessionManager, preferencesStore });
+  pluginServiceRegistry.set("host.knownFolderCwds", knownFolderCwds);
   // `indeterminate` plugin cwd admissions (a git probe that did not complete)
   // are worth a log line — today they are invisible — but throttled per cwd and
   // LRU-bounded. Plugins pass this as `admitCwd`'s `onIndeterminate`.
   // See change: harden-plugin-cwd-admission (D7).
   const cwdAdmissionLogger = createIndeterminateLogger({ warn: (m) => console.warn(m) });
   pluginServiceRegistry.set("host.cwdAdmissionOnIndeterminate", cwdAdmissionLogger);
+  // Cwd admission of the file-family routes, live preview and `watch_files`: the same known set and
+  // indeterminate logger as the plugin / git / openspec routes. See change: core-file-cwd-admission.
+  const fileRouteAdmission: RouteAdmissionDeps = {
+    knownCwds: knownFolderCwds,
+    admitOptions: { onIndeterminate: cwdAdmissionLogger },
+  };
+  // Editor-pane changed-on-disk watch: the browser declares its open files via
+  // `watch_files`; the server watches exactly those and pushes `file_changed`.
+  // Torn down on disconnect so no fd leaks. See change: split-editor-workspace.
+  // The cwd is admitted through the shared guard (change: core-file-cwd-admission).
+  const watchFiles = createWatchFilesHandler({
+    routeAdmission: fileRouteAdmission,
+    manager: createFileWatchManager(),
+    onChange: (sessionId, path) => browserGateway.broadcast({ type: "file_changed", sessionId, path }),
+  });
+  browserGateway.registerHandler("watch_files", (msg: WatchFilesMessage, ws) => {
+    // The gateway does not await custom handlers: a rejection must not escape it.
+    watchFiles.handle(msg, ws).catch((err: unknown) => {
+      console.warn(`[watch_files] handler failed: ${(err as Error)?.message ?? err}`);
+    });
+  });
+  browserGateway.registerDisconnectHandler((ws) => watchFiles.onDisconnect(ws));
   // pi's project-trust rule as a SESSION applies it (recorded decision, else
   // `defaultProjectTrust`), consumed by mcp-client to decide whether a
   // folder's `.pi/mcp.json` is active. Resolved once; an unresolvable pi reads
@@ -1603,12 +1848,24 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // Durable dashboard trust is mirrored into pi's `project_trust` through a
   // server-written snapshot (rebuilt now from the persisted stores, so a crash
   // between a revoke's two writes heals at boot). See change: mirror-dashboard-trust-to-pi.
+  // Server-lifetime ("live") trust: session worktree trust, session grants, YOLO
+  // roots. Counted into the snapshot as `liveCount` only; the YOLO controller is
+  // constructed further down, so it is read through a late-bound reference.
+  // See change: mirror-dashboard-trust-live-remote.
+  let yoloForLiveTrust: YoloController | undefined;
+  const piTrustLive = createPiTrustLiveProvider({
+    getConfig: () => loadConfig().piTrustMirror,
+    listSessionTrust: listSessionWorktreeTrust,
+    listSessionGrants: () => listAccessGrants().filter((g) => g.scope === "session"),
+    getYolo: () => yoloForLiveTrust,
+  });
   const piTrustMirror = createPiTrustMirrorService({
     getConfig: () => loadConfig().piTrustMirror,
     listPinned: () => preferencesStore.getPinnedDirectories(),
     listWorkspaceFolders: () => preferencesStore.getWorkspaces().flatMap((w) => w.folders),
     listWorktreeTrust: listPersistedWorktreeTrust,
     listPersistedGrants: () => listAccessGrants().filter((g) => g.scope === "project"),
+    live: piTrustLive,
   });
   setPiTrustMirror(piTrustMirror);
   try {
@@ -1631,6 +1888,10 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   preferencesStore.onWorkspacesChanged(queueMirrorRefresh);
   setGrantsChangedListener(queueMirrorRefresh);
   setTrustChangedListener(queueMirrorRefresh);
+  // Session entries never reach disk, so their listeners recompute the live count
+  // synchronously (the snapshot is rewritten before the action reports success).
+  setSessionGrantsChangedListener(() => piTrustMirror.noteLiveChanged());
+  setSessionTrustChangedListener(() => piTrustMirror.noteLiveChanged());
   const hostProjectTrust = await loadHostProjectTrustService();
   pluginServiceRegistry.set("host.isProjectTrusted", hostProjectTrust.isProjectTrusted);
   pluginServiceRegistry.set("host.projectTrustSource", hostProjectTrust.projectTrustSource);
@@ -1638,6 +1899,32 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // cwd-policy as the spawn funnel composes it, so the team plugin can refuse a
   // start whose skill set the policy would narrow. See change: add-team-skill-access (D7).
   pluginServiceRegistry.set("host.resolveCwdPolicy", (cwd: string) => cwdPolicyRegistry.resolve(cwd));
+  // Authenticated loopback REST for plugins (fixed allowlist; per-request local proof, token never exposed).
+  // See change: add-agent-teams-openspec (D4/D8).
+  pluginServiceRegistry.set(HOST_LOCAL_REQUEST_KEY, createHostLocalRequest({ getToken: () => localToken, host: config.host, getPort: () => httpListenPort }));
+  // `@role` default model: re-mirror into pi when its resolution moves (roles
+  // watcher calls this), and expose the ref for the Roles "used by" list.
+  // See change: default-model-follows-role (D4, D5).
+  // The alias default resolves through `model.aliases`, so the baseline is
+  // seeded on the FIRST `@` provider registration below (not here, before
+  // plugins load) — an ordinary restart never rewrites pi's settings.json.
+  const piDefaultRemirror = createPiDefaultRemirror({ readDashboardConfig: loadConfig });
+  setActivePiDefaultRemirror(piDefaultRemirror);
+  pluginServiceRegistry.set("host.remirrorPiDefaults", () => piDefaultRemirror.remirror());
+  pluginServiceRegistry.set("host.defaultModelRef", () => piDefaultRemirror.defaultModelRef());
+  // Generic alias seam: ONE host-owned provider slot per prefix (plugins register
+  // through `ctx.registerAliasProvider`), published as the host facade under
+  // `model.aliases` (a plugin `provide` cannot overwrite a host key). The FIRST
+  // registration of the `@` prefix seeds the pi-default mirror so the seed sees
+  // the provider (a same-plugin re-register never re-seeds).
+  // See change: extract-roles-from-core (D2, D4).
+  const aliasProviders = createAliasProviderRegistry({ onFirstRegister: seedOnFirstAtProvider(piDefaultRemirror) });
+  pluginServiceRegistry.set(MODEL_ALIASES_SERVICE, aliasProviders.facade);
+  // Core consumers (spawn choice, brief, completion test) read the same facade per call.
+  setModelAliases(aliasProviders.facade);
+  // providers.json write seam for trusted plugins, on the write chain shared
+  // with provider CRUD. See change: extract-roles-from-core (D6).
+  const providersFileService = createProvidersFileService();
   // Operator-visible (global + global-package) skills for the team plugin's
   // admin skill picker. Never project-local. See change: add-team-skill-access (D11).
   pluginServiceRegistry.set("host.listOperatorSkills", async () =>
@@ -1653,9 +1940,11 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // `onRequest` hook — `/mcp` deliberately does not trust
   // `request.isAuthenticated`, so it needs the registry directly.
   // See change: add-dashboard-mcp-server.
+  const deviceTokenServices = createDeviceTokenServices(pairedDeviceRegistry);
   pluginServiceRegistry.set(
     "host.verifyDeviceToken",
-    (token: string): string | null => pairedDeviceRegistry.verify(token)?.id ?? null,
+    // The request is optional (the plugin host services receive none today): absent → non-proven, fail closed.
+    deviceTokenServices.verifyDeviceToken,
   );
   // Tier-aware service board entry (change: expand-mcp-tiered-surface, D1).
   // A NEW key, not a signature change to the old one: `mcp-server-plugin` is
@@ -1664,7 +1953,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // `host.verifyDeviceToken` with `tier: "operate"`.
   pluginServiceRegistry.set(
     "host.verifyDeviceTokenTier",
-    (token: string) => pairedDeviceRegistry.verify(token),
+    deviceTokenServices.verifyDeviceTokenTier,
   );
   // Prefers the BOUND port, falls back to the CONFIGURED one.
   //
@@ -1694,11 +1983,16 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // Private plugin request/reply lane: one handler per (pluginId, type), reply
   // sent host-internally on the requesting socket (not the priority-gated
   // sendExtensionMessage). See change: expose-plugin-credential-and-oauth-seams (D7).
-  const pluginRequestLane = createPluginRequestLane((sessionId, msg) =>
-    piGateway.sendToSession(sessionId, msg),
+  const pluginRequestLane = createPluginRequestLane(
+    (sessionId, msg) => piGateway.sendToSession(sessionId, msg),
+    // A hub-local-only reply is delivered only to the socket that passed the gate (see the lane).
+    { currentChannel: (sessionId) => piGateway.channelOf(sessionId) },
   );
-  function dispatchPluginRequest(sessionId: string, msg: PluginRequestMessage): void {
-    pluginRequestLane.handle(sessionId, msg).catch((err) => {
+  // Forward the SENDING socket's own origin + channel (never `originOf(sessionManager.get(id))` /
+  // `channelOf(id)`, which follow the routing entry and the recorded session, not the sender).
+  // See change: harden-bridge-session-claim (D3).
+  function dispatchPluginRequest(sessionId: string, msg: PluginRequestMessage, conn?: GatewayConn): void {
+    pluginRequestLane.handle(sessionId, msg, conn).catch((err) => {
       console.error("[plugin-request]", err);
     });
   }
@@ -1713,6 +2007,37 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     for (const h of pluginSessionEndSubs) {
       try { h(sessionId); } catch (err) { console.error("[plugin-onSessionEnded]", err); }
     }
+    pluginDiscovery?.onSessionEnded();
+  }
+  // Record what a loaded plugin owns (manifest `eventTypes`, tool-renderer claims) so the
+  // store/delivery policies it registers apply to its own types and claimed tools only.
+  // Reuses the bridge ownership table builder. See change: move-subagents-to-plugin (D1, D3).
+  function recordPluginPolicyOwnership(plugin: Parameters<typeof buildPluginOwnership>[0][number]): void {
+    const own = buildPluginOwnership([plugin]);
+    getPluginPolicyRegistry().setOwnership(plugin.manifest.id, {
+      eventTypes: Object.keys(own.eventTypes),
+      tools: Object.keys(own.toolClaims),
+    });
+  }
+  function dispatchPluginSessionStatusEnded(sessionId: string): void {
+    for (const h of pluginSessionStatusEndSubs) {
+      try { h(sessionId); } catch (err) { console.error("[plugin-onSessionStatusEnded]", err); }
+    }
+  }
+  // ctx.appendEvent: store + broadcast an event of a type the calling plugin owns
+  // (manifest `eventTypes`); store WITHOUT broadcast while the session replays,
+  // like the core tool-call heal. Anything else is refused and counted, never thrown.
+  // See change: move-subagents-to-plugin (D4).
+  const appendPluginOwnedEvent = createPluginEventAppender({
+    registry: getPluginPolicyRegistry,
+    eventStore,
+    isReplaying: (sessionId) => replayState.controller.replayingSessions.has(sessionId),
+    broadcastEvent: (sessionId, seq, event) => browserGateway.broadcastEvent(sessionId, seq, event),
+  });
+  // A bridge registered: a cwd not yet scanned may carry local-scope plugins. Deferred one tick so the
+  // session is in the manager's active list. See change: decouple-plugins-from-core (task 5.9).
+  function dispatchSessionRegisteredCwd(cwd: string): void {
+    setImmediate(() => pluginDiscovery?.onSessionRegistered(cwd));
   }
   // Notify a resolved session's OWNING plugin only. Routed by ownerId so no
   // plugin sees another's ref. See change: detach-automation-goal-from-core.
@@ -1759,15 +2084,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // D8: bridges whose extension differs from the active runtime's get one
   // `/reload` (through the same ladder as the reload button), once idle.
   // Electron only: validated PI_DASHBOARD_EXTENSION_DIR set at spawn.
+  // The reload rides the shared busy rule + queue (dispatchReload); the guard
+  // marks the runtime reloaded only on the terminal `completed`.
+  // See change: fix-reload-during-run.
   const extensionReloadGuard = createExtensionReloadGuard({
     active: () => activeExtension,
-    isBusy: (sid) => {
-      const s = sessionManager.get(sid);
-      return s?.status === "streaming" || s?.compacting === true;
-    },
-    reload: (sid) => {
+    reload: (sid, onTerminal) => {
       console.log(`[runtime-overlay] extension identity differs → /reload session=${sid} runtime=${activeExtension?.runtimeId}`);
-      return dispatchReload(sid);
+      return dispatchReload(sid, { trigger: "extension-identity", onTerminal: (_s, ok) => onTerminal(ok) });
     },
     onMismatch: (sid, detail) => console.warn(`[runtime-overlay] ${detail} session=${sid}`),
   });
@@ -1783,7 +2107,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // Credential vault: store + delivery hub. The hub answers bridge sync
   // requests and pushes on every vault write / config change; values travel only
   // on the session-private bridge lane. See change: add-credential-vault.
-  const vaultStore = createVaultStore();
+  const vaultStore = createVaultStore({ codec: getCredentialCodec("vault") });
   // ACME DNS-01 certificate source: solver secrets live in this vault (kind `tls-solver`).
   // GC of orphaned namespaces/account keys runs once at start. See change: add-acme-dns01-certs.
   configureAcmeRuntime({ credentials: createAcmeCredentials(vaultStore) });
@@ -1801,15 +2125,45 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     isSessionConnected: (sessionId) => piGateway.getConnectedSessionIds().includes(sessionId),
     isDeliveryEnabled: () => loadConfig().vault.deliveryEnabled,
     getGraceHours: () => loadConfig().vault.offlineGraceHours,
+    // What the hub itself observed about each socket, and the registry's view of the device behind it
+    // (prove-vault-bridge-tls D3-D5). A TLS-admitted channel also needs the switch live-on.
+    getChannel: (sessionId) => piGateway.channelOf(sessionId),
+    getDeviceTrust: (deviceId) => pairedDeviceRegistry.deviceTrust(deviceId),
+    isTlsBridgesLive: tlsBridgesLive,
+    exposurePending: () => pairedDeviceRegistry.exposurePending(),
   });
+  // Sudo credential prompt: in-memory relay (never persists a password); the bridge must also pass the
+  // vault trust predicate. See change: add-sudo-credential-prompt.
+  const sudoCredential = createSudoCredentialRelay({
+    browsers: browserGateway.sudoSeam,
+    sendToBridge: (sessionId, msg) => piGateway.sendToSession(sessionId, msg),
+    isBridgeTrusted: (sessionId) => vaultDelivery.isBridgeTrusted(sessionId),
+    cacheMinutes: () => loadConfig().sudoCredentialPrompt.cacheMinutes,
+  });
+  browserGateway.setSudoCredentialRelay(sudoCredential);
+  onVaultRoutingChanged = (sessionId, declared) => vaultDelivery.handleRegister(sessionId, declared);
+  // Revoke, rotation, add and a first plaintext exposure withdraw within the push debounce (~150 ms).
+  pairedDeviceRegistry.onChange(() => vaultDelivery.schedulePush());
+  // Time-based expiry has no event: a 30 s sweep pushes only when a device LEFT the active set.
+  const stopDeviceExpirySweep = startDeviceExpirySweep({
+    activeIds: () => pairedDeviceRegistry.activeIds(),
+    onLeft: () => vaultDelivery.schedulePush(),
+  });
+  // Manifest ownership sent to every bridge on register + checked on event_forward ingest.
+  // Built eagerly once: the first discovery is a synchronous scan the register path must not pay.
+  // See change: move-subagents-to-plugin (D1).
+  const pluginOwnership = createPluginOwnership(() => discoverPlugins());
+  pluginOwnership.table();
   const thinkingTranslationService = createThinkingTranslationService({
     sendToSubscribers: (sessionId, frame) => browserGateway.sendEphemeralToSubscribers(sessionId, frame),
   });
   wireEvents({
+    pluginOwnership,
     thinkingTranslationService,
     replayState,
     inFlightToolCalls,
     vaultDelivery,
+    sudoCredential,
     // Lazy: `yolo` is constructed further down; a pre-init call throws and the
     // handler declines. See change: yolo-covers-agent-path-gate.
     decideAgentPath: (p) =>
@@ -1817,8 +2171,8 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         path: p,
         hostGateMode: resolveHostGateMode(process.env.PI_DASHBOARD_HOST_GATE, liveHostGateMode()).mode,
       }),
-    onBridgeRegister: (sid, identity) => {
-      const outcome = extensionReloadGuard.onRegister(sid, identity);
+    onBridgeRegister: (sid, identity, sessionFile) => {
+      const outcome = extensionReloadGuard.onRegister(sid, identity, sessionFile);
       if (outcome !== "skipped") {
         console.log(`[runtime-overlay] bridge register session=${sid} extension=${identity?.dir ?? "(none)"} outcome=${outcome}`);
       }
@@ -1859,8 +2213,23 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     },
     dispatchPluginPiMessage,
     dispatchPluginRequest,
+    // D9: the bridge reserve-path pair; late-bound (the stores are built after `wireEvents`).
+    previewPathBridge: () =>
+      previewPaths
+        ? {
+            reserve: {
+              store: previewPaths,
+              hasTier5Viewer: () => hasTier5Viewer(browserGateway.wss.clients),
+              portRefusal: (port) => liveServerManager.portRefusal(port),
+            },
+            deviceTier: (deviceId) => pairedDeviceRegistry.list().find((d) => d.id === deviceId)?.tier,
+            isSessionLive: (id) => piGateway.getConnectedSessionIds().includes(id),
+          }
+        : undefined,
     dispatchPluginRawEvent,
     dispatchPluginSessionEnded,
+    dispatchPluginSessionStatusEnded,
+    dispatchSessionRegisteredCwd,
     metaPersistence,
     liveEpoch,
     commitDraftRelay,
@@ -1890,8 +2259,15 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     onParentDead: () => server.stop({ exitIntent: "ephemeral" }),
   });
 
+  // Preview-shaped Hosts are answered by the route-less `previewApp` and never enter the dashboard app (D3).
+  // Late-bound: the capability store the dispatch needs is built further down, before `listen`.
+  // See change: serve-live-previews-on-capability-origin.
+  let previewDispatch: PreviewDispatch | undefined;
+  // Tier-5 pid store; late-bound like `previewDispatch` (the preflight hook is registered before the store exists).
+  let previewPaths: PreviewPathStore | undefined;
   const fastify = Fastify({
     logger: false,
+    serverFactory: previewServerFactory(() => previewDispatch) as never,
     keepAliveTimeout: MAIN_KEEP_ALIVE_TIMEOUT_MS,
     connectionTimeout: MAIN_CONNECTION_TIMEOUT_MS,
     // Add-ons feature ids embed a local package's absolute path (`pkg:local:/…`), which exceeds
@@ -2029,8 +2405,17 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       bindHost: config.host,
       // Exact certificate names of the TLS listener (empty unless enabled + bound).
       tlsListenerNames: () => tlsListener.tlsListenerNames(),
+      // The `live preview capability hosts` pattern row (D3): present whenever previews are on.
+      livePreviewEnabled: () => getResolvedPreviewOrigins().enabled,
     },
     ...resolveHostGateMode(process.env.PI_DASHBOARD_HOST_GATE, liveHostGateMode()),
+  });
+  // Inputs of the preview-origin overlap checks (D12): live tunnels, TLS names and the static
+  // admission classifier, so a label-shaped host that is already admitted is never shaped as a preview.
+  setPreviewOriginsRuntime({
+    tunnelOrigins: liveTunnelOrigins,
+    tlsNames: () => tlsListener.tlsListenerNames(),
+    classifyAdmittedHostname: (hostname) => classifyAdmittedHostname(hostname, getHostGateCtx().admission),
   });
   /**
    * The ONE origin-policy input, shared by the CORS plugin, the WS upgrade gate
@@ -2052,6 +2437,8 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     // which single origin we mint OAuth URIs and set cookies for.
     // See change: add-zrok-custom-reserved-name (D4).
     getLiveTunnelOrigins: liveTunnelOrigins,
+    // Opt-in zrok wildcard for CORS READS only (B19); admission forces it off.
+    allowZrokWildcard: liveCorsAllowZrokWildcard(),
     allowedHosts: liveAllowedHosts(),
     publicBaseUrls: livePublicBaseUrls(),
     bindHost: config.host,
@@ -2086,6 +2473,18 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   grantPlanes.register(
     createCorsPlane({ readRawCors: () => (readRawConfig().cors ?? {}) as Record<string, unknown>, writeConfigPartial }),
   );
+  // Preview egress: an external https origin a restricted live preview may load, granted per project.
+  // The dashboard's own origins (tunnels, public base URLs, configured CORS origins) are never grantable.
+  // See change: improve-canvas-html-and-url-ux (D7).
+  const previewEgressOwnOrigins = (): string[] =>
+    [getTunnelUrl(), ...liveTunnelOrigins(), ...livePublicBaseUrls(), ...corsAllowedOrigins()].flatMap((u) => {
+      try {
+        return typeof u === "string" && u ? [new URL(u).origin] : [];
+      } catch {
+        return [];
+      }
+    });
+  grantPlanes.register(createPreviewEgressPlane({ ownOrigins: previewEgressOwnOrigins }));
   // YOLO (design D13): consulted at the prompt point; the refusal ledger stops it
   // reversing an explicit deny. Environment activation is attempted once, at
   // boot, and refused outright in report mode or on any unusable root.
@@ -2093,6 +2492,8 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     hostGateMode: () => resolveHostGateMode(process.env.PI_DASHBOARD_HOST_GATE, liveHostGateMode()).mode,
     isRefused,
   });
+  yoloForLiveTrust = yolo;
+  yolo.setChangeListener(() => piTrustMirror.noteLiveChanged());
   const yoloBoot = yolo.activateFromEnv(process.env[YOLO_ENV]);
   if (yoloBoot.ok) {
     const s = yoloBoot.session;
@@ -2124,6 +2525,62 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         console.error(`[access-grant] grant_response failed: ${(err as Error)?.message ?? err}`);
       });
   });
+  // Access provisioning (change: add-access-provisioning): the registry wired to the gateway's
+  // operator sockets (live capability AND operate tier), with its per-request expiry timers.
+  const provisioning = installProvisioning({
+    gateway: browserGateway,
+    deps: {
+      now: Date.now,
+      grants: createDefaultProvisioningGrantStore(),
+      // Same two calls as `storePiTrustChoiceOfVerdict`: store the choice, then refresh the snapshot.
+      mirror: () => ({
+        setChoice: (kind, folder, choice) => {
+          piTrustMirror.setChoice(kind, folder, choice);
+          piTrustMirror.refresh();
+        },
+      }),
+      ladder: {
+        killSwitch: () => isGrantPromptKilled(),
+        promptEnabled: () => loadConfig().accessGrants?.promptEnabled === true,
+        hostGateMode: () => resolveHostGateMode(process.env.PI_DASHBOARD_HOST_GATE, liveHostGateMode()).mode,
+      },
+    },
+  });
+  browserGateway.registerHandler("provision_response", provisioning.onResponse);
+  // openspec-pipeline trust requests (change: dashboard-grant-pipeline-trust): the registry wired to the
+  // operator sockets, admitting cwds against the same known set as the git / openspec routes. The two
+  // WS handlers are registered below (literal calls: the bus-client verb-completeness test scans them).
+  const pipelineTrustAdmission: RouteAdmissionDeps = {
+    knownCwds: knownFolderCwds,
+    admitOptions: { onIndeterminate: cwdAdmissionLogger },
+  };
+  const pipelineTrust = installPipelineTrust({
+    gateway: browserGateway,
+    admission: pipelineTrustAdmission,
+    deps: {
+      ladder: {
+        killSwitch: () => isGrantPromptKilled(),
+        promptEnabled: () => loadConfig().accessGrants?.promptEnabled === true,
+        hostGateMode: () => resolveHostGateMode(process.env.PI_DASHBOARD_HOST_GATE, liveHostGateMode()).mode,
+      },
+    },
+  });
+  browserGateway.registerHandler("pipeline_trust_open", pipelineTrust.onOpen);
+  browserGateway.registerHandler("pipeline_trust_response", pipelineTrust.onResponse);
+  // A socket issued a prompt capability (a reloaded tab) gets the pending requests back: that socket only.
+  browserGateway.setCapabilitySnapshot(pipelineTrust.snapshot);
+  // REST refusals whose only fault is missing local proof: one bounded line per (route, reason) per window.
+  // See change: close-container-loopback-impersonation (D6).
+  const localProofRefusalLog = createLocalProofRefusalLogger();
+  setLocalProofRefusalObserver((request) =>
+    localProofRefusalLog.log({
+      peer: request.ip,
+      host: request.headers.host,
+      method: request.method,
+      route: request.routeOptions?.url,
+      reason: "local_proof_required",
+    }),
+  );
   setNetworkDenialObserver((request) => {
     // `pair`: a network match grants nothing, so a denial is not a trust request
     // — the block event is still recorded (by the guard), but no network prompt
@@ -2146,6 +2603,26 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // Origin at all). Report-only default; `PI_DASHBOARD_HOST_GATE=enforce`
   // or `hostGate.mode` flips it. See change: add-host-allowlist-admission (D1).
   fastify.addHook("onRequest", createHostGate(getHostGateCtx, hostGateState, () => config.port));
+  // Plugin capability routes: ONE evaluation per request, right after the host gate and before every other
+  // admission check. A trusted plugin's verifier runs once for a GET/HEAD under its own registered prefix and
+  // the outcome is stamped on the request (`request.capability`); the identity floor, auth plugin, universal
+  // and per-route network guards and the identity road gate read only that stamp.
+  // See change: add-plugin-capability-routes (D1).
+  const capabilityRegistry = createCapabilityRegistry();
+  const capabilityStamper = createCapabilityStamper(capabilityRegistry);
+  fastify.addHook("onRequest", capabilityStamper.hook);
+  fastify.addHook("onClose", async () => capabilityStamper.flush());
+  // A plugin disabled at runtime stops admitting at once (its registrations are swept, not left to a restart).
+  const stopCapabilityDisableSweep = onPluginsDisabled((ids) => {
+    for (const id of ids) capabilityRegistry.releasePlugin(id);
+  });
+  fastify.addHook("onClose", async () => stopCapabilityDisableSweep());
+  // Duplicate `pi_dash_*` cookie names → self-healing 400, directly after the host gate and before the CORS
+  // observer / `@fastify/cors`, so the refusal carries no ACAO and precedes every origin gate. previewApp is exempt
+  // by construction (own Fastify instance). See change: serve-live-previews-on-capability-origin (D10).
+  fastify.addHook("onRequest", createDuplicateCookieGate());
+  // Tier-5 opaque-origin preflight: answered for a VALID `/preview/<pid>/` before `@fastify/cors` denies `null` (D8, P6).
+  fastify.addHook("onRequest", createPreviewPreflight(() => previewPaths));
   // A denied cross-origin Origin may raise a DEFERRED cors-plane prompt; after
   // the host gate so a host-refused request never prompts. Never alters the
   // response. See change: add-access-grant-dialog.
@@ -2197,7 +2674,19 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // `PI_DASHBOARD_CSP=enforce` flips to enforcing once report-only is clean.
   // Skips proxied prefixes (/editor, /live) so their own policies stand.
   // See change: improve-content-editor (§7).
-  registerCsp(fastify, resolveCspMode(process.env.PI_DASHBOARD_CSP));
+  // Trusted Types rides the same hook under its own `PI_DASHBOARD_TRUSTED_TYPES`
+  // mode (also stamped into index.html as a meta). See change: harden-client-sinks (D7).
+  const cspMode = resolveCspMode(process.env.PI_DASHBOARD_CSP);
+  // Resolved ONCE (env → config `security.trustedTypes` → default); the same value feeds the headers and the
+  // index.html meta. Each bad source warns once here, never per request. See change: enforce-trusted-types-default.
+  const ttResolution = resolveTrustedTypesMode({
+    env: process.env.PI_DASHBOARD_TRUSTED_TYPES,
+    config: loadConfig().security?.trustedTypes,
+    cspMode,
+  });
+  for (const w of ttResolution.warnings) console.warn(`[csp] Trusted Types: ${w.message}`);
+  const trustedTypesMode = ttResolution.mode;
+  registerCsp(fastify, cspMode, trustedTypesMode);
 
   // Register auth plugin if configured (must be before routes)
   // Decorate isAuthenticated once, up front, so both the bearer branch and the
@@ -2217,18 +2706,121 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // there. It admits ONLY a valid `/live/<id>/~c/<token>/…` raw path.
   // Liveness is re-checked at every use, so a revoked device, an ended session
   // or a removed target is refused on its next request.
+  // Late-bound live accessor from the auth plugin handle (built below): an OAuth session of a
+  // removed / refused-public-IdP provider is not live. See change: close-security-map-high-findings (D3).
+  let sessionProviderRejectedAccessor: ((provider: unknown) => boolean) | null = null;
+  const sessionProviderRejected = (provider: unknown): boolean => sessionProviderRejectedAccessor?.(provider) ?? false;
+  const capabilityPrincipalLive = (p: import("./live-server/live-capability.js").CapabilityPrincipal): boolean => {
+    if (p.identityExpiresAt !== undefined && p.identityExpiresAt <= Date.now()) return false;
+    // Minted on network trust alone: only valid while network trust still authenticates.
+    if (p.kind === "network") return effectiveTrustMode().mode === "legacy";
+    if (p.kind === "device") return pairedDeviceRegistry.isActive(p.deviceId);
+    if (p.kind === "session" && p.session) return effectiveSessionTier(p.session, passkeyService, sessionProviderRejected) !== null;
+    return true;
+  };
+  // Tier 3 pool (D5): the store's `onDelete` closes the listener of a deleted entry on EVERY deletion path.
+  // Late-bound (`previewPool` is built just below the store it reads).
   const liveCapabilities = new LiveCapabilityStore({
-    isTargetLive: (id) => liveServerManager.get(id) !== undefined,
-    isPrincipalLive: (p) => {
-      if (p.identityExpiresAt !== undefined && p.identityExpiresAt <= Date.now()) return false;
-      // Minted on network trust alone: only valid while network trust still authenticates.
-      if (p.kind === "network") return effectiveTrustMode().mode === "legacy";
-      if (p.kind === "device") return pairedDeviceRegistry.list().some((d) => d.id === p.deviceId);
-      if (p.kind === "session" && p.session) return effectiveSessionTier(p.session, passkeyService) !== null;
-      return true;
+    isTargetLive: (id) => liveServerManager.has(id),
+    isPrincipalLive: capabilityPrincipalLive,
+    onDelete: (entry, reason) => {
+      previewPool?.onDelete(entry, reason);
+      // The entry is gone: drop its "first admit" bookkeeping so observer state tracks live entries (D13, no leak across churn).
+      if (entry.label) previewObserver?.forget(previewLogHash(entry.label));
     },
+    getPreviewConfig: () => getResolvedPreviewOrigins(),
   });
-  fastify.addHook("onRequest", createLiveCapabilityHook(liveCapabilities));
+  // Tier-3 network arm: the dashboard's own peer predicate over the LIVE admission list (`[]` under `pair`), read per request.
+  const poolNetworkTrust = (peer: string, headers: Record<string, unknown>): boolean => isTrustedSource(peer, headers, admissionList(), localTrust);
+  previewPool = createPreviewPool({
+    principalLive: capabilityPrincipalLive,
+    networkTrust: poolNetworkTrust,
+    range: () => {
+      const r = getResolvedPreviewOrigins();
+      return r.enabled ? r.pool : undefined;
+    },
+    bindHost: () => config.host,
+    findByPoolPort: (port) => liveCapabilities.findByPoolPort(port),
+    revokeByPoolPort: (port, reason) => liveCapabilities.revokeByPoolPort(port, reason),
+    touch: (grant) => void liveCapabilities.touch(grant.tokenId, grant.minterKey),
+    manager: liveServerManager,
+    proxyDeps: () => liveProxyDepsRef,
+  });
+  // Tier 5 (`/preview/<pid>/`, D8): one current pid per port target; liveness is re-checked at every use, so a revoked
+  // holder / removed target / disabled previews drops the pid on its next request or sweep.
+  const previewWs = createPreviewWsRegistry();
+  previewPaths = new PreviewPathStore({
+    onDrop: (reason, pid) => {
+      liveLog(undefined, "pid dropped", { reason, h: previewLogHash(pid) });
+      previewWs.closePid(pid); // in-flight HMR sockets die with the pid
+    },
+    targetIdForPort: (port) => liveServerManager.getByPort(port)?.id,
+    isPortAllowed: (port) => liveServerManager.portRefusal(port) === null,
+    isTargetLive: (id) => liveServerManager.has(id),
+    isPrincipalLive: capabilityPrincipalLive,
+    isEnabled: () => getResolvedPreviewOrigins().enabled,
+  });
+  previewPaths.start();
+  // A device revoke closes its pool listeners at once (with their open sockets). Registered HERE, after the store exists: the
+  // registry swallows a listener fault, so a handler registered earlier would silently do nothing (TDZ) for a revoke.
+  pairedDeviceRegistry.onRevoked((deviceId) => liveCapabilities.revokeByDevice(deviceId));
+  // An evicted preset / static target takes its tokens with it.
+  liveServerManager.setEvictionListener((id) => {
+    liveCapabilities.revokeByTarget(id);
+    previewPaths?.revokeByTarget(id);
+  });
+  // Per-token egress state (markup scan, CSP reports, allow-once, project grants). Project grants are read
+  // from their store on every CSP build, so a grant or revoke applies on the next response with no restart.
+  const previewEgress = createPreviewEgress({
+    getStatic: (id) => liveServerManager.getStatic(id),
+    presetCwdOf: (id) => {
+      const sessionId = liveServerManager.presetSessionOf(id);
+      return sessionId ? sessionManager.get(sessionId)?.cwd : undefined;
+    },
+    projectKeyOf: (cwd) => {
+      let real = cwd;
+      try {
+        real = realpathSync(cwd);
+      } catch {
+        /* keep the stated cwd */
+      }
+      return resolveMainPath(real) ?? real;
+    },
+    projectGrants: projectEgressGrants,
+    allowOnce: (viewerId) => liveCapabilities.getAllowOnce(viewerId),
+    ownOrigins: previewEgressOwnOrigins,
+  });
+  // Preview exposure (is the dashboard reachable from anywhere but this machine?). Drives the
+  // scripts rule on restricted mints; a flip to `exposed` kills restricted scripted local-only
+  // tokens and tells open viewers to re-mint. See change: improve-canvas-html-and-url-ux (D5).
+  const previewExposure = createPreviewExposure({
+    getBindHost: () => config.host,
+    getEndpoints: () =>
+      collectEndpoints({
+        providerEndpoints: [getTunnelUrl(), ...liveTunnelOrigins()]
+          .filter((u): u is string => typeof u === "string" && u.length > 0)
+          .map((url) => ({ kind: "public" as const, url, tls: url.startsWith("https://") })),
+        publicBaseUrls: livePublicBaseUrls(),
+        port: config.port,
+        tlsEndpoints: tlsListener.tlsListenerUrls(),
+        includeLocal: false,
+      }).map((e) => e.url),
+    getConfigOverride: livePreviewExposureOverride,
+  });
+  wirePreviewExposure({
+    exposure: previewExposure,
+    capabilities: liveCapabilities,
+    broadcast: (epoch) => browserGateway.broadcastToAll({ type: "preview_exposure_changed", epoch }),
+  });
+  // Detect the flip even when no request arrives (a tunnel connecting), within the viewers' 2 s budget.
+  const previewExposureTimer = setInterval(() => previewExposure.current(), 1000);
+  previewExposureTimer.unref();
+  fastify.addHook("onClose", async () => clearInterval(previewExposureTimer));
+  // A request carrying a forwarding header pins the exposure to `exposed` until restart (fails closed).
+  fastify.addHook("onRequest", async (request) => {
+    previewExposure.noteRequest(request.headers as Record<string, unknown>);
+  });
+  fastify.addHook("onRequest", createLiveCapabilityHook(liveCapabilities, previewPaths));
   registerBearerAuth(fastify, { registry: pairedDeviceRegistry });
   registerDeviceSessionRoutes(fastify, {
     registry: pairedDeviceRegistry,
@@ -2294,7 +2886,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     const enforced = identityEnforced();
     const hasPrincipal = (request as { principal?: unknown }).principal != null;
     const hasLocalToken = hasLocalCredential(request.headers);
-    const allowed = identityFloorAllows({ enforced, path: request.url, method: request.method, hasPrincipal, hasLocalToken });
+    const allowed = identityFloorAllows({ enforced, path: request.url, method: request.method, hasPrincipal, hasLocalToken, capabilityAdmitted: capabilityStampOf(request) !== null });
     if (!allowed) return reply.code(401).send({ success: false, error: "sign_in_required" });
     // D23 break-glass (local-token part): the host-only token with no
     // signed-in principal acts as the local operator on session roads.
@@ -2318,7 +2910,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   passkeyService.configure(config.authConfig);
   let oauthLoginAccessor: (() => boolean) | null = null;
   if (config.authConfig) {
-    oauthLoginAccessor = (await registerAuthPlugin(fastify, {
+    const authHandle = await registerAuthPlugin(fastify, {
       authConfig: config.authConfig,
       port: config.port,
       resolvedTrustedNetworks: config.resolvedTrustedNetworks,
@@ -2327,7 +2919,13 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       localToken,
       localTrust,
       passkeys: passkeyService,
-    })).hasUsableOAuthProvider;
+      // Close open browser + terminal sockets whose session the reload revoked (D3, G7-G10).
+      onAuthReloaded: () => {
+        sweepRevokedSockets({ browser: browserGateway.wss, terminal: terminalGateway.wss });
+      },
+    });
+    oauthLoginAccessor = authHandle.hasUsableOAuthProvider;
+    sessionProviderRejectedAccessor = authHandle.isSessionProviderRejected;
   }
   // Live "is a usable login method configured" (drives the `sign-in` remedy of an
   // `operate_required` refusal). See change: surface-operate-required-remedy.
@@ -2434,6 +3032,21 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     { localToken, localTrust },
   );
 
+  // `/api/health` `networkAccess` verdict: the REST pass predicate evaluated purely
+  // (no telemetry / block events). The admission list goes through a 1 s TTL memo so
+  // attacker-paced health requests cost at most one config `statSync` per second.
+  // See change: surface-network-denial-on-health (D2).
+  let verdictList: { at: number; list: string[] } | undefined;
+  const memoAdmissionList = (): string[] => {
+    const now = Date.now();
+    if (!verdictList || now - verdictList.at >= 1000 || now < verdictList.at) {
+      verdictList = { at: now, list: admissionList() };
+    }
+    return verdictList.list;
+  };
+  const readNetworkVerdict = (request: FastifyRequest): boolean =>
+    evaluateNetworkPass(request, { readTrusted: memoAdmissionList, localToken, localTrust }).passed === null;
+
   // Session control REST API (wraps WebSocket-only operations)
   registerSessionApi(fastify, {
     sessionManager,
@@ -2469,6 +3082,10 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
           }),
       }, extras ?? {}),
     getTrustedNetworks: admissionList,
+    // A `/reload` text over REST rides the reload busy rule + queue.
+    // `reloadCtx` is declared below; this runs per request, after boot.
+    // See change: fix-reload-during-run (D5).
+    routeReloadPrompt: (sessionId, msg, forward) => routeReloadPrompt(sessionId, msg, reloadCtx(), forward, "rest"),
   });
 
   // Register route modules
@@ -2490,8 +3107,8 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     headlessPidRegistry: browserGateway.headlessPidRegistry,
     broadcast: (msg) => browserGateway.broadcast(msg),
   });
-  const dispatchReload = (sid: string) =>
-    dispatchReloadRaw(sid, buildDispatchReloadContext(reloadCtx()));
+  const dispatchReload = (sid: string, opts?: DispatchReloadOptions) =>
+    dispatchReloadRaw(sid, buildDispatchReloadContext(reloadCtx()), opts);
   // No `status`-based filter here on purpose. Every id in this set is either
   // bridge-connected or registry-known, and BOTH are reloadable regardless of
   // what the session map says: a headless session whose bridge died is stamped
@@ -2513,6 +3130,18 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     sessionArchive,
     remoteTranscriptStore,
     isResolverActive: identityEnforced,
+    // `uiUrl` / `diffUrl` origin inputs (read live per request).
+    // See change: add-session-ui-deep-links-for-agents (D1).
+    uiLinks: {
+      configuredOrigins: () =>
+        [
+          ...livePublicBaseUrls(),
+          ...[getTunnelUrl(), ...liveTunnelOrigins()].filter((u): u is string => !!u),
+          config.authConfig?.redirectBaseUrl,
+        ].filter((u): u is string => !!u),
+      isAdmitted: (hostHeader) => isHostAdmitted(hostHeader, getHostGateCtx().admission),
+      port: () => config.port,
+    },
     // Transcript-sourced session diffs dispatch through the same pool the
     // hydration path owns; `maxStringSize` is the store's cap so projected
     // tool payloads match store-sourced ones. See change:
@@ -2530,20 +3159,59 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // connected session so a saved policy applies without a manual restart
   // (pi reads its settings only at session construction). See change:
   // retry-forever-with-stop-control.
-  const reloadConnectedSessions = () => {
-    // Fire-and-forget by contract (the route answers with the target count,
-    // not per-session outcomes), but the rejection is OWNED: `dispatchReload`
-    // reports failures as terminal `command_feedback`, so a throw here is a
-    // bug and must be logged rather than becoming an unhandled rejection.
-    const ids = reloadFanOutTargets();
-    for (const id of ids) {
-      dispatchReload(id).catch((err) => {
+  const reloadConnectedSessions = (trigger = "settings") => {
+    // Fire-and-forget by contract: `classifyReload` decides synchronously
+    // (started vs queued) so the route answers `{reloadedSessions,
+    // deferredSessions}` without awaiting any respawn. The rejection is OWNED:
+    // `dispatchReload` reports failures as terminal `command_feedback`, so a
+    // throw here is a bug and must be logged rather than becoming an unhandled
+    // rejection. See change: fix-reload-during-run.
+    let reloadedSessions = 0;
+    let deferredSessions = 0;
+    for (const id of reloadFanOutTargets()) {
+      const c = classifyReload(id, buildDispatchReloadContext(reloadCtx()), { trigger });
+      if ("queued" in c) {
+        deferredSessions++;
+        continue;
+      }
+      reloadedSessions++;
+      c.started.catch((err) => {
         console.error(`[dashboard] pi-settings reload fan-out failed for ${id}:`, err);
       });
     }
-    return ids.length;
+    return { reloadedSessions, deferredSessions };
   };
   registerPiRetryRoutes(fastify, { networkGuard, reloadConnectedSessions });
+  // Trusted Types / CSP violation counters (authenticated, rate-limited, counters
+  // only). See change: harden-client-sinks (D8).
+  // The store is built first: the violation route feeds its persisted `ttShadow` aggregate.
+  // See change: add-trusted-types-shadow-enforce (D6).
+  const cspReportStore = new CspReportStore();
+  registerCspViolationRoutes(fastify, {
+    networkGuard,
+    log: { warn: (m) => fastify.log.warn(m) },
+    recordShadow: (outcome, count) => cspReportStore.recordShadow(outcome, count),
+  });
+  // Baseline CSP report sink (`POST /__pi/csp-report/:policy`, public to the OAuth gate), its
+  // persisted counter (`~/.pi/dashboard/csp-reports.json`) and the operator reset
+  // (`POST /api/csp-reports/reset`, operate). See change: harden-cors-and-csp-reporting (D8).
+  registerCspReportSink(fastify, { store: cspReportStore, networkGuard });
+  // Signed navigation intents for operator-opened route-backed overlays
+  // (per-process key: a restart invalidates them). See change: harden-client-sinks (D10).
+  registerNavIntentRoutes(fastify, { networkGuard, intents: new NavIntents() });
+  // Framing probe for web-link previews: operator click → one SSRF-hardened outbound HEAD, verdict only
+  // (control tier; own browser Origin required). See change: rich-chat-links (D12).
+  registerFramePolicyRoutes(fastify, {
+    networkGuard,
+    corsOpts,
+    ownOrigins: previewEgressOwnOrigins,
+    ownPorts: () => {
+      const tls = loadConfig().tls;
+      return [config.port, ...(tls?.enabled ? [tls.port] : [])];
+    },
+    // Test-only verdict seam (PI_E2E_SEED + PI_E2E_FRAME_POLICY_VERDICTS, refused in production): undefined = real probe.
+    probe: resolveFramePolicyTestSeam(process.env, console),
+  });
   // On-demand AI mermaid repair (opt-in via `mermaidRepair` config; 404 when off).
   // See change: add-mermaid-ai-repair.
   registerMermaidRepairRoutes(fastify, {
@@ -2563,13 +3231,25 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   registerPiSettingsRoutes(fastify, { networkGuard, reloadConnectedSessions, readDashboardConfig: loadConfig });
   registerGitRoutes(fastify, {
     networkGuard, sessionManager, browserGateway, worktreeInitRegistry,
+    // Plugin-contributed project config files join the setup checklist. See change: decouple-kb-plugin-core-hooks.
+    pluginServiceEntries: (prefix) => pluginServiceRegistry.entries(prefix),
     sendToSession: (id, msg) => piGateway.sendToSession(id, msg),
     commitDraftRelay,
+    // AI PR title/body suggestion via the server model runtime (@fast role).
+    // See change: add-ai-pr-description.
+    prSuggest: {
+      resolveModel: resolveBriefModel,
+      complete: (model, prompt, signal) => completeBrief(model, prompt, signal, 1200),
+    },
     // `removeBatchCap` is new in `DashboardConfig` (D8): a host whose shared
     // build predates the field (a worktree dev server resolves shared through
     // the workspace link) yields `undefined` — the route clamps to the
     // default. The cast is dropped once the branch lands.
     removeBatchCap: (loadConfig() as DashboardConfig & { removeBatchCap?: number }).removeBatchCap,
+    // Core cwd admission against the same known set as plugin routes.
+    // See change: core-cwd-admission.
+    knownCwds: knownFolderCwds,
+    admitOptions: { onIndeterminate: cwdAdmissionLogger },
   });
 
   // Browser channel for worktree-init event subscriptions. The dialog
@@ -2602,6 +3282,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     sessionManager,
     preferencesStore,
     networkGuard,
+    routeAdmission: fileRouteAdmission,
     // Plugin file-handler seams for POST /api/file/write-binary: live claim registry
     // (read at request time: enabled + server entry loaded), registered validators,
     // bounded worker pool. See change: add-editor-pane-file-handlers (D4).
@@ -2627,20 +3308,32 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       validatorPool: getFileValidatorPool(),
     },
   });
-  registerGrepRoutes(fastify, { sessionManager, networkGuard });
+  registerGrepRoutes(fastify, { sessionManager, networkGuard, routeAdmission: fileRouteAdmission });
   registerThinkingTranslationRoutes(fastify, {
     networkGuard, sessionManager, isResolverActive: identityEnforced, service: thinkingTranslationService,
     notifyAuthorizationChanged: (sessionId) => { piGateway.sendToSession(sessionId, { type: "thinking_translation_settings_changed", sessionId }); },
   });
+  // Folder home marker (`.pi/home.json`) + its guarded file route. Known folders = pinned ∪ workspace
+  // folders only. See change: add-welcome-tutorial.
+  registerFolderHomeRoutes(fastify, {
+    networkGuard,
+    registry: createFolderHomeRegistry({
+      knownCwds: () => [
+        ...preferencesStore.getPinnedDirectories(),
+        ...preferencesStore.getWorkspaces().flatMap((w) => w.folders),
+      ],
+      isFirstParty: (cwd) => isFirstPartyWelcome(cwd),
+      onReject: (dir, reason) => console.warn(`[folder-home] ignoring marker in ${dir}: ${reason}`),
+    }),
+    isWelcomeDir: (cwd) => isWelcomeDir(cwd),
+  });
+  // Tutorial "Refresh screenshots" / "Reset to shipped" (child-process capture against this server). See change: add-welcome-tutorial.
   // Folder project identity (declared file + plugin marker rules). Rules come
   // only from plugins that are loaded + enabled + fixture-allowed, read per
   // request. See change: add-project-scoped-apps.
   registerFolderProjectRoutes(fastify, {
     networkGuard,
-    knownCwds: () => [
-      ...sessionManager.listAll().map((s) => s.cwd),
-      ...preferencesStore.getPinnedDirectories(),
-    ],
+    knownCwds: knownFolderCwds,
     getRuleSources: () => {
       const cfg = loadConfig();
       const store = getPluginStatusStore();
@@ -2768,7 +3461,17 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   resWorkflowParticipants.setParticipationGuard(researchCollaboration.assertParticipationAllowed);
   // Settings → Access review surface + the one endpoint that can create a
   // filesystem grant. See change: add-access-grants-and-review.
-  registerAccessRoutes(fastify, { networkGuard, preferencesStore, writeConfigPartial });
+  registerAccessRoutes(fastify, {
+    networkGuard,
+    preferencesStore,
+    writeConfigPartial,
+    provisioning: { registry: provisioning.registry, announce: provisioning.announce },
+    // Plugin-contributed read-only trust rows. See change: decouple-kb-plugin-core-hooks.
+    pluginServiceEntries: (prefix) => pluginServiceRegistry.entries(prefix),
+  });
+  // openspec-pipeline trust requests: create / poll / status + the two verified-proof native routes.
+  // No route settles a request (approval is the WS). See change: dashboard-grant-pipeline-trust.
+  registerPipelineTrustRoutes(fastify, { networkGuard, registry: pipelineTrust.registry, admission: pipelineTrustAdmission });
   // Pending-question stack REST roads (list/detail/answer/summarize); the answer
   // claim is shared with the browser `prompt_response` road.
   // See change: add-pending-question-stack (D8, D9).
@@ -2779,6 +3482,8 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     isResolverActive: identityEnforced,
     ownerOf: (sessionId) => sessionManager.get(sessionId)?.principalOwner,
   });
+  // SSE agent-event feed for external controllers. See change: add-agent-event-stream.
+  registerAgentEventStreamRoutes(fastify, { networkGuard, hub: agentEventHub, isResolverActive: identityEnforced });
   registerAccessPromptRoutes(fastify, {
     networkGuard,
     coordinator: grantCoordinator,
@@ -2812,6 +3517,10 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     // `reconfigurePolling`) bounds the route's `newer`/`conflict` validate too.
     // See changes: add-pi-spec-driven-schema, move-workflow-schema-status-to-poll-worker.
     spawnSemaphore: directoryService.semaphore,
+    // Core cwd admission against the same known set as plugin routes.
+    // See change: core-cwd-admission.
+    knownFolderCwds,
+    admitOptions: { onIndeterminate: cwdAdmissionLogger },
     onOpenSpecChanged: (cwd) => {
       const data = directoryService.getOpenSpecData(cwd);
       if (data) browserGateway.broadcastToAll({ type: "openspec_update", cwd, data });
@@ -2840,6 +3549,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     preferencesStore,
     networkGuard,
     store: openspecGroupStore,
+    routeAdmission: fileRouteAdmission,
   });
 
 
@@ -2868,6 +3578,34 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       } catch { /* best-effort */ }
     }
   };
+  // Plugin-declared replay entry types (manifest `replayEntryTypes`): enabled
+  // plugins replay, every declaring plugin hides. Read by each session replay;
+  // short-TTL cache so a toggle lands without a per-load disk scan.
+  // See change: update-flows-plugin (D3, G5).
+  {
+    for (const p of discoverPlugins()) {
+      registerPublicPluginCallbackPaths(p.manifest.id, p.manifest.publicCallbackPaths);
+    }
+    let cached: { at: number; sets: ReturnType<typeof computeReplayEntryTypes> } | undefined;
+    setReplayEntryTypesProvider(() => {
+      const now = Date.now();
+      if (cached && now - cached.at < 5_000) return cached.sets;
+      const config = loadConfig();
+      const sets = computeReplayEntryTypes(
+        discoverPlugins().map((p) => ({
+          replayEntryTypes: p.manifest.replayEntryTypes,
+          // Not loaded on an unsupported OS, so its entry types are not replayed either.
+          // See change: add-platform-scoped-plugin-requirements.
+          enabled: !isUnsupportedPlatform(p.manifest) && resolvePluginEnabled(
+            getPluginConfigFromFile(config, p.manifest.id) as Record<string, unknown>,
+            p.manifest.defaultEnabled,
+          ),
+        })),
+      );
+      cached = { at: now, sets };
+      return sets;
+    });
+  }
   const embedLifecycle = createEmbedLifecycleController({
     closers: sessionClosers,
     markArchiveOnEnd,
@@ -2907,6 +3645,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   const hasProductionBuild = clientDirResolved !== null;
   // ONE snapshot feeds the startup diagnostic, `fastifyStatic`, and
   // `/api/health.clientBuild` (passed to `registerSystemRoutes` below).
+  // Served declaration's `bundledPluginIds` reach discovery BEFORE any server-side discovery call
+  // (D15). See change: decouple-plugins-from-core (task 5.4).
+  setDeclaredBundledPluginIds(readServedBundledPluginIds(clientDirResolved));
   const clientBuild = clientBuildSnapshotFor(clientDirResolved);
   console.log(clientBuildDiagnostic(clientBuild));
   if (!hasProductionBuild) {
@@ -2915,7 +3656,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
 
   registerAcpRoutes(fastify);
   registerTlsRoutes(fastify, { networkGuard, listener: tlsListener });
-  registerSystemRoutes(fastify, { onVaultConfigChanged: () => void vaultDelivery.pushNow(), tls: tlsListener, sessionManager, preferencesStore, metaPersistence, config, networkGuard, version: pkgVersion, directoryService, piGateway, browserGateway, hydrationMetrics, readEventLoopDelay, eventLoopSpikes, eventStore, toolResultStats, embedLifecycle, clientDir, clientBuild, readTrustedNetworks: () => liveTrustedNetworks(config.resolvedTrustedNetworks ?? []), readAccessGrants: () => snapshotAccessGrantHealth({ coordinator: grantCoordinator, yolo, refusalCount: () => listRefusals().length, promptEnabled: () => loadConfig().accessGrants?.promptEnabled === true, killSwitch: () => isGrantPromptKilled(), hostGateMode: () => resolveHostGateMode(process.env.PI_DASHBOARD_HOST_GATE, liveHostGateMode()).mode, operatorChannels: () => promptChannelCount() }), keeperLogStats: { get: () => getKeeperManager().getKeeperLogStats() }, readPushErrors: pushService ? () => pushService?.errors ?? [] : pushInitError ? () => [pushInitError as string] : undefined });
+  // Live pi-trust query: authenticated one-shot HTTP for the bridge's `project_trust`.
+  // See change: mirror-dashboard-trust-live-remote.
+  const piTrustQuery = registerPiTrustQueryRoutes(fastify, {
+    getConfig: () => loadConfig().piTrustMirror,
+    live: () => piTrustMirror.live,
+    readSnapshot: () => piTrustMirror.readSnapshot(),
+  });
+  registerSystemRoutes(fastify, { readNetworkVerdict, onVaultConfigChanged: () => void vaultDelivery.pushNow(), onTlsBridgeSwitchChanged: () => onTlsBridgeSwitchChanged({ acceptBridges: tlsBridgesLive, push: () => void vaultDelivery.pushNow(), gateway: piGateway }), exposureWritePending: () => pairedDeviceRegistry.exposurePending(), tls: tlsListener, sessionManager, preferencesStore, metaPersistence, config, networkGuard, localTrust, version: pkgVersion, directoryService, piGateway, browserGateway, hydrationMetrics, readEventLoopDelay, eventLoopSpikes, eventStore, toolResultStats, embedLifecycle, clientDir, clientBuild, readTrustedNetworks: () => liveTrustedNetworks(config.resolvedTrustedNetworks ?? []), readPiTrustLive: piTrustQuery.counters, readCspReports: () => cspReportStore.snapshot(), readAccessGrants: () => snapshotAccessGrantHealth({ coordinator: grantCoordinator, yolo, refusalCount: () => listRefusals().length, promptEnabled: () => loadConfig().accessGrants?.promptEnabled === true, killSwitch: () => isGrantPromptKilled(), hostGateMode: () => resolveHostGateMode(process.env.PI_DASHBOARD_HOST_GATE, liveHostGateMode()).mode, operatorChannels: () => promptChannelCount(), provisioning: () => provisioning.registry.stats() }), keeperLogStats: { get: () => getKeeperManager().getKeeperLogStats() }, readPushErrors: pushService ? () => pushService?.errors ?? [] : pushInitError ? () => [pushInitError as string] : undefined });
   registerHostGateRoutes(fastify, { getCtx: getHostGateCtx, state: hostGateState, networkGuard });
   // GET /api/doctor — see change: doctor-rich-output (task 4.2). Auth-gated identically to /api/config.
   // Assigned by the runtime-overlay block below; read lazily per request.
@@ -3044,28 +3792,52 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // See change: remove-pi-model-proxy-upstream-references (D1).
   let modelProxyMounted = false;
 
+  // Dashboard-initiated re-pin (design D11): the update route marks local-caller operations; the completion
+  // handler re-pins before the discovery refresh. See change: externalize-flows-and-subagents (task 6.5).
+  const repinEligibility = createRepinEligibility();
+  const repinHook = createRepinHook(repinEligibility, {
+    listPlugins: () =>
+      discoverPlugins().map((p) => ({
+        id: p.manifest.id,
+        source: p.source,
+        packageName: p.packageName,
+        hostApiRefused: Boolean(p.hostApiRefusal),
+      })),
+    currentHash: (id) => getRuntimeClientRegistry()?.currentContentHash(id),
+    clearHashCache: () => getRuntimeClientRegistry()?.clearContentHashCache(),
+    log: { info: (m) => console.log(m) },
+  });
+
   // On completion: broadcast to browsers + invalidate the recommended cache
-  packageManagerWrapper.setCompleteListener((result) => {
-    browserGateway.broadcastToAll({
-      type: "package_operation_complete",
-      operationId: result.operationId,
-      action: result.action,
-      source: result.source,
-      scope: result.scope,
-      success: result.success,
-      error: result.error,
-      diagnostics: result.diagnostics,
-      sessionsReloaded: (result as OperationResult & { sessionsReloaded?: number }).sessionsReloaded,
-      ...(result.moveId ? { moveId: result.moveId } : {}),
-      ...(result.partialSuccess ? { partialSuccess: result.partialSuccess } : {}),
-    } as PackageOperationCompleteMessage);
-    if (result.success) invalidateRecommendedCache();
+  packageManagerWrapper.setCompleteListener(createPackageCompletionHandler<OperationResult>({
+    repin: repinHook,
+    broadcastComplete: (result) => {
+      browserGateway.broadcastToAll({
+        type: "package_operation_complete",
+        operationId: result.operationId,
+        action: result.action,
+        source: result.source,
+        scope: result.scope,
+        success: result.success,
+        error: result.error,
+        diagnostics: result.diagnostics,
+        ...(result.cancelled ? { cancelled: true } : {}),
+        ...(result.code ? { code: result.code } : {}),
+        ...(result.moveId ? { moveId: result.moveId } : {}),
+        ...(result.partialSuccess ? { partialSuccess: result.partialSuccess } : {}),
+      } as PackageOperationCompleteMessage);
+    },
+    invalidateRecommendedCache,
+    // Hot-add: a successful op refreshes plugin discovery (global) or local-scope detection
+    // (local); ONE `plugins_changed` follows the completion broadcast. Never from
+    // `package-routes.ts`. See change: decouple-plugins-from-core (task 5.7, D16).
+    discovery: () => pluginDiscovery,
     // A successful package operation may have changed plugin requirement
     // satisfaction. Refresh probes and broadcast plugin_config_update for
     // any plugin whose `missingRequirements` flipped.
     // See change: add-plugin-activation-ui.
-    if (result.success) {
-      void refreshRequirementProbesFor(
+    refreshProbes: () =>
+      refreshRequirementProbesFor(
         null,
         {
           listInstalled: () => packageManagerWrapper.listInstalled("global"),
@@ -3081,34 +3853,42 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
             config: status ?? {},
           });
         }
-      });
-    }
-  });
+      }),
+  }));
 
-  // Reload all active sessions after a successful package operation
-  packageManagerWrapper.setReloadSessions(async () => {
-    // Count only what actually reloaded: `dispatchReload` resolves "refused"
-    // for a busy session and "error" when no path existed, and reporting those
-    // as reloads is the same class of lie this change removes.
-    let count = 0;
-    for (const sid of reloadFanOutTargets()) {
-      const outcome = await dispatchReload(sid);
-      if (outcome === "respawn" || outcome === "forwarded") count++;
-    }
-    return count;
-  });
+  // Mirror the queue to browsers: authoritative state on every change, one drained summary per drain.
+  packageManagerWrapper.setQueueListener((state) =>
+    browserGateway.broadcastToAll({ type: "package_queue_state", ...state } satisfies PackageQueueStateMessage),
+  );
+  packageManagerWrapper.setDrainedListener((summary) =>
+    browserGateway.broadcastToAll({ type: "package_queue_drained", ...summary } satisfies PackageQueueDrainedMessage),
+  );
 
-  registerPackageRoutes(fastify, { packageManagerWrapper });
+  // Package fan-out, reachable only from `answerReload` (held reload question).
+  // Busy sessions defer silently and reload after their turn.
+  // See change: addons-queue-strip-and-result-banners (D2).
+  packageManagerWrapper.setReloadSessions(
+    createPackageDrainReload({
+      targets: reloadFanOutTargets,
+      dispatch: dispatchReload,
+      onSettled: (sessionId, outcome) =>
+        browserGateway.broadcastToAll({ type: "package_reload_settled", sessionId, outcome } satisfies PackageReloadSettledMessage),
+    }),
+  );
+
+  registerPackageRoutes(fastify, { packageManagerWrapper, routeAdmission: fileRouteAdmission, repinEligibility, localTrust });
   registerPackageHealthRoutes(fastify, { packageManagerWrapper });
   registerResourceActivationRoutes(fastify, {
     networkGuard,
     piGateway,
     sessionManager,
-    dispatchReload,
+    dispatchReload: (sid) => dispatchReload(sid, { trigger: "resources" }),
     registrySessions: () =>
       browserGateway.headlessPidRegistry
         .listSessions()
         .map((e) => ({ sessionId: e.sessionId, cwd: e.cwd })),
+    routeAdmission: fileRouteAdmission,
+    requestPackageLoad: () => void getPackageProviderLoader().requestRun({ trigger: "activation" }),
   });
   registerRecommendedRoutes(fastify, {
     packageManagerWrapper,
@@ -3119,20 +3899,27 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   const piCoreChecker = new PiCoreChecker();
   const piCoreUpdater = new PiCoreUpdater({
     packageManagerWrapper,
-    // pi-core is a BINARY swap, not a resource reload. Route to respawn
-    // directly rather than through `dispatchReload`, whose busy check would
-    // refuse a streaming session — a swap cannot be deferred that way, the
-    // binary under it has already changed. Targets every session the registry
-    // knows is headless, including connected and streaming ones.
-    // See change: fix-out-of-band-reload (design.md D6).
-    onAllComplete: async () => {
-      let count = 0;
-      for (const entry of browserGateway.headlessPidRegistry.listSessions()) {
-        await respawnForRuntimeSwap(entry.sessionId, reloadCtx());
-        count++;
+    launchSource: () => parseLaunchSource(process.env),
+  });
+  // pi-core is a BINARY swap, not a resource reload: a `swap` entry through
+  // `dispatchReload`, so a busy session waits on the shared queue (one
+  // `deferred` notice, 10 min bound) and is respawned on the new runtime once
+  // idle. Targets every session the registry knows is headless. Runs only
+  // when the run's reload question is accepted (`answerReload`), before the
+  // package fan-out; respawned AND deferred ids enter its skip set.
+  // See change: fix-out-of-band-reload (D6), addons-queue-strip-and-result-banners, fix-reload-during-run.
+  packageManagerWrapper.setRespawnSessions(async () => {
+    const respawned: string[] = [];
+    for (const entry of browserGateway.headlessPidRegistry.listSessions()) {
+      try {
+        await dispatchReload(entry.sessionId, { kind: "swap", trigger: "pi-core" });
+        respawned.push(entry.sessionId);
+      } catch (err) {
+        console.warn(`[pi-core] runtime-swap restart failed session=${entry.sessionId}: ${String(err)}`);
       }
-      return count;
-    },
+    }
+    // The wrapper adds these ids to the fan-out skip set itself.
+    return respawned;
   });
   piCoreUpdater.setProgressListener((event) => {
     browserGateway.broadcastToAll({
@@ -3176,7 +3963,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       networkGuard,
       checker: runtimeChecker,
       stage: (version, source, onProgress) => stageRuntime({ dir: runtimeDir, version, source, deps: stagerDeps, onProgress }),
-      exclusive: (fn) => packageManagerWrapper.runExclusive(fn),
+      exclusive: (fn) => packageManagerWrapper.runExclusive(fn, { label: "runtime update" }),
       runtimeHealth: runtimeHealthNow,
       piVersion: resolvedPiVersion,
       broadcast: (msg) => browserGateway.broadcastToAll(msg),
@@ -3224,9 +4011,114 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     packageManagerWrapper.listInstalled("local"),
   ]);
 
+  // Global package provider load: background, never awaited (startup and
+  // /api/health must not wait on third-party factories).
+  // See change: package-registered-provider-loading.
+  const packageProviderLoader = getPackageProviderLoader();
+  packageProviderLoader.setBroadcast((msg) => browserGateway.broadcastToAll(msg));
+  // Package model lists the server stored reach sessions on their next
+  // credentials_updated. See change: refresh-session-models-on-provider-change.
+  const notifyPackageModels = () => {
+    piGateway.broadcast({ type: "credentials_updated" });
+    refreshModelRegistry().catch(() => {}); // /api/models reflects a background change too
+  };
+  packageProviderLoader.setNotifyBridges(notifyPackageModels);
+  configurePackageModelRefresh({ notifyBridges: notifyPackageModels });
+  setSharedModelsIds(() => packageProviderIds.loaderOwned());
+  registerPackageProvidersRoutes(fastify, {
+    loader: packageProviderLoader,
+    // Sign-in writes a credential: same bridge reload + registry refresh as provider-auth writes.
+    notifyBridges: () => {
+      piGateway.broadcast({ type: "credentials_updated" });
+      refreshModelRegistry().catch(() => {});
+    },
+  });
+  // Package provider ids (loader-owned + session-reported) for the provider-auth
+  // rows and the OAuth list; session-reported changes broadcast too (D6).
+  setPackageProviderIdsSource(packageProviderIds);
+  const stopSessionPackageWatch = watchSessionPackageProviders(
+    (msg) => browserGateway.broadcastToAll(msg),
+    () => packageProviderLoader.getStatus().state,
+  );
+  fastify.addHook("onClose", async () => {
+    stopSessionPackageWatch();
+    setPackageProviderIdsSource(undefined);
+  });
+  packageManagerWrapper.setLoadRequester(
+    (operationId) => void packageProviderLoader.requestRun({ trigger: "package_operation", operationIds: [operationId] }),
+  );
+  void startPackageProviderLoad(packageProviderLoader).catch((err) => {
+    fastify.log.warn({ err }, "package-provider startup load failed");
+  });
+
   // Live-server-preview routes + reverse proxy (main-origin /live/:id/*).
-  registerLiveServerRoutes(fastify, liveServerManager, { networkGuard, capabilities: liveCapabilities });
-  registerLiveServerProxy(fastify, liveServerManager, { isDeviceBearer: (token) => pairedDeviceRegistry.verify(token) !== null });
+  registerLiveServerRoutes(fastify, liveServerManager, {
+    networkGuard,
+    capabilities: liveCapabilities,
+    pool: previewPool,
+    principalLive: capabilityPrincipalLive,
+    networkTrust: poolNetworkTrust,
+    previewPaths,
+    hasTier5Viewer: () => hasTier5Viewer(browserGateway.wss.clients),
+    exposure: previewExposure,
+    promptingEnabled: () => loadConfig().accessGrants?.promptEnabled === true,
+    getTrustedNetworks: admissionList,
+    localTrust,
+    egress: previewEgress,
+    requestEgressGrant: createEgressGrantRequester(grantCoordinator),
+    channelOf: (request) => sourceChannel(request.ip),
+    // `start-static`: the SAME gate as a raw file read; a refusal answers with that route's status and body.
+    staticGate: async (cwd, relPath, opts) => {
+      const gate = await gateFilePath(cwd, relPath, fileRouteAdmission, { allowGrant: true, disclosure: opts.disclosure });
+      if ("code" in gate) {
+        return {
+          ok: false,
+          status: gate.code,
+          body: denialBody(gate),
+          // The 503 of an undecidable cwd admission carries `Retry-After` like every file route.
+          ...(gate.code === 503 ? { headers: { "Retry-After": "1" } } : {}),
+        };
+      }
+      return { ok: true, resolved: gate.resolved };
+    },
+  });
+  const liveProxyDeps: LiveProxyDeps = {
+    isDeviceBearer: (token, req) => pairedDeviceRegistry.verify(token, bearerChannelOf(req)) !== null,
+    isKnownBearer: (token) => pairedDeviceRegistry.isKnownBearer(token),
+    grantedOrigins: (grant) => previewEgress.grantedFor(grant),
+    // D3(c): a tier 1-4 upstream `Location` / `Refresh` aimed at the dashboard app is contained (dropped / rewritten onto the preview).
+    isDashboardUrl: (url) => {
+      const tls = loadConfig().tls;
+      const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+      return (
+        (port === config.port || (tls?.enabled === true && port === tls.port)) &&
+        !isPreviewShapedOriginUrl(url.origin) &&
+        isHostAdmitted(url.host, getHostGateCtx().admission)
+      );
+    },
+    onStaticHtmlServed: (grant, real) => previewEgress.noteServed(grant, real),
+    trackPreviewResponse: (pid, res) => previewWs.track(pid, res),
+    reservedHandler: createReservedHandler({
+      egress: previewEgress,
+      ownOriginsOf: (request) => requestOriginsOf(request),
+    }),
+    // Re-run on EVERY static request, so a revoked grant or pin applies on the next one. Quiet:
+    // a refusal here records no denial and raises no prompt.
+    staticGate: async (cwd, absPath) =>
+      !("code" in (await gateFilePath(cwd, absPath, fileRouteAdmission, { allowGrant: true, quiet: true }))),
+  };
+  liveProxyDepsRef = liveProxyDeps;
+  registerLiveServerProxy(fastify, liveServerManager, liveProxyDeps);
+  previewObserver = createPreviewObserver();
+  previewDispatch = createPreviewDispatch({
+    onRefused: (reason, h) => previewObserver?.refused(reason, h),
+    onAdmitted: (h, tier) => previewObserver?.admitted(h, tier),
+    store: liveCapabilities,
+    manager: liveServerManager,
+    proxyDeps: liveProxyDeps,
+    isPeerLocal: (request) =>
+      isLocallyTrusted({ ip: request.socket.remoteAddress ?? "", headers: request.headers as Record<string, unknown> }),
+  });
 
   // ONE model runtime for the provider-auth flow listing AND the model proxy,
   // injected so auth/ never imports model-proxy/.
@@ -3241,6 +4133,12 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   registerProviderAuthRoutes(fastify, {
     piGateway,
     browserGateway,
+    // The completion-test routes spend provider quota with the server's credentials. See change: add-provider-completion-test (D9).
+    networkGuard,
+    // Key-file inspection reads only inside the browse confinement a remote
+    // request gets. See change: add-provider-env-config (D7).
+    browseConfine: (request) =>
+      isLocallyTrusted({ ip: request.ip, headers: request.headers }, localTrust) ? Promise.resolve(null) : browseRoots(),
     radiusMcp: {
       service: () => {
         radiusMcpService ??= createMcpClientConfigService({
@@ -3250,7 +4148,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         });
         return radiusMcpService;
       },
-      reload: () => countReloads(reloadFanOutTargets(), dispatchReload),
+      reload: () => countReloads(reloadFanOutTargets(), (sid) => dispatchReload(sid, { trigger: "radius-mcp" })),
     },
   });
   // Ungated model-introspection surface for in-session agents (GET /api/models).
@@ -3273,6 +4171,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     localTrust,
     hostAdmission: () => getHostGateCtx().admission,
     moves: knownServerMoves,
+    ownFingerprint: () => serverIdentity.fingerprint,
   });
   registerLocalProofRoutes(fastify, { codes: localProofCodes, ctx: localTrust });
   registerPairingRoutes(fastify, {
@@ -3287,6 +4186,8 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     loginAvailable,
     // Public (tunnel + configured public) base URLs, already TLS-gated.
     getReachableUrls: () => pairingManager.reachableUrls(),
+    // Named in a refused bridge-token issue (HTTP → the native HTTPS address).
+    getTlsListenerUrls: () => tlsListener.tlsListenerUrls().map((e) => e.url),
     getPort: () => {
       const addr = fastify.server.address();
       return typeof addr === "object" && addr !== null ? addr.port : config.port;
@@ -3333,8 +4234,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
           ip: request.ip,
           headers: request.headers as Record<string, unknown>,
           localTrust,
-          verifyDeviceBearer: (token) => pairedDeviceRegistry.verify(token),
+          verifyDeviceBearer: (token) => pairedDeviceRegistry.verify(token, bearerChannelOf(request.raw)),
         });
+        logTicketRefusal(verdict);
         if (!verdict.allow) {
           reply.code(403);
           return { success: false as const, error: verdict.reason };
@@ -3343,7 +4245,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         // registers ATTRIBUTABLE sessions (origin gate, #E15).
         return {
           success: true as const,
-          data: { ticket: wsTicketStore.mint(scope, verdict.deviceId) },
+          data: {
+            ticket: mintBridgeTicket(wsTicketStore, verdict.deviceId, request.raw),
+          },
         };
       }
       // Non-bridge scope: bind the human principal resolved by the identity
@@ -3355,7 +4259,11 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       const identity = authed.principal
         ? { principal: authed.principal, principalExpiresAt: authed.principalExpiresAt }
         : undefined;
-      return { success: true as const, data: { ticket: wsTicketStore.mint(scope, undefined, identity) } };
+      // A device-bearer caller's id rides the ticket (like a bridge ticket), so the socket it opens is
+      // tagged with it, a revoke closes it, and a pre-revoke ticket is refused at upgrade.
+      // See change: device-key-mutual-check (D7).
+      const deviceId = (request as { principalDeviceId?: string }).principalDeviceId;
+      return { success: true as const, data: { ticket: wsTicketStore.mint(scope, deviceId, identity) } };
     },
   );
   registerPluginConfigRoutes(fastify, {
@@ -3374,28 +4282,56 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     definitions: () => customEventGroupsStore.definitions(),
   });
   // Canvas-type registry read/write (auto-canvas task 5.2).
-  registerCanvasTypesRoutes(fastify, { networkGuard });
+  registerCanvasTypesRoutes(fastify, { networkGuard, routeAdmission: fileRouteAdmission });
   // Opt-in worktree auto-init-on-spawn preference (auto-init-worktree-on-spawn).
   registerPreferencesWorktreeInitRoutes(fastify, { preferencesStore, networkGuard });
   // Global auto-session-naming toggle (add-auto-session-naming). Broadcasts
   // `preferences_update` to bridges on change.
   registerPreferencesAutoNameRoutes(fastify, { preferencesStore, piGateway, networkGuard });
+  registerPreferencesClaudeCompatRoutes(fastify, { preferencesStore, piGateway, networkGuard });
   registerPluginActivationRoutes(fastify, {
     networkGuard,
     broadcast: (msg) => browserGateway.broadcast(msg),
   });
+  // Runtime plugin clients: admitted listing, trust grant/revoke, and the content-addressed asset prefix
+  // (outside the network guard's jurisdiction, no auth skip: it behaves exactly like `/assets/*`).
+  // See change: decouple-plugins-from-core (6.10–6.12).
+  registerPluginRuntimeClientRoutes(fastify, {
+    networkGuard,
+    broadcast: (msg) => browserGateway.broadcast(msg),
+    localTrust,
+    // `pluginDiscovery` is built after listen; a trust grant before that point just broadcasts.
+    refreshDiscovery: async () => {
+      if (pluginDiscovery) await pluginDiscovery.refreshPluginDiscovery();
+      else browserGateway.broadcast({ type: "plugins_changed", plugins: getPluginStatusStore().listAll() });
+    },
+    log: { info: (m) => console.log(m) },
+  });
+  registerPluginAssetsRoute(fastify, { getRegistry: getRuntimeClientRegistry });
   // Add-ons hub: feature catalog + combined feature toggle. See change: addons-hub-feature-catalog.
   registerAddonsRoutes(fastify, {
     networkGuard,
     packageManagerWrapper,
     broadcast: (msg) => browserGateway.broadcast(msg),
     knownDirectories: () => directoryService.knownDirectories(),
+    // The shared known set (sessions ∪ pins ∪ workspace folders), like every admitted route.
+    knownCwds: knownFolderCwds,
     lookupNpm: (name) => fetchPackageMeta(name),
     setPluginsEnabled,
     // Fastify here runs with logger:false, so its log would drop every toggle line.
     log: { info: (m) => console.log(m), warn: (m) => console.warn(m), error: (m) => console.error(m) },
   });
+  // Egress vet for provider probes refuses the dashboard's own port on a local
+  // address. See change: close-local-listener-and-egress-gaps (NET-04).
+  setProbeSelfPort(() => {
+    const addr = fastify.server.address();
+    const ports = addr && typeof addr === "object" ? [addr.port] : [];
+    const tls = loadConfig().tls; // the TLS listener is the dashboard too (same idiom as `ownPorts` above)
+    if (tls?.enabled) ports.push(tls.port);
+    return ports.length ? ports : null;
+  });
   registerProviderRoutes(fastify, { networkGuard, piGateway, browserGateway, port: config.port });
+  registerProviderOverrideRoutes(fastify, { networkGuard, piGateway, port: config.port });
 
   // ── Model Proxy ───────────────────────────────────────────────────
   {
@@ -3462,8 +4398,15 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   // hooks to routes at `preReady` (verified against fastify@5.12.1 — `addHook`
   // defers through `this.after` and then recurses `_addHook` over `kChildren`),
   // including the encapsulated child scopes plugin routes register into. It does
-  // NOT cover a route registered after `ready()`; plugin activation is
-  // restart-effective today, so a future hot-load feature would reopen this.
+  // NOT cover a route registered after `ready()` — and none can be: Fastify refuses
+  // it (`route()` → `throwIfAlreadyStarted('Cannot add route!')`, fastify@5.12.1
+  // `lib/route.js:205`), so a plugin hot-load whose entry registers a route fails that
+  // plugin (logged, status row `loaded:false`) and the route is never served. That
+  // refusal IS the enforcement: never serve sensitive-namespace routes from a second
+  // instance / after-start mechanism without this hook, and install the guard on any
+  // future facility that adds routes after start. Pinned by
+  // `__tests__/post-start-route-registration.test.ts`; re-verify after a fastify bump.
+  // See change: harden-git-terminal-plugin-boundaries (S1r).
   fastify.addHook(
     "onRequest",
     createNetworkGuardHook({
@@ -3476,6 +4419,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       getPairingPrefixes: () => PUBLIC_PAIRING_PREFIXES,
     }),
   );
+  // Puts the request's caller in scope for every containment decision made while serving it, so the
+  // dashboard-state guard (token, identity key, config out of reach of path-taking routes) and the
+  // prompt-ineligible rule for an unproven local caller need no per-site plumbing. Callback style on
+  // purpose: `run(store, done)` is what keeps the rest of the lifecycle inside the store.
+  // See change: close-container-loopback-impersonation (D8).
+  fastify.addHook("onRequest", (request, _reply, done) => {
+    runWithStateCaller(stateCallerFor(request, localTrust), done);
+  });
   // Boot-time inert-entry warning (loopback entry in trustedNetworks /
   // bypassHosts). Memoized; the guard re-notes on each reparse.
   // See change: fix-trusted-network-tunnel-bypass (D3).
@@ -3518,11 +4469,19 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       // some HTTP/2 proxy chains (notably zrok free-tier) occasionally
       // stream-reset as ERR_ABORTED 500 in browsers.
       preCompressed: true,
+      // `index.html` (and its `.gz`) is never served by the static handler: every HTML response
+      // passes `sendIndexWithImportMap`, which inserts the host import map. A direct `/index.html.gz`
+      // falls to the not-found handler (the SPA shell, map included). See change: decouple-plugins-from-core (6.4).
+      index: false,
+      allowedPath: (pathName) => pathName !== "/index.html" && pathName !== "/index.html.gz",
       // @fastify/static v10 hands `setHeaders` a FastifyReply (v8 passed the
       // raw ServerResponse), so the header goes through `.header()`.
       setHeaders: (reply, filePath) => {
         if (filePath.endsWith(".html")) {
           reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
+        } else if (/[\\/]assets[\\/]/.test(filePath)) {
+          // Content-hashed build output: safe to cache forever.
+          reply.header("Cache-Control", "public, max-age=31536000, immutable");
         }
       },
     });
@@ -3538,6 +4497,24 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     if (target && !underApi(target.raw) && !underApi(target.resolved)) return undefined;
     const rawPath = request.url.split(/[?#]/, 1)[0].slice(0, 200);
     return reply.code(404).send({ success: false, error: "not_found", message: `No API route for ${request.method} ${rawPath}` });
+  };
+
+  // A missing hashed `/assets/*` file is a real 404, never the SPA shell: serving HTML for a JS chunk
+  // yields a MIME error and lets stale tabs cache garbage. The client's stale-chunk recovery reloads on it.
+  const replyIfAssetNotFound = (request: FastifyRequest, reply: FastifyReply): FastifyReply | undefined => {
+    // Canonicalise like `replyIfApiNotFound`: an encoded spelling (`/%61ssets/x.js`) is the same asset path.
+    const target = parseGuardTarget(request.url);
+    if (!target || !(target.raw.startsWith("/assets/") || target.resolved.startsWith("/assets/"))) return undefined;
+    return reply.code(404).header("Cache-Control", "no-store").type("text/plain; charset=utf-8").send("Not found");
+  };
+
+  const indexSender = createIndexHtmlSender(clientDir, { trustedTypesMode });
+  // Every HTML shell response carries a per-response nonce on its import map; `registerCsp`'s onSend hook
+  // reads the same memoized nonce for the strict policy header. Off mode emits no strict policy → no nonce.
+  // See change: harden-cors-and-csp-reporting (D9).
+  const indexHtml = {
+    sendIndexWithImportMap: (reply: FastifyReply) =>
+      indexSender.sendIndexWithImportMap(reply, cspMode === "off" ? undefined : { nonce: cspNonceFor(reply) }),
   };
 
   if (config.dev) {
@@ -3557,38 +4534,55 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
 
     vitePort = await detectVitePort();
 
-    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: legacy server wiring, grandfathered; decompose in a dedicated refactor, not piecemeal
+    /** Proxy `request.url` to Vite; the reply when Vite answered, `undefined` when it is down (re-probed next time). */
+    const proxyToVite = async (request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply | undefined> => {
+      if (!vitePort) vitePort = await detectVitePort();
+      if (!vitePort) return undefined;
+      try {
+        const viteUrl = `http://localhost:${vitePort}${request.url}`;
+        const res = await fetch(viteUrl);
+        const contentType = res.headers.get("content-type");
+        if (contentType) reply.header("Content-Type", contentType);
+        reply.code(res.status);
+        markViteProxied(reply); // dev response: baseline CSP only, no strict/nonce/report destination (D10)
+        return reply.send(Buffer.from(await res.arrayBuffer()));
+      } catch {
+        vitePort = 0; // Vite stopped — re-probe next time
+        return undefined;
+      }
+    };
+
+    // `/` and `/index.html` keep today's order: Vite first (its HTML carries no injected map), then the
+    // production HTML with the map (D21, R21).
+    if (hasProductionBuild) {
+      const devHtml = async (request: FastifyRequest, reply: FastifyReply) =>
+        (await proxyToVite(request, reply)) ?? indexHtml.sendIndexWithImportMap(reply);
+      fastify.get("/", devHtml);
+      fastify.get("/index.html", devHtml);
+    }
+
     fastify.setNotFoundHandler(async (request, reply) => {
       const apiMiss = replyIfApiNotFound(request, reply);
       if (apiMiss) return apiMiss;
       // Try Vite proxy first
-      if (!vitePort) vitePort = await detectVitePort();
-      if (vitePort) {
-        try {
-          const viteUrl = `http://localhost:${vitePort}${request.url}`;
-          const res = await fetch(viteUrl);
-          const contentType = res.headers.get("content-type");
-          if (contentType) reply.header("Content-Type", contentType);
-          reply.code(res.status);
-          return reply.send(Buffer.from(await res.arrayBuffer()));
-        } catch {
-          vitePort = 0; // Vite stopped — re-probe next time
-        }
-      }
+      const proxied = await proxyToVite(request, reply);
+      if (proxied) return proxied;
+      const assetMiss = replyIfAssetNotFound(request, reply);
+      if (assetMiss) return assetMiss;
       // Fallback: serve production build if available
-      if (hasProductionBuild) {
-        reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
-        return reply.sendFile("index.html");
-      }
+      if (hasProductionBuild) return indexHtml.sendIndexWithImportMap(reply);
       return reply.code(404).send({ error: "API-only mode: no client build available. Install @blackbelt-technology/pi-dashboard-web or run npm run build." });
     });
   } else if (hasProductionBuild) {
-    // Production mode: SPA fallback
+    // Production mode: SPA fallback (and the explicit `/`, `/index.html`) through the import-map sender.
+    fastify.get("/", (_request, reply) => indexHtml.sendIndexWithImportMap(reply));
+    fastify.get("/index.html", (_request, reply) => indexHtml.sendIndexWithImportMap(reply));
     fastify.setNotFoundHandler(async (request, reply) => {
       const apiMiss = replyIfApiNotFound(request, reply);
       if (apiMiss) return apiMiss;
-      reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
-      return reply.sendFile("index.html");
+      const assetMiss = replyIfAssetNotFound(request, reply);
+      if (assetMiss) return assetMiss;
+      return indexHtml.sendIndexWithImportMap(reply);
     });
   } else {
     fastify.setNotFoundHandler(async (request, reply) => {
@@ -3599,10 +4593,12 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   }
 
   const server: DashboardServer = {
+    inject: fastify.inject.bind(fastify) as FastifyInstance["inject"],
     sessionManager,
     eventStore,
     browserGateway,
     pendingDashboardSpawns,
+    pendingInitialPromptRegistry,
     directoryService,
     sessionOrderManager,
 
@@ -3650,6 +4646,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
             secondFastify = null;
           }
           try { await tlsListener.stop(); } catch { /* ignore */ }
+          try { await previewDispatch?.close(); } catch { /* ignore */ }
+          try { liveCapabilities.close(); } catch { /* ignore */ }
+          try { await previewPool?.close(); } catch { /* ignore */ }
           try { await fastify.close(); } catch { /* ignore */ }
         },
       });
@@ -3798,7 +4797,17 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         return resolvePluginEnabled(pluginCfg, manifest?.defaultEnabled);
       });
       try {
-        await loadServerEntries({
+        // Runtime-client registry: derives `PluginStatus.client` at every status read (live content hash,
+        // trust, config) and serves the admitted-plugin listing. See change: decouple-plugins-from-core (6.7).
+        const runtimeClients = installRuntimeClientRegistry();
+        const pluginLoadDeps: ServerLoadDeps = {
+          // pi-package server entries stay refused until the operator grants server trust (D12, R9).
+          isServerTrusted,
+          // A failed activation (boot OR a post-boot hot-load) drops the plugin's capability prefixes at once.
+          // See change: add-plugin-capability-routes (D2).
+          onActivationFailed: (pluginId) => {
+            capabilityRegistry.releasePlugin(pluginId);
+          },
           isEnabled: (pluginId) => {
             const cfg = loadConfig();
             const pluginCfg = getPluginConfigFromFile(cfg, pluginId) as Record<string, unknown>;
@@ -3818,7 +4827,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
             getPluginConfigFromFile(loadConfig(), id) as Record<string, unknown>,
           // Bracket this plugin's activation for route-owner attribution (D24): the
           // next plugin's createContext re-begins; the finally below ends.
-          createContext: (plugin) => (routeOwners.begin(plugin.manifest.id), createServerPluginContext(
+          createContext: (plugin) => (routeOwners.begin(plugin.manifest.id), pluginManifestEmits.set(plugin.manifest.id, plugin.manifest.emits ?? []), (plugin.manifest.consumesServicePrefix ? pluginServicePrefixes.set(plugin.manifest.id, plugin.manifest.consumesServicePrefix) : pluginServicePrefixes.delete(plugin.manifest.id)), recordPluginPolicyOwnership(plugin), createServerPluginContext(
             {
               fastify,
               isPiExtensionInstalled,
@@ -3834,11 +4843,15 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
               },
               onPiResourcesInvalidated: (handler: (cwd: string | undefined) => void) =>
                 directoryService.onPiResourcesInvalidated(handler),
-              sessionManager: {
+              // `isConnected` = open bridge socket, trusted plugins only (same
+              // gate as abortSpawnedRun). See change: polish-automation-board.
+              sessionManager: createPluginSessionManager({
                 listActive: () => sessionManager.listActive(),
                 listAll: () => sessionManager.listAll(),
                 getSession: (id: string) => sessionManager.get(id),
-              },
+                isSessionConnected: (id: string) => piGateway.isSessionConnected(id),
+                trusted: (plugin.manifest.priority ?? 1000) <= 100,
+              }),
               eventStore: {
                 getEvents: (sessionId) => eventStore.getEvents(sessionId, 0),
                 getLatestEvent: (sessionId) => {
@@ -3895,6 +4908,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
                 pluginSessionEndSubs.add(handler);
                 return () => pluginSessionEndSubs.delete(handler);
               },
+              onSessionStatusEnded: (handler) => {
+                pluginSessionStatusEndSubs.add(handler);
+                return () => pluginSessionStatusEndSubs.delete(handler);
+              },
+              appendEvent: (sessionId, event) => appendPluginOwnedEvent(plugin.manifest.id, sessionId, event),
+              registerStorePolicy: (policy) => getPluginPolicyRegistry().registerStorePolicy(plugin.manifest.id, policy),
+              registerDeliveryPolicy: (policy) => getPluginPolicyRegistry().registerDeliveryPolicy(plugin.manifest.id, policy),
+              registerReplayCarry: (handler) => getPluginPolicyRegistry().registerReplayCarry(plugin.manifest.id, handler),
               onSessionResolved: (handler) => {
                 const id = plugin.manifest.id;
                 let set = pluginSessionResolvedSubs.get(id);
@@ -3905,123 +4926,54 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
                 set.add(handler);
                 return () => set.delete(handler);
               },
-              sendToSession: (sessionId, text) =>
-                piGateway.sendToSession(sessionId, { type: "send_prompt", sessionId, text }),
+              // Side-thread gate (D2): a `/btw` prompt for a session without the
+              // capability is refused with an explanation in its chat.
+              // See change: add-btw-side-thread.
+              // A `/reload` text rides the reload busy rule + queue, never
+              // straight to the bridge. See change: fix-reload-during-run (D5).
+              sendToSession: (sessionId, text, opts) => {
+                const msg = buildPluginSendPrompt(sessionId, text, opts);
+                const send = () =>
+                  sendPromptExplainingBtwRefusal(
+                    { sessionManager, piGateway, eventStore, broadcastEvent: (sid, seq, ev) => browserGateway.broadcastEvent(sid, seq, ev) },
+                    sessionId,
+                    msg,
+                  );
+                const routed = routeReloadPrompt(sessionId, msg, reloadCtx(), send, "plugin");
+                return routed === "continue" ? send() : routed !== "error";
+              },
               // Session-spawn hook. Gated to first-party/trusted plugins
               // (priority <= 100 by convention). Untrusted plugins get a
-              // hook that always rejects. See change: add-automation-plugin.
-              // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: legacy server wiring, grandfathered; decompose in a dedicated refactor, not piecemeal
-              spawnSession: async (opts) => {
-                const trusted = (plugin.manifest.priority ?? 1000) <= 100;
-                if (!trusted) {
-                  return { success: false, message: `spawn not permitted for plugin "${plugin.manifest.id}"` };
-                }
-                // Validate the untrusted root options object BEFORE mapping or
-                // dereferencing `opts.pluginRef`/`opts.cwd`. A JS plugin can
-                // call `spawnSession(null)` or omit `cwd`; reject both with a
-                // structured result instead of throwing.
-                if (typeof opts !== "object" || opts === null) {
-                  return { success: false, message: "spawn options must be an object" };
-                }
-                if (typeof opts.cwd !== "string" || opts.cwd.length === 0) {
-                  return { success: false, message: "spawn options require a non-empty cwd" };
-                }
-                // Map plugin-facing options to session options BEFORE filing
-                // the ref below. The mapper is total (never throws) and
-                // sanitizes untrusted plugin input. See change:
-                // add-plugin-spawn-scope (D7).
-                // ACP agent spawn: validate BEFORE anything is filed or spawned (pi-only
-                // options rejected, unknown agent rejected). See change: add-acp-session-driver (D14).
-                const acpRejection = validatePluginAcpSpawn(opts);
-                if (acpRejection) return { success: false, message: acpRejection };
-                const sessionOptions = pluginSpawnToSessionOptions(opts);
-                // Honour a caller-supplied spawn token VERBATIM (trusted-only
-                // — this code only runs past the trusted gate). A token
-                // already pending for ANY owner is rejected via the
-                // non-destructive `has()` probe, leaving the prior owner's
-                // entry untouched. Otherwise mint up front so the ownership
-                // ref is filed against it BEFORE the `spawnPiSession` await
-                // (unchanged), closing the register-in-the-gap miss. See
-                // change: detach-automation-goal-from-core,
-                // relocate-goal-product-to-plugin (D1-#1).
-                const requested = typeof opts.spawnToken === "string" ? opts.spawnToken : "";
-                if (requested?.includes("\0")) {
-                  // A NUL cannot survive argv/registry round-trips — honouring
-                  // "used verbatim" means refusing, not silently re-minting a
-                  // token the caller's persisted state would never match.
-                  return { success: false, message: "spawnToken must not contain NUL" };
-                }
-                const spawnToken = requested || mintSpawnToken();
-                if (requested && pendingPluginRefRegistry.has(spawnToken)) {
-                  return {
-                    success: false,
-                    message: `spawnToken "${spawnToken}" is already pending for another spawn`,
-                  };
-                }
-                pendingPluginRefRegistry.file(
-                  spawnToken,
-                  opts.pluginRef,
-                  plugin.manifest.id,
-                  opts.lifecycle,
-                );
-                // Fresh-spawn reprime rides the per-cwd pending-initial-prompt
-                // FIFO exactly as core's own respawn path does: enqueue BEFORE
-                // the spawn await, consume on failure/throw so a dead spawn
-                // leaves no stale intent for an unrelated later register in
-                // the same cwd. See change:
-                // relocate-goal-product-to-plugin (D1-#3).
-                const initialPrompt =
-                  typeof opts.initialPrompt === "string" && opts.initialPrompt.length > 0
-                    ? opts.initialPrompt
-                    : undefined;
-                if (initialPrompt) pendingInitialPromptRegistry.enqueue(opts.cwd, initialPrompt);
-                // mode/sandbox threading (change: redesign-automation-editor-and-board).
-                // DOCUMENTED LIMITATION (task 4.2): the host hook does not yet
-                // enforce these. `worktree` would need ephemeral worktree
-                // create+cleanup wired to run-end correlation (discard/merge
-                // policy unspecified); pi exposes no `--sandbox` flag so the
-                // sandbox level cannot be applied at spawn. Both fall back to
-                // running in-place at `opts.cwd`. Log non-default requests so
-                // the gap is visible until the host gains support.
-                if (opts.mode === "worktree" || (opts.sandbox && opts.sandbox !== "workspace-write")) {
-                  console.warn(
-                    `[plugin-spawn] mode=${opts.mode ?? "local"} sandbox=${opts.sandbox ?? "(default)"} requested but not yet enforced by the host hook; running in-place at ${opts.cwd}`,
-                  );
-                }
-                try {
-                  const result =
-                    typeof opts.agent === "string"
-                      ? await spawnAcpSession(opts.cwd, { agent: opts.agent, spawnToken })
-                      : await spawnPiSession(opts.cwd, { ...sessionOptions, spawnToken });
-                  // Plugin/automation spawn: transport-less, reclaim required.
-                  armSpawnWatchdog(opts.cwd, "headless", result);
-                  if (result.process && result.pid) {
-                    browserGateway.headlessPidRegistry.register(
-                      result.pid,
-                      opts.cwd,
-                      result.process,
-                      result.spawnToken ?? spawnToken,
-                      keeperOptsFromSpawnResult(result),
-                    );
-                  }
-                  // Token-keyed, idempotent rollback on failure so no later
-                  // session resolves a stale ref; the queued initial prompt
-                  // is consumed with it.
-                  if (!result.success) {
-                    pendingPluginRefRegistry.remove(spawnToken);
-                    if (initialPrompt) pendingInitialPromptRegistry.consume(opts.cwd);
-                  }
-                  return {
-                    success: result.success,
-                    message: result.message,
-                    ...(result.spawnToken ? { spawnToken: result.spawnToken } : { spawnToken }),
-                  };
-                } catch (err) {
-                  pendingPluginRefRegistry.remove(spawnToken);
-                  if (initialPrompt) pendingInitialPromptRegistry.consume(opts.cwd);
-                  return { success: false, message: err instanceof Error ? err.message : String(err) };
-                }
-              },
+              // hook that always rejects. The flow (incl. the optional `worktree`
+              // block) lives in `createPluginSpawnHook`.
+              // See change: add-automation-plugin, add-plugin-spawn-worktree.
+              spawnSession: createPluginSpawnHook({
+                plugin: { id: plugin.manifest.id, priority: plugin.manifest.priority },
+                defaultModel: () => loadConfig().defaultModel,
+                mintSpawnToken,
+                validateAcp: validatePluginAcpSpawn,
+                pendingPluginRefRegistry,
+                pendingInitialPromptRegistry,
+                pendingAttachRegistry,
+                spawnPi: (cwd, o) => spawnPiSession(cwd, o as Parameters<typeof spawnPiSession>[1]),
+                spawnAcp: spawnAcpSession,
+                armWatchdog: (cwd, result) => armSpawnWatchdog(cwd, "headless", result),
+                registerHeadlessPid: (pid, cwd, child, token, result) =>
+                  browserGateway.headlessPidRegistry.register(
+                    pid,
+                    cwd,
+                    child as Parameters<typeof browserGateway.headlessPidRegistry.register>[2],
+                    token,
+                    keeperOptsFromSpawnResult(result),
+                  ),
+                ensureWorktree: (o) =>
+                  ensureWorktree({ ...o, knownCwds: knownFolderCwds, admitOptions: { onIndeterminate: cwdAdmissionLogger } }),
+                resolveCwdPolicy: (cwd) => cwdPolicyRegistry.resolve(cwd),
+                autoInitEnabled: () => preferencesStore.getAutoInitWorktreeOnSpawn(),
+                startWorktreeInit: (cwd, o) => startWorktreeInit(cwd, { ...o, registry: worktreeInitRegistry }),
+                awaitInitRun: (cwd) => awaitInitRun(worktreeInitRegistry, cwd),
+                isStopping: () => serverStopping,
+              }),
               // Spawn-env contributor hook. Trusted-gated like `spawnSession`
               // (policy, not a sandbox); untrusted plugins get a no-op.
               // See change: add-context-mode-settings-plugin.
@@ -4116,6 +5068,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
                 }
                 return mintSpawnToken();
               },
+              // Guarded UTF-8 file read for plugin routes that return file CONTENT: `null` when the
+              // dashboard-state / pi-agent-credential guard refuses the real path (caller from the
+              // `onRequest` scope) or the opened handle. Not trust-gated (it only narrows).
+              // See change: close-security-map-high-findings (D1, H1).
+              readFileGuarded: guardedReadFile,
+              // Public base for plugin OAuth return URLs: same resolution as the dashboard login redirect.
+              // See change: add-google-connect.
+              getDashboardBaseUrl: () => resolveRedirectBase(config.port, config.authConfig?.redirectBaseUrl).base,
               // Rename a live session: in-memory + `session_updated` broadcast
               // + `rename_session` to pi — the host's own rename block, lifted
               // verbatim (the broadcast carries `{ name: name || undefined }`).
@@ -4207,22 +5167,50 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
               // this is NOT trust-gated. See change:
               // relocate-goal-product-to-plugin (D1-#7).
               networkGuard,
-              // `ctx.serveApp`: trust-gated (bundled plugin dir OR `auth.capabilityRoutePlugins`),
+              // `ctx.serveApp`: trust-gated (bundled plugin dir, `auth.trustedPlugins` OR legacy `auth.capabilityRoutePlugins`),
               // mounts `/apps/<appId>/`. See change: add-plugin-capability-routes (D2, D5).
               serveApp: createHostServeApp({
                 fastify,
-                plugin: { packageDir: plugin.packageDir, manifestId: plugin.manifest.id },
+                plugin: { packageDir: plugin.packageDir, manifestId: plugin.manifest.id, source: plugin.source },
                 readConfiguredIds: () => loadConfig().auth?.capabilityRoutePlugins ?? [],
               }),
+              // `ctx.registerCapabilityRoute` / `ctx.requestPrincipal`: the same trust decision as `serveApp`
+              // (bundled plugin dir, `auth.trustedPlugins` or `auth.capabilityRoutePlugins`), read when the
+              // plugin activates. See change: add-plugin-capability-routes (D2, D4).
+              ...(() => {
+                const pluginTrust = createPluginTrustCheck({
+                  plugin: { packageDir: plugin.packageDir, manifestId: plugin.manifest.id, source: plugin.source },
+                  readConfiguredIds: () => loadConfig().auth?.capabilityRoutePlugins ?? [],
+                });
+                return {
+                  registerCapabilityRoute: createHostCapabilityRoute({ registry: capabilityRegistry, pluginId: plugin.manifest.id, isTrusted: pluginTrust }),
+                  requestPrincipal: createPluginRequestPrincipal({ isTrusted: pluginTrust(), isEnforced: identityEnforced, localTrust }),
+                };
+              })(),
               // Emit a configured pi event into a session (relayed as a
               // `plugin_emit_event` control message; the in-session bridge
               // re-emits it on pi.events). Same trust gate as abortSession.
               // See change: automation-emit-configured-event.
+              // Only event types in the plugin's manifest `emits` (live; a plugin declaring
+              // `consumesServicePrefix` also gets its accepted providers' emits) pass.
+              // See change: harden-git-terminal-plugin-boundaries (D16).
+              // Rejected plugin_action / plugin-route command counter (/api/health).
+              // See change: update-flows-plugin (task 2.4).
+              recordRejectedPluginAction: () => recordRejectedPluginAction(),
               emitEventToSession: (sessionId, eventType, data) =>
                 pluginEventSeam.emitEventToSession(
                   (plugin.manifest.priority ?? 1000) <= 100,
                   (sid, m) => piGateway.sendToSession(sid, m),
                   sessionId, eventType, data,
+                  {
+                    pluginId: plugin.manifest.id,
+                    allowed: () =>
+                      pluginEventSeam.computeEmitAllowlist(plugin.manifest.id, {
+                        manifestEmits: loadedManifestEmits,
+                        servicePrefix: loadedServicePrefix,
+                        serviceEntries: (prefix) => pluginServiceRegistry.entries(prefix),
+                      }),
+                  },
                 ),
               // Raw server→extension control message to one session's bridge
               // socket — the `credentials_updated` lane, WITHOUT the
@@ -4236,18 +5224,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
                   (sid, m) => piGateway.sendToSession(sid, m as Parameters<typeof piGateway.sendToSession>[1]),
                   sessionId, msg,
                 ),
-              provide: (name, value) => { pluginServiceRegistry.set(name, value); },
+              // Attributed to this plugin; owned-namespace keys are refused unless
+              // `<source>` is this plugin's id (logged, no throw).
+              provide: (name, value) => { pluginServiceRegistry.provide(plugin.manifest.id, name, value); },
               consume: <T = unknown>(name: string) =>
-                pluginServiceRegistry.get(name) as T | undefined,
+                pluginServiceRegistry.get<T>(name),
               // Prefix enumeration for publish/collect (in-process only).
               // See change: decouple-automation-action-registry.
-              consumeAll: <T = unknown>(prefix: string) => {
-                const out: Array<{ key: string; value: T }> = [];
-                for (const [key, value] of pluginServiceRegistry) {
-                  if (key.startsWith(prefix)) out.push({ key, value: value as T });
-                }
-                return out;
-              },
+              consumeAll: <T = unknown>(prefix: string) => pluginServiceRegistry.entries<T>(prefix),
               // plugin_action fans out by pluginId (manifest-authoritative, not
               // self-declared) so multiple plugins coexist; other custom types
               // stay single-owner. See change: fix-plugin-action-fanout-and-handlers.
@@ -4262,6 +5246,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
                       (msg, ws) => handler(msg, ws as unknown),
                       plugin.manifest.id,
                     ),
+              // Scope/tier of this plugin's own browser→server frames; core tables
+              // carry no plugin literals. See change: decouple-browser-plugin-protocol.
+              registerWsMessageScope: (entries) => registerPluginWsMessageScope(plugin.manifest.id, entries),
               getPluginConfig: (id) => {
                 const cfg = loadConfig();
                 return getPluginConfigFromFile(cfg, id);
@@ -4276,7 +5263,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
                   rawConfig = JSON.parse(raw);
                 } catch { /* start fresh */ }
                 rawConfig.plugins = { ...(rawConfig.plugins as Record<string, unknown> ?? {}), [id]: merged };
-                const fs = (await import('node:fs')).default;
+                const _fs = (await import('node:fs')).default;
                 writeConfigFileSecure(CONFIG_FILE, `${JSON.stringify(rawConfig, null, 2)}\n`);
                 browserGateway.broadcast({
                   type: 'plugin_config_update',
@@ -4307,7 +5294,8 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
               // the private request lane. Not trust-gated: each is scoped to
               // the calling plugin's manifest id. See change:
               // expose-plugin-credential-and-oauth-seams (D2, D3, D7).
-              pluginCredentials: (id) => createPluginCredentialStore(id),
+              pluginCredentials: (id) =>
+                createPluginCredentialStore(id, { codec: getCredentialCodec("plugin-credentials") }),
               // Declared + user-approved vault reads, bound to this plugin's manifest.
               // See change: add-credential-vault (D4).
               pluginVault: (id) => createPluginVaultReader(vaultStore, id, plugin.manifest.vaultBindings ?? []),
@@ -4324,11 +5312,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
                 });
                 return res.ok ? { ok: true, flowId: res.flow.id } : res;
               },
-              registerPiRequestHandler: (id, type, handler) =>
-                pluginRequestLane.register(id, type, handler),
+              registerPiRequestHandler: (id, type, handler, opts) =>
+                pluginRequestLane.register(id, type, handler, opts),
               // First-party scope gate shared with the `/api/plugins` `firstParty`
               // projection. See change: promote-model-roles-settings.
               providerAuth: createGatedProviderAuth(plugin.packageName, readAuthJson),
+              // Same first-party gate as providerAuth: untrusted plugins get no providersFile.
+              providersFile: gateProvidersFile(plugin.packageName, providersFileService),
+              registerAliasProvider: (pluginId, provider) => aliasProviders.register(pluginId, provider),
               modelRuntime: {
                 getModelRegistry: async () => {
                   try {
@@ -4414,7 +5405,27 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
               editClaimIds: plugin.manifest.claims.flatMap((c) => (c.slot === "editor-pane-file-handler" && c.mode === "edit" && c.id ? [c.id] : [])),
             },
           )),
+        };
+        pluginDiscovery = createPluginDiscoveryWiring({
+          loadDeps: pluginLoadDeps,
+          readDeclaredBundledIds: () => readServedBundledPluginIds(clientDirResolved),
+          clearContentHashCache: () => runtimeClients.clearContentHashCache(),
+          logAdmissions: () => logRuntimeAdmissions({ info: (m) => console.log(m) }, "refresh"),
+          listActiveCwds: () => sessionManager.listActive().map((s) => s.cwd),
+          broadcastPluginsChanged: (plugins) => browserGateway.broadcast({ type: "plugins_changed", plugins }),
         });
+        await loadServerEntries(pluginLoadDeps);
+        // Offer the manifest `eventGroups` of every plugin whose server entry
+        // loaded as shipped groups, then re-read the list for the resolver. Must
+        // run before `listen`: bridges connect (and events are stamped) only after
+        // it. A failure here leaves core's groups in force.
+        // See change: externalize-flows-and-subagents (D4).
+        try {
+          customEventGroupsStore.mergePluginGroups(getLoadedPluginEventGroups());
+          customEventGroupResolver.reload(customEventGroupsStore.list());
+        } catch (err) {
+          console.error('[custom-event-groups] plugin group merge failed; using core groups:', err);
+        }
       } catch (err) {
         console.error('[plugin-loader] Unexpected error during pre-listen load:', err);
       } finally {
@@ -4426,6 +5437,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       // path, two transports). See change: add-tailscale-cert-tls (D1).
       // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: legacy server wiring, grandfathered; decompose in a dedicated refactor, not piecemeal
       const onUpgrade = (request: import("node:http").IncomingMessage, socket: import("node:stream").Duplex, head: Buffer): void => {
+        // FIRST branch (D3): a preview-shaped Host is served — or refused — by the preview dispatcher, ahead of
+        // the dashboard host gate, Origin gate and ticket. It never reaches the switch below.
+        if (routePreviewUpgrade(previewDispatch, request, socket, head)) return;
         // Stamp the local-credential verdict FIRST (before the Host/Origin gates):
         // everything below reads it via `hasLocalCredential(request.headers)`.
         // The proof floor is per transport: a TLS socket is stamped against the
@@ -4457,6 +5471,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
           socket.destroy();
           return;
         }
+
+        // Duplicate `pi_dash_*` cookie names: 400 + expiry lines before any Origin gate or ticket (D10).
+        if (refuseDuplicateCookieUpgrade(request, socket)) return;
 
         // Access check for WebSocket upgrades
         const remoteAddress = request.socket.remoteAddress || "";
@@ -4492,10 +5509,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
               registration.admitOrigins,
               corsOpts(),
             ) ||
-            !isPluginScopePeerLocal(remoteAddress, request.headers.host, wsReqHeaders, localTrust)
+            !isPluginScopePeerLocal(remoteAddress, request.headers.host, wsReqHeaders, localTrust, {
+              pluginAuthenticatesPeer: registration.peerCredential === "plugin",
+            })
           ) {
             console.error(
-              `[ws-gate] rejected upgrade origin=${sanitizeHeaderForLog(request.headers.origin)} scope=${scope} peer=${sanitizeHeaderForLog(remoteAddress)}`,
+              redactCapability(
+                `[ws-gate] rejected upgrade origin=${sanitizeHeaderForLog(request.headers.origin)} scope=${scope} peer=${sanitizeHeaderForLog(remoteAddress)}`,
+              ),
             );
             socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
             socket.destroy();
@@ -4534,9 +5555,26 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         // routed path from an unrouted one. A browser cannot omit or forge
         // `Origin` on a handshake; every non-browser client sends none and is
         // unaffected. See change: fix-ws-origin-cswsh (D1).
-        if (!isWsOriginTrusted(request.headers.origin, request.headers.host, scope, corsOpts())) {
+        // A live-scope upgrade may be admitted by a validated capability path
+        // (token read from the path segment only — never query/subprotocol).
+        // Any other scope ignores it entirely. The opaque `Origin: null` is admitted
+        // only WITH a valid capability. See change: retire-trusted-networks-bypass (D5),
+        // improve-canvas-html-and-url-ux (D10).
+        const liveCap = scope === "live" ? parseCapabilityPath(request.url) : null;
+        const wsLocal = isLocallyTrusted({ ip: remoteAddress, headers: request.headers as Record<string, unknown> });
+        // Tier 5: the same `live` scope, admitted by a valid `/preview/<pid>/` (full path forwarded). D8.
+        const previewWsPath = scope === "live" ? parsePreviewPath(request.url) : null;
+        const previewWsGrant = previewWsPath ? (previewPaths?.validate(previewWsPath.pid, { genuinelyLocal: wsLocal }) ?? null) : null;
+        const liveCapPrincipal = previewWsGrant
+          ? previewWsGrant.principal
+          : liveCap
+            ? liveCapabilities.validate(liveCap.targetId, liveCap.token, { genuinelyLocal: wsLocal })
+            : null;
+        if (!isWsOriginTrusted(request.headers.origin, request.headers.host, scope, corsOpts(), liveCapPrincipal !== null)) {
           console.error(
-            `[ws-gate] rejected upgrade origin=${sanitizeHeaderForLog(request.headers.origin)} scope=${scope ?? "none"} peer=${sanitizeHeaderForLog(remoteAddress)}`,
+            redactCapability(
+              `[ws-gate] rejected upgrade origin=${sanitizeHeaderForLog(request.headers.origin)} scope=${scope ?? "none"} peer=${sanitizeHeaderForLog(remoteAddress)}`,
+            ),
           );
           socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
           socket.destroy();
@@ -4548,16 +5586,27 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         // the dashboard port would silently burn its ticket and see a bare TCP
         // close (@review Audit, minor).
         if (scope === "bridge") {
-          wsUpgradeRejectLog.log({
-            status: 400,
-            scope,
-            remoteAddress,
-            headers: request.headers,
-            // Presence only — read from the URL/protocol header, never consumed.
-            ticketPresent: extractTicket(request.url, secWsProtocol) !== null,
-          });
-          socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
-          socket.destroy();
+          // The native TLS listener may admit a paired device's bridge (opt-in `tls.acceptBridges`); every
+          // other case keeps the 400 without consuming the ticket. See change: prove-vault-bridge-tls (D2).
+          routeBridgeUpgrade(
+            {
+              acceptBridges: tlsBridgesLive,
+              gateway: piGateway,
+              rejectLog: ({ status, reason }) =>
+                wsUpgradeRejectLog.log({
+                  status,
+                  scope,
+                  remoteAddress,
+                  headers: request.headers as unknown as Record<string, unknown>,
+                  // Presence only — read from the URL/protocol header, never consumed.
+                  ticketPresent: extractTicket(request.url, secWsProtocol) !== null,
+                  ...(reason ? { reason } : {}),
+                }),
+            },
+            request,
+            socket,
+            head,
+          );
           return;
         }
         const ticket = extractTicket(request.url, secWsProtocol);
@@ -4571,11 +5620,6 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         // principal-bearing ticket — they were the legacy loopback / local-token /
         // trusted-network / principal-less-ticket allowances that bypassed it.
         const requireIdentityTicket = (scope === "browser" || scope === "terminal" || scope === "live") && identityEnforced();
-        // A live-scope upgrade may be admitted by a validated capability path
-        // (token read from the path segment only — never query/subprotocol).
-        // Any other scope ignores it entirely. See change: retire-trusted-networks-bypass (D5).
-        const liveCap = scope === "live" ? parseCapabilityPath(request.url) : null;
-        const liveCapPrincipal = liveCap ? liveCapabilities.validate(liveCap.targetId, liveCap.token) : null;
         const upgradeAuth = authorizeWsUpgrade({
           cookieHeader: request.headers.cookie,
           remoteAddress,
@@ -4592,14 +5636,16 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
             ? { identity: liveCapPrincipal.identity, identityExpiresAt: liveCapPrincipal.identityExpiresAt }
             : null,
           // A revoked / disabled passkey user's cookie opens no socket (D4).
-          isSessionLive: (p) => effectiveSessionTier(p, passkeyService) !== null,
+          isSessionLive: (p) => effectiveSessionTier(p, passkeyService, sessionProviderRejected) !== null,
+          // A ticket minted before its device was revoked opens nothing (D7).
+          isDeviceActive: (id) => pairedDeviceRegistry.activeIds().has(id),
         });
         // Cookie-session sockets carry the session's LIVE tier (passkey users
         // re-read the directory). Terminals need operate, live previews
         // control; browser messages are gated per type in the gateway.
         // See change: add-passkey-user-auth.
         const sessionPayload = upgradeAuth.ok ? upgradeAuth.session : undefined;
-        const sessionTierOf = sessionPayload ? () => effectiveSessionTier(sessionPayload, passkeyService) : undefined;
+        const sessionTierOf = sessionPayload ? () => effectiveSessionTier(sessionPayload, passkeyService, sessionProviderRejected) : undefined;
         const roadTier = scope === "terminal" ? TERMINAL_TIER : scope === "live" ? LIVE_PREVIEW_TIER : undefined;
         if (sessionTierOf && roadTier) {
           const t = sessionTierOf();
@@ -4613,7 +5659,15 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
           // 401 when an auth secret is configured (cookie realm), else 403 for
           // the no-auth allowances — preserving the prior status semantics.
           const status = config.authConfig?.secret ? "401 Unauthorized" : "403 Forbidden";
-          wsUpgradeRejectLog.log({ status: config.authConfig?.secret ? 401 : 403, scope: scope ?? "none", remoteAddress, headers: wsHeaders, ticketPresent: ticket !== null });
+          wsUpgradeRejectLog.log({
+            status: config.authConfig?.secret ? 401 : 403,
+            scope: scope ?? "none",
+            remoteAddress,
+            headers: wsHeaders,
+            ticketPresent: ticket !== null,
+            // A bare-loopback dial refused only for want of proof: say so (fixed token, no caller input).
+            ...(needsLocalProof({ ip: remoteAddress ?? "", headers: wsHeaders }, localTrust) ? { reason: "local_proof_required" } : {}),
+          });
           socket.write(`HTTP/1.1 ${status}\r\n\r\n`);
           socket.destroy();
           return;
@@ -4677,9 +5731,13 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
               }
               // Locality is decided ONCE here, from the upgrade request; handlers read the bit.
               // See change: harden-server-capability-bounds (D1b).
-              stampSocketLocality(ws, request, localTrust);
+              const socketLocal = stampSocketLocality(ws, request, localTrust);
+              // D9: does this socket classify to tier 5? (counted only after the tab's `live_preview_accept`)
+              stampPreviewViewer(ws, request, { genuinelyLocal: socketLocal, resolved: getResolvedPreviewOrigins() });
               if (grants) (ws as { bootstrapGrants?: BootstrapGrants }).bootstrapGrants = grants;
               if (sessionTierOf) (ws as TieredSocket).sessionTier = sessionTierOf;
+              // Tag with the minting device so `closeDeviceSockets` can find it on revoke (D7).
+              if (upgradeAuth.deviceId) (ws as { deviceId?: string }).deviceId = upgradeAuth.deviceId;
               browserGateway.wss.emit("connection", ws, request);
             });
             if (identityEnforced() && policyRegistry.hasPolicy()) {
@@ -4714,6 +5772,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
                       })
                   : undefined,
                 upgradeAuth.principalExpiresAt,
+                sessionTierOf,
               ),
             );
             break;
@@ -4725,9 +5784,12 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
               // Chunked past the 32-bit timer cap (`scheduleAtExpiry`), released on close.
               const cancelExpiry = scheduleAtExpiry(upgradeAuth.principalExpiresAt, () => socket.destroy());
               socket.once("close", cancelExpiry);
+              if (previewWsGrant && previewWsPath) previewWs.track(previewWsPath.pid, socket);
               handleLiveServerUpgrade(liveServerManager, request, socket, head, {
-                isDeviceBearer: (token) => pairedDeviceRegistry.verify(token) !== null,
+                isDeviceBearer: (token, req) => pairedDeviceRegistry.verify(token, bearerChannelOf(req)) !== null,
+                isKnownBearer: (token) => pairedDeviceRegistry.isKnownBearer(token),
                 capabilityPrefix: liveCapPrincipal && liveCap ? liveCap.prefix : undefined,
+                ...(previewWsGrant ? { previewTargetId: previewWsGrant.targetId } : {}),
               });
             });
             break;
@@ -4746,6 +5808,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       // config never aborts boot: it stays inert and says why.
       {
         releaseFailedIdentityRegistrations(identityRegistrations, (pid) => getPluginStatusStore().getStatus(pid)?.loaded === true);
+        // Same for capability prefixes: a plugin that registered one and then failed (or was loader-disabled)
+        // must not keep admitting. See change: add-plugin-capability-routes (D2).
+        capabilityRegistry.releaseUnloaded((pid) => getPluginStatusStore().getStatus(pid)?.loaded === true);
         const idCfg = loadConfig();
         const input = {
           resolverActive: resolverRegistry.hasActiveResolver(),
@@ -4765,7 +5830,10 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       }
 
       // The proof floor is taken after readiness, immediately before the bind.
+      await previewDispatch?.ready();
       await listenWithProofFloor(fastify, (at) => (httpBoundAt = at), { port: config.port, host: config.host });
+      const bound = fastify.server.address();
+      if (bound && typeof bound === "object") httpListenPort = bound.port;
       writePid(process.pid);
       console.log(`Dashboard server running at http://${config.host}:${config.port}`);
       // Optional TLS listener: only after Fastify is ready and the main listen resolved.
@@ -4876,7 +5944,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         if (mdnsDisabled) {
           // skip peer discovery entirely
         } else {
-        mdnsBrowser = createBrowser();
+        mdnsBrowser = createBrowser({ ownFingerprint: () => serverIdentity.fingerprint });
         wirePeerServers({
           browser: mdnsBrowser,
           peers: peerServers,
@@ -4959,6 +6027,14 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
           },
         );
 
+      // Upgrade lower-tier context windows once the model registry settles, and build
+      // the registry in the background so that happens without a UI open. A failed
+      // build is logged and never fatal. See change: authoritative-context-window (D4).
+      stopContextWindowSettlePass = startContextWindowSettlePass({
+        sessionManager,
+        broadcastSessionUpdated: (id, updates) => browserGateway.broadcastSessionUpdated(id, updates),
+      });
+
       // Auto-register plugin bridge entries
       const discoveredPlugins = discoverPlugins();
       // A fixture bridge left in settings.json by an earlier opt-in run must
@@ -4977,6 +6053,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         // or they would land in every pi session's tool list.
         // See change: expose-plugin-credential-and-oauth-seams (D8).
         .filter(p => fixtureEntryAllowed(p.manifest))
+        // A pi-package bridge is not auto-registered until the operator grants server trust
+        // (D12, R9). See change: decouple-plugins-from-core (task 5.2).
+        .filter(p => pluginServerAllowed(p, isServerTrusted))
         // A disabled plugin's bridge is deregistered (both registries) and an
         // enabled one registered — same predicate as the server-entry loader.
         // The toggle route answers `restartRequired`, so this boot pass is
@@ -4984,7 +6063,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
         .map(p => ({
           pluginId: p.manifest.id,
           bridgePath: p.bridgeEntryPath!,
-          enabled: resolvePluginEnabled(
+          // A plugin on an unsupported OS (manifest `platforms`) keeps no bridge registered.
+          // See change: add-platform-scoped-plugin-requirements.
+          enabled: !isUnsupportedPlatform(p.manifest) && resolvePluginEnabled(
             getPluginConfigFromFile(loadConfig(), p.manifest.id) as Record<string, unknown>,
             p.manifest.defaultEnabled,
           ),
@@ -5141,6 +6222,12 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
 
     // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: legacy server wiring, grandfathered; decompose in a dedicated refactor, not piecemeal
     async stop(opts: { exitIntent?: ExitIntent } = {}) {
+      serverStopping = true;
+      stopContextWindowSettlePass?.();
+      // Committal: refuse new credential work (an OAuth refresh spends a
+      // single-use token) while teardown runs; waited for below.
+      // See change: settle-server-credential-writes-on-exit.
+      exitBarrier.closeGate();
       // A clean stop must also disarm the ephemeral watch so a
       // create/stop cycle in one process leaves no ticking timer.
       ephemeralParentWatch.stop();
@@ -5150,6 +6237,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       // See change: add-access-grant-dialog.
       installGrantCoordinator(null);
       setNetworkDenialObserver(null);
+      setLocalProofRefusalObserver(null);
       // Stop the event-loop-delay monitor so the libuv timer doesn't linger
       // after teardown. See change: instrument-session-hydration-timing.
       try { eventLoopDelayHistogram.disable(); } catch { /* ignore */ }
@@ -5177,7 +6265,10 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       await new Promise<void>((resolve) => setImmediate(resolve));
       // SIGTERMs every dashboard-spawned pi: after this the sessions below are
       // GONE and can never reattach.
-      browserGateway.shutdownHeadlessProcesses();
+      // Awaited: restored entries are verified first (bounded 5 s). The stop's
+      // intent decides whether an unverifiable restored pid may be signalled.
+      // See change: guard-restored-headless-identity (D7).
+      await browserGateway.shutdownHeadlessProcesses({ exitIntent: opts.exitIntent ?? "idle" });
       // Record `exitIntent` (default "idle") instead of erasing the evidence.
       // `stop()` reaches here from the idle timer — the server chose to stop,
       // the user closed nothing — so the sessions it just killed stay
@@ -5208,7 +6299,10 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       }
       pendingForkRegistry.dispose();
       pairingManager.dispose();
+      pipelineTrust.dispose();
+      stopDeviceExpirySweep();
       vaultDelivery.dispose();
+      sudoCredential.dispose();
       // Every pending ack holds a timer; a create/stop cycle must not leak them.
       // See change: fix-spawn-correlation-ttl-coupling (D7).
       pendingPromptAcks.dispose();
@@ -5232,6 +6326,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       }
       homeRendezvous = null;
       piGateway.stop();
+      // Await the socket teardown stop() hands off, so stop() never resolves
+      // while it can still touch HOME (and log after a test tore HOME down).
+      await piGateway.stopped();
       // Clears pending on-end archive timers + latches the sweeper; after the
       // gateway so sessions it ends cannot re-arm one.
       // See change: archive-service-sessions-on-end.
@@ -5246,6 +6343,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       for (const t of terminalManager.list()) {
         try { terminalManager.kill(t.id); } catch { console.warn('[dashboard] terminal shutdown failed'); }
       }
+      // Wait (bounded, never throws) for in-flight credential writes before the
+      // flows and listeners go away. Adds no delay when nothing is pending.
+      await exitBarrier.settle();
       // Abort every in-flight provider OAuth flow (releases callback ports,
       // stops device-code polls).
       try { const { abortAllFlows } = await import("./auth/provider-auth-adapter.js"); abortAllFlows(); } catch { console.warn('[dashboard] provider flow shutdown failed'); }
@@ -5256,6 +6356,9 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
       }
       // The TLS listener (and its open connections) closes with the server.
       try { await tlsListener.stop(); } catch { /* ignore */ }
+      try { await previewDispatch?.close(); } catch { /* ignore */ }
+          try { liveCapabilities.close(); } catch { /* ignore */ }
+          try { await previewPool?.close(); } catch { /* ignore */ }
       await fastify.close();
     },
   };

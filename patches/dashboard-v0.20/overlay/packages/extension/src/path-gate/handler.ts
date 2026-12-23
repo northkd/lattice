@@ -4,7 +4,10 @@
  * Gated tools: `read` / `write` / `edit` only. In-root calls return immediately
  * (no round-trip). Out-of-root calls ask in the session's own conversation via
  * PromptBus (dashboard card or TUI), under ONE time budget, per-session mutex,
- * repeat suppression and a fail-closed settlement table. Any internal error
+ * repeat suppression and a fail-closed settlement table. A live YOLO session is
+ * asked first (grantable, non-sensitive paths): its verdict precedes the
+ * recent-denial short-circuit, which still applies when YOLO is skipped or
+ * declines. Any internal error
  * blocks — this handler is deliberately NOT wrapped in the fail-open `safe()`.
  *
  * Not OS confinement: `bash` and custom/MCP tools are out of scope.
@@ -299,10 +302,11 @@ export function createPathGateHandler(deps: PathGateDeps) {
         if (deps.counters) deps.counters.blocked++;
         return block("recently-denied", `access under ${d.suppressionKey} was denied moments ago`);
       };
-      if (!fullAccessSupported && suppression.isSuppressed(`${sid}\u0000${d.suppressionKey}`)) return recentlyDenied();
-      // Query the host before the mutex. The explicit new capability lets a
-      // workspace full-access selection cover every file path and supersede an
-      // earlier denial. Old servers retain the original restricted YOLO path set.
+      // Query the host before the mutex and BEFORE the recent-denial short-circuit
+      // (#1115): a live YOLO session overrides a Deny/timeout that left no remembered
+      // refusal, while a remembered refusal still answers `refused`. The explicit new
+      // capability lets a workspace full-access selection cover every file path and
+      // supersede an earlier denial; old servers retain the restricted YOLO path set.
       if (
         deps.yoloDecide &&
         (fullAccessSupported || !d.sensitive && d.grantable) &&
@@ -332,7 +336,8 @@ export function createPathGateHandler(deps: PathGateDeps) {
         }
       }
       if (suppression.isSuppressed(`${sid}\u0000${d.suppressionKey}`)) return recentlyDenied();
-      // A host-bound full-access selection also covers a background child with no UI.
+      // A host-bound full-access selection also covers a background child with no UI
+      // (the YOLO query above already ran, so an auto-allow/task-blocked verdict wins).
       if (!ctx.hasUI) {
         log("no-ui", tool, access, d.canonical, d.sensitive, sid);
         if (deps.counters) deps.counters.blocked++;

@@ -18,8 +18,21 @@ import {
 } from "./heap-limits.js";
 import type { HostGateMode } from "./host-admission.js";
 import { DEFAULT_MEMORY_LIMITS, type MemoryLimitsConfig, MIN_REPLAY_WINDOW, type ReplayWindowMode } from "./memory-limits.js";
-import type { WindowsGitSourceSetting } from "./platform/select-git-source.js";
+import type { WindowsBashSourceSetting, WindowsGitSourceSetting } from "./platform/select-git-source.js";
+import { type PreviewOriginsConfig, parsePreviewOrigins } from "./preview-origins.js";
+import {
+  defaultSchemeForPort,
+  isValidPort,
+  primaryRoute,
+  ROUTE_SCHEMES,
+  ROUTE_SOURCES,
+  type Route,
+  type RouteScheme,
+  type RouteSource,
+  routeKey,
+} from "./server-routes.js";
 import { inferPlatform, pathKey } from "./session-group-path.js";
+import { DEFAULT_SUDO_CREDENTIAL_PROMPT, parseSudoCredentialPrompt, type SudoCredentialPromptConfig } from "./sudo-credential.js";
 import { isTier, type Tier } from "./tiers.js";
 import {
   providerSupportsMode,
@@ -28,7 +41,7 @@ import {
 } from "./tunnel-provider.js";
 import { clampVaultGraceHours, VAULT_GRACE_DEFAULT_HOURS } from "./vault-delivery.js";
 
-export type { WindowsGitSourceSetting } from "./platform/select-git-source.js";
+export type { WindowsBashSourceSetting, WindowsGitSourceSetting } from "./platform/select-git-source.js";
 
 export const CONFIG_DIR = path.join(os.homedir(), ".pi", "dashboard");
 export const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
@@ -194,9 +207,27 @@ function parseNetworkConfig(raw: any): NetworkConfig | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/**
+ * One operator trust grant for a plugin (design D12). `clientSha256` pins the runtime client bundle to
+ * its content hash (an entry without it never admits a client); `server: true` trusts a `pi-package`
+ * plugin's server entry. Written ONLY by the trust endpoints (`writePluginTrust`), never by `PUT /api/config`.
+ * See change: decouple-plugins-from-core (task 6.5).
+ */
+export interface TrustedPluginEntry {
+  id: string;
+  clientSha256?: string;
+  server?: true;
+}
+
 export interface AuthConfig {
   secret: string;
   providers: Record<string, AuthProviderConfig>;
+  /**
+   * User allowlist (emails, usernames, `*@domain` wildcards). Empty/unset admits every
+   * account ONLY for non-public providers; a public provider (`github`, `google`, or an
+   * issuer on the public IdP host set) refuses login while this AND `groupTiers` are both
+   * empty. See change: close-security-map-high-findings (D3).
+   */
   allowedUsers?: string[];
   bypassUrls?: string[];
   bypassHosts?: string[];
@@ -206,6 +237,12 @@ export interface AuthConfig {
    * (restart-effective). Default `[]`. See change: add-plugin-capability-routes (D2).
    */
   capabilityRoutePlugins?: string[];
+  /**
+   * The single operator trust list for plugin capabilities that need consent: runtime client code
+   * (pinned by `clientSha256`), `pi-package` server entries (`server: true`) and `serveApp` mounts.
+   * Only the trust endpoints write it. See change: decouple-plugins-from-core (task 6.5, design D12).
+   */
+  trustedPlugins?: TrustedPluginEntry[];
   /** Base URL for OAuth redirect URIs — overrides the tunnel URL when set. */
   redirectBaseUrl?: string;
   /** Admin email override — can list/revoke every user's proxy API keys. */
@@ -213,8 +250,10 @@ export interface AuthConfig {
   /**
    * OIDC `groups` claim → session tier. Configured ⇒ highest matching tier
    * wins and no match refuses login (fail closed). Absent ⇒ legacy
-   * behaviour (`allowedUsers`, tier `operate`).
-   * See change: add-passkey-user-auth (D4).
+   * behaviour (`allowedUsers`, tier `operate`). Config-file-only (the Settings save
+   * preserves the stored value); a non-empty map also lifts the open-enrolment refusal
+   * of public providers. See change: add-passkey-user-auth (D4),
+   * close-security-map-high-findings (D3).
    */
   groupTiers?: Record<string, Tier>;
   /**
@@ -238,8 +277,6 @@ export {
   MIN_HEAP_MB,
   type ServerHeapConfig,
   type SessionHeapConfig,
-  SUBAGENT_HEAP_GUIDANCE_MB,
-  subagentHeapBudget,
 } from "./heap-limits.js";
 /**
  * Memory-limit types + defaults live in a BROWSER-SAFE module and are
@@ -441,11 +478,15 @@ export const SESSION_LIST_LIMITS = {
 
 export interface KeeperLogConfig {
   /**
-   * When `true`, per-session keepers archive pi's stdout/stderr (including full
-   * model API frames) into `keeper-<sessionId>.log`. When `false` (the default),
-   * pi's stdout/stderr are discarded; the keeper still writes its own lifecycle
-   * log lines. Debug-only — capture grows unbounded on disk.
-   * See change: add-keeper-output-capture-toggle.
+   * Gates ALL keeper log output. When `true`, per-session keepers write
+   * `keeper-<sessionId>.log` (lifecycle lines plus pi's stdout/stderr,
+   * including full model API frames, size-bounded by `maxBytes`) and the
+   * server captures keeper startup stderr into `keeper-launch-<sessionId>.log`.
+   * When `false` (the default), a new headless session creates no keeper log
+   * file of any kind. The server derives `PI_KEEPER_CAPTURE_PI_OUTPUT` from
+   * this value alone (an inherited env value cannot override it). Debug-only.
+   * See changes: add-keeper-output-capture-toggle,
+   * keeper-log-toggle-gates-all-output.
    */
   capturePiOutput: boolean;
   /**
@@ -515,16 +556,24 @@ export const DEFAULT_EMBED_LIFECYCLE: EmbedLifecycleConfig = {
 };
 
 export interface KnownServer {
+  /** Mirror of the primary route's host (first `http` route, else the first route); routes-unaware readers load the entry through it. */
   host: string;
+  /** Mirror of the primary route's port. */
   port: number;
   label?: string;
   addedAt: string; // ISO timestamp
   /**
    * Server identity pinned for this entry (`sha256:<b64url>`), set only after
    * the server proved it through the identity challenge. At most one entry per
-   * (fingerprint, port). See change: stabilize-mdns-server-identity.
+   * (fingerprint, `http` route port). See change: stabilize-mdns-server-identity,
+   * group-servers-by-identity.
    */
   fingerprint?: string;
+  /**
+   * Addresses at which this server answers, never empty, in stored order.
+   * `host`/`port` mirror the primary route. See change: group-servers-by-identity (D1, D5).
+   */
+  routes: Route[];
 }
 
 // ── Model Proxy ─────────────────────────────────────────────────────
@@ -588,6 +637,12 @@ export interface TlsConfig {
   host: string;
   /** Certificate sources, in ownership-priority order. */
   sources: TlsSourceEntry[];
+  /**
+   * Route `/ws/bridge` upgrades arriving on this listener into the pi gateway
+   * (ticket-only, paired devices only). Default `false`.
+   * See change: prove-vault-bridge-tls (D2).
+   */
+  acceptBridges: boolean;
 }
 
 export const DEFAULT_TLS_PORT = 8443;
@@ -598,6 +653,7 @@ export const DEFAULT_TLS: TlsConfig = {
   port: DEFAULT_TLS_PORT,
   host: DEFAULT_TLS_HOST,
   sources: [],
+  acceptBridges: false,
 };
 
 /** Tolerant loader for the `tls` block: bad fields fall back to their defaults. */
@@ -618,6 +674,7 @@ export function parseTlsConfig(raw: unknown): TlsConfig {
     port,
     host: typeof r.host === "string" && r.host.trim() ? r.host.trim() : DEFAULT_TLS_HOST,
     sources,
+    acceptBridges: r.acceptBridges === true,
   };
 }
 
@@ -814,33 +871,18 @@ export function resolveKrokiEndpoint(
 export type PluginsConfig = Record<string, Record<string, unknown>>;
 
 /**
- * Resource-saturation thresholds consulted by subagent admission. Each metric is
- * optional and names the domain it measures — mixing the domains up makes a
- * threshold silently never fire on a machine loaded by *many* sessions whose
- * parent process reads low.
- *
- * See change: bound-subagent-fanout-under-host-pressure (D5).
- */
-export interface SubagentSaturationThresholds {
-  /** PROCESS domain: event-loop delay max (ms) over the admission window. */
-  eventLoopDelayMs?: number;
-  /** PROCESS domain: this process's CPU share (percent). */
-  cpuPercent?: number;
-  /** MACHINE domain: the system 1-minute load average. */
-  loadAvg1m?: number;
-}
-
-/**
- * Access-grant prompting. Prompting is opt-in: a fresh install records denials
- * and raises no dialog until an operator turns it on explicitly.
- * See change: add-access-grant-dialog.
+ * Access-grant prompting. Prompting is ON by default (an absent key means on);
+ * an explicit value is kept as written. Automated environments set
+ * `PI_DASHBOARD_DISABLE_GRANT_PROMPT=1`.
+ * See changes: add-access-grant-dialog, add-access-provisioning (default flip).
  */
 export interface AccessGrantsConfig {
   /**
-   * Master switch for raising access-grant dialogs. Default **false**. Absent
-   * parses to false, so an un-upgraded config never starts prompting. Not
-   * seeded by `ensureConfig()`: absent and explicit-false mean the same thing
-   * here, and seeding would churn every existing config file.
+   * Master switch for raising access-grant dialogs. Default **true**. Absent
+   * (and a non-boolean) parses to true; an explicit false is kept. Not seeded
+   * by `ensureConfig()`: absent means "never chosen", and seeding the default
+   * would persist it as if it were a choice. Writers are partial, so none adds
+   * `accessGrants` to a config that lacked it.
    *
    * Invariant: the Access-page toggle writes `PUT /api/config { accessGrants:
    * { promptEnabled } }`, which REPLACES the whole group. Adding a second field
@@ -851,17 +893,30 @@ export interface AccessGrantsConfig {
 
 /**
  * Dashboard trust → pi `project_trust` mirror. `enabled` (default true) lets
- * durably dashboard-trusted folders count as trusted projects for pi sessions on
- * the same machine; `coverInteractive` (default false) extends that to sessions
- * not spawned headless by the dashboard; `sources.<id>` enable each durable source
- * (all on except `accessGrants`). Rollback: `enabled: false` (read live by the
- * bridge, works with the server down). See change: mirror-dashboard-trust-to-pi.
+ * dashboard-trusted folders count as trusted projects for pi sessions;
+ * `coverInteractive` (default false) extends that to sessions not spawned
+ * headless by the dashboard; `sources.<id>` enable each source (all on except
+ * `accessGrants`; `yolo` is live-only — no durable store backs it).
+ * `liveQuery` (default true) lets the bridge ask the running server about
+ * server-lifetime entries; `liveQueryTimeoutMs` bounds that ask (default 300 ms
+ * local / 1000 ms remote, clamped 50–1000). Rollback: `enabled: false` or
+ * `liveQuery: false` (both read live by the bridge, work with the server down).
+ * See change: mirror-dashboard-trust-to-pi, mirror-dashboard-trust-live-remote.
  */
-export type PiTrustMirrorSourceId = "worktreeInit" | "workflow" | "pinned" | "folderWorkspaces" | "accessGrants";
+export type PiTrustMirrorSourceId =
+  | "worktreeInit"
+  | "workflow"
+  | "pinned"
+  | "folderWorkspaces"
+  | "accessGrants"
+  | "yolo";
 
 export interface PiTrustMirrorConfig {
   enabled: boolean;
   coverInteractive: boolean;
+  liveQuery: boolean;
+  /** Raw configured value; `undefined` = unset or not a finite number. Use {@link effectiveLiveQueryTimeoutMs}. */
+  liveQueryTimeoutMs?: number;
   sources: Record<PiTrustMirrorSourceId, boolean>;
 }
 
@@ -871,13 +926,29 @@ export const PI_TRUST_MIRROR_SOURCE_IDS: readonly PiTrustMirrorSourceId[] = [
   "pinned",
   "folderWorkspaces",
   "accessGrants",
+  "yolo",
 ];
 
 export const DEFAULT_PI_TRUST_MIRROR: PiTrustMirrorConfig = {
   enabled: true,
   coverInteractive: false,
-  sources: { worktreeInit: true, workflow: true, pinned: true, folderWorkspaces: true, accessGrants: false },
+  liveQuery: true,
+  sources: { worktreeInit: true, workflow: true, pinned: true, folderWorkspaces: true, accessGrants: false, yolo: true },
 };
+
+export const LIVE_QUERY_TIMEOUT_LOCAL_MS = 300;
+export const LIVE_QUERY_TIMEOUT_REMOTE_MS = 1000;
+export const LIVE_QUERY_TIMEOUT_MIN_MS = 50;
+export const LIVE_QUERY_TIMEOUT_MAX_MS = 1000;
+
+/** The deadline for one live trust query: configured value clamped to 50–1000, else the class default. */
+export function effectiveLiveQueryTimeoutMs(cfg: Pick<PiTrustMirrorConfig, "liveQueryTimeoutMs">, remote: boolean): number {
+  const raw = cfg.liveQueryTimeoutMs;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return remote ? LIVE_QUERY_TIMEOUT_REMOTE_MS : LIVE_QUERY_TIMEOUT_LOCAL_MS;
+  }
+  return Math.min(LIVE_QUERY_TIMEOUT_MAX_MS, Math.max(LIVE_QUERY_TIMEOUT_MIN_MS, raw));
+}
 
 export function parsePiTrustMirror(raw: unknown): PiTrustMirrorConfig {
   const r = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
@@ -886,10 +957,13 @@ export function parsePiTrustMirror(raw: unknown): PiTrustMirrorConfig {
   for (const id of PI_TRUST_MIRROR_SOURCE_IDS) {
     if (typeof src[id] === "boolean") sources[id] = src[id] as boolean;
   }
+  const timeout = typeof r.liveQueryTimeoutMs === "number" && Number.isFinite(r.liveQueryTimeoutMs) ? r.liveQueryTimeoutMs : undefined;
   return {
     enabled: typeof r.enabled === "boolean" ? r.enabled : DEFAULT_PI_TRUST_MIRROR.enabled,
     coverInteractive:
       typeof r.coverInteractive === "boolean" ? r.coverInteractive : DEFAULT_PI_TRUST_MIRROR.coverInteractive,
+    liveQuery: typeof r.liveQuery === "boolean" ? r.liveQuery : DEFAULT_PI_TRUST_MIRROR.liveQuery,
+    ...(timeout !== undefined ? { liveQueryTimeoutMs: timeout } : {}),
     sources,
   };
 }
@@ -987,6 +1061,15 @@ export interface DashboardConfig {
   autoShutdown: boolean;
   shutdownIdleSeconds: number;
   /**
+   * Auto-seed the `coding` profile's missing artifacts into a project's config
+   * root when a folder is pinned, a session registers, or the boot sweep runs.
+   * `false` is the exact-no-op rollback path: every trigger point short-circuits
+   * and nothing is written. Absent resolves to `true` (active by default), so an
+   * unset config seeds — the switch exists to opt OUT.
+   * Read once in `createServer` and applied via `configureProjectSeed`.
+   */
+  autoSeedProjects: boolean;
+  /**
    * Cold-start readiness budget (ms) the bridge's auto-spawn allows before
    * giving up its health poll and reporting "readiness timeout". The spawned
    * server keeps booting regardless — the timeout only controls how long the
@@ -1005,38 +1088,6 @@ export interface DashboardConfig {
    * budget > poll invariant. See change: add-configurable-readiness-timeout.
    */
   readinessTimeoutMs: number;
-  /**
-   * Coalescing window (ms) the bridge applies to subagent `Agent` ticks on the
-   * `tool_execution_update` carrier. `0` disables the throttle entirely and is
-   * the byte-identical rollback path. Only Agent updates carrying a
-   * `details.agentId` are affected; every other tool forwards 1:1.
-   * Non-numeric / negative values fall back to the default.
-   * See change: reduce-bridge-tick-bandwidth (D2/D3/D4).
-   */
-  subagentTickThrottleMs: number;
-  /**
-   * Effective cap on concurrently in-flight `Agent` children in one session.
-   * `0` disables admission entirely and is the exact-no-op rollback path.
-   * Absent resolves to `DEFAULT_MAX_CONCURRENT_SUBAGENTS` (active by default).
-   * A negative / non-integer / non-numeric value is malformed and resolves to
-   * the fail-open (uncapped) path — NOT to the disable path: a malformed gate
-   * must never refuse a call.
-   * See change: bound-subagent-fanout-under-host-pressure (D1/D6).
-   */
-  maxConcurrentSubagents: number;
-  /**
-   * Optional resource-saturation thresholds. Any metric at/above its threshold
-   * narrows the effective cap to 1 (never 0). Absent metric = "no signal".
-   * See change: bound-subagent-fanout-under-host-pressure (D5).
-   */
-  subagentSaturation?: SubagentSaturationThresholds;
-  /**
-   * One-shot marker: the boot migration has already rewritten a materialized
-   * `0` to the current default. Declared here so the settings round-trip
-   * PRESERVES it — a stripped marker re-runs the migration and silently undoes
-   * a deliberate `0`. See change: heal-orphaned-tool-cards-on-session-end (D5).
-   */
-  subagentTickThrottleMigrated?: boolean;
   /**
    * Max items per `POST /api/git/worktree/remove-batch` request. Each item is
    * a synchronous, blocking removal on the event loop (D7), so the item count
@@ -1118,6 +1169,18 @@ export interface DashboardConfig {
    * See change: add-default-thinking-level.
    */
   defaultThinkingLevel: string;
+  /**
+   * Optional user override of the auto-naming model refs (tried in order).
+   * Absent by default: the alias provider's `naming` defaults apply. Never
+   * seeded. See change: extract-roles-from-core (D7).
+   */
+  namingModelRefs?: string[];
+  /**
+   * Optional user override of the question-brief model ref. Absent by default:
+   * the alias provider's `brief` defaults apply. Never seeded.
+   * See change: extract-roles-from-core (D7).
+   */
+  briefModelRef?: string;
   memoryLimits: MemoryLimitsConfig;
   /**
    * V8 heap sizing for SPAWNED PI SESSIONS. Applies to the next spawn (a
@@ -1184,13 +1247,23 @@ export interface DashboardConfig {
    */
   hostGate: HostGateConfig;
   /**
-   * Access-grant prompting settings. Default `{ promptEnabled: false }`.
+   * Security knobs. `trustedTypes` is the RAW `security.trustedTypes` value
+   * (`"off" | "report" | "enforce"` when valid); it is deliberately not
+   * validated here — `resolveTrustedTypesMode` (trusted-types-mode.ts) owns
+   * validation and warns once at server start. Never seeded by `ensureConfig()`.
+   * See change: enforce-trusted-types-default.
+   */
+  security?: { trustedTypes?: unknown };
+  /**
+   * Access-grant prompting settings. Default `{ promptEnabled: true }`.
    * See change: add-access-grant-dialog.
    */
   accessGrants: AccessGrantsConfig;
   /** Dashboard trust → pi project_trust mirror. See change: mirror-dashboard-trust-to-pi. */
   piTrustMirror: PiTrustMirrorConfig;
   agentPathGate: AgentPathGateConfig;
+  /** Sudo credential prompt (default on). See change: add-sudo-credential-prompt. */
+  sudoCredentialPrompt: SudoCredentialPromptConfig;
   /** Per-process bridge activation (see `BridgeActivationConfig`). */
   bridge: BridgeActivationConfig;
   /** Networks trusted for full access without authentication (CIDR, wildcard, exact IP) */
@@ -1201,14 +1274,31 @@ export interface DashboardConfig {
    */
   network?: NetworkConfig;
   /**
-   * Strict local proof. When true, bare loopback admits only `observe`-tier REST
-   * routes; control/operate routes and WebSockets need the local-proof cookie
-   * (`pi-dashboard open` / Electron), the local token, or an authenticated
-   * principal. Default false (unchanged). Only header-injecting tunnels (zrok)
-   * are safe without it; marker-less relays (`ssh -R`, `socat`) are not.
-   * See change: harden-trust-and-credential-boundaries (D2).
+   * Strict local proof. When true (the DEFAULT), bare loopback admits only
+   * `observe`-tier REST routes; control/operate routes and WebSockets need the
+   * local-proof cookie (`pi-dashboard open` / Electron), the local token, or an
+   * authenticated principal. Only an explicit boolean `false` opts out; a
+   * missing or non-boolean value is `true`. Opting out re-exposes the control
+   * plane to any container that relays to the host loopback.
+   * See change: harden-trust-and-credential-boundaries (D2),
+   * close-container-loopback-impersonation (D1).
    */
   requireLocalProof: boolean;
+  /**
+   * Live-preview exposure override. `"exposed"` forces the preview policy to treat the
+   * dashboard as reachable from elsewhere — for a same-host relay that adds no
+   * forwarding header (`ssh -L`, socat), which is otherwise undetectable. Absent / any
+   * other value → automatic detection. See change: improve-canvas-html-and-url-ux (D5).
+   */
+  liveServer?: {
+    previewExposure?: "exposed";
+    /**
+     * Preview-origin tiers (validated + normalised; invalid tiers already dropped, `issues` come from
+     * `parsePreviewOrigins` on the raw file). Kept independently of `previewExposure`.
+     * See change: serve-live-previews-on-capability-origin (D12).
+     */
+    previewOrigins?: PreviewOriginsConfig;
+  };
   /** Merged trustedNetworks + auth.bypassHosts (deduplicated). Computed at load time. */
   resolvedTrustedNetworks: string[];
   /** CORS allowed origins for cross-origin client hosting */
@@ -1308,6 +1398,14 @@ export interface DashboardConfig {
    */
   windowsGitSource: WindowsGitSourceSetting;
   /**
+   * Windows-only: which `bash.exe` pi resolves while the git source is bundled.
+   *   "bundled" — bundled `usr/bin` ahead of System32 → bundled bash (default).
+   *   "host"    — bundled `usr/bin` last → first host `bash.exe` (e.g. WSL);
+   *               falls back to the bundled bash when the host has none.
+   * No-op on macOS/Linux and for host git source. See change: fix-windows-bundled-bash-exe.
+   */
+  windowsBashSource: WindowsBashSourceSetting;
+  /**
    * Per-plugin config namespaces. Reserved top-level key.
    * Each plugin's config lives at plugins.<id>.*
    * Plugin-shaped legacy top-level keys (e.g. openspec.*) stay at top-level
@@ -1340,6 +1438,13 @@ export interface DashboardConfig {
 export interface CorsConfig {
   /** Additional origins allowed for cross-origin requests */
   allowedOrigins: string[];
+  /**
+   * Opt-in: let ANY `*.share.zrok.io` / `*.shares.zrok.io` origin READ
+   * responses (CORS). Default `false`; only the boolean `true` enables it.
+   * The live zrok tunnel is always allowed regardless. Admission never
+   * consults it. See change: harden-cors-and-csp-reporting (B19).
+   */
+  allowZrokWildcard: boolean;
 }
 
 /** How a gateway URL is allowed to be reached. At least one is mandatory. */
@@ -1574,15 +1679,6 @@ export function resolveDashboardPorts(
   return { port, piPort };
 }
 
-/**
- * Throttle ON by default: the un-throttled Agent tick stream is what starves a
- * fan-out parent. Existing installs carry a materialized `0` from
- * `ensureConfig`, rewritten once by the server-boot migration.
- * See change: reduce-bridge-tick-bandwidth (D4),
- * heal-orphaned-tool-cards-on-session-end (D5).
- */
-export const DEFAULT_SUBAGENT_TICK_THROTTLE_MS = 500;
-
 /** Inert default: no trusted resolver plugins beyond the bundled one, no policy. */
 export const DEFAULT_IDENTITY: IdentityConfig = {
   trustedResolverPlugins: [],
@@ -1637,56 +1733,6 @@ export function parseIdentityConfig(raw: any): IdentityConfig {
   };
 }
 
-/**
- * Default cap on concurrently in-flight `Agent` children per session.
- *
- * Fixed by Decision 1's measurement table in the change's `design.md`: it must
- * sit below every observed fatal fan-out width (3, 4, 7) so the default admits
- * no census batch unchanged, and the spec asserts the property "defined, at
- * least 2, below 3" rather than a literal so the constant survives that
- * measurement. The value is therefore 2.
- * See change: bound-subagent-fanout-under-host-pressure (D1/D6).
- */
-export const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 2;
-
-/**
- * Resolve `maxConcurrentSubagents` from a raw config value.
- *
- * Absent → the active default. An explicit non-negative integer (including the
- * `0` disable value) is honoured. Anything else is MALFORMED and resolves to
- * the fail-open (uncapped) path — never to the disable path and never to a
- * refusal, because a broken gate refusing every `Agent` call is strictly worse
- * than the crash this capability mitigates.
- * See change: bound-subagent-fanout-under-host-pressure (D6).
- */
-export function resolveMaxConcurrentSubagents(raw: unknown): number {
-  if (raw === undefined) return DEFAULT_MAX_CONCURRENT_SUBAGENTS;
-  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) return raw;
-  return Number.POSITIVE_INFINITY;
-}
-
-/**
- * Parse the optional saturation thresholds. A threshold that is not a positive
- * finite number is dropped (absent = "no signal from that metric", not zero);
- * an object with no usable threshold at all collapses to `undefined`.
- * See change: bound-subagent-fanout-under-host-pressure (D5).
- */
-export function parseSubagentSaturation(raw: any): SubagentSaturationThresholds | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const positive = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
-  const thresholds: SubagentSaturationThresholds = {
-    eventLoopDelayMs: positive(raw.eventLoopDelayMs),
-    cpuPercent: positive(raw.cpuPercent),
-    loadAvg1m: positive(raw.loadAvg1m),
-  };
-  return thresholds.eventLoopDelayMs === undefined &&
-    thresholds.cpuPercent === undefined &&
-    thresholds.loadAvg1m === undefined
-    ? undefined
-    : thresholds;
-}
-
 const DEFAULTS: DashboardConfig = {
   plugins: {},
   terminals: { ...DEFAULT_TERMINALS_CONFIG },
@@ -1701,12 +1747,11 @@ const DEFAULTS: DashboardConfig = {
   autoStart: true,
   autoShutdown: false,
   shutdownIdleSeconds: 300,
+  autoSeedProjects: true,
   // Historical hardcoded value of the bridge cold-start health window — the
   // shared health-poll constant, referenced rather than respelled so the two
   // cannot drift. See change: add-configurable-readiness-timeout.
   readinessTimeoutMs: HEALTH_CHECK_TIMEOUT_MS,
-  subagentTickThrottleMs: DEFAULT_SUBAGENT_TICK_THROTTLE_MS,
-  maxConcurrentSubagents: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
   removeBatchCap: DEFAULT_REMOVE_BATCH_CAP,
   spawnStrategy: "headless",
   tunnel: {
@@ -1720,9 +1765,10 @@ const DEFAULTS: DashboardConfig = {
     },
   },
   devBuildOnReload: false,
-  accessGrants: { promptEnabled: false },
+  accessGrants: { promptEnabled: true },
   piTrustMirror: { ...DEFAULT_PI_TRUST_MIRROR, sources: { ...DEFAULT_PI_TRUST_MIRROR.sources } },
   agentPathGate: { ...DEFAULT_AGENT_PATH_GATE },
+  sudoCredentialPrompt: { ...DEFAULT_SUDO_CREDENTIAL_PROMPT },
   bridge: { ...DEFAULT_BRIDGE_ACTIVATION },
   defaultModel: "",
   defaultThinkingLevel: "",
@@ -1741,9 +1787,9 @@ const DEFAULTS: DashboardConfig = {
   allowedHosts: [],
   hostGate: { mode: "enforce" },
   trustedNetworks: [],
-  requireLocalProof: false,
+  requireLocalProof: true,
   resolvedTrustedNetworks: [],
-  cors: { allowedOrigins: [] },
+  cors: { allowedOrigins: [], allowZrokWildcard: false },
   pairing: { publicBaseUrls: [], acceptLanRequests: false },
   electronMode: false,
   knownServers: [],
@@ -1758,6 +1804,7 @@ const DEFAULTS: DashboardConfig = {
   spawnRegisterTimeoutMs: 30000,
   gitWorktreeEnabled: true,
   windowsGitSource: "auto",
+  windowsBashSource: "bundled",
   identity: { ...DEFAULT_IDENTITY },
 };
 
@@ -1789,6 +1836,25 @@ function parseGroupTiers(raw: unknown): Record<string, Tier> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** Normalize `auth.trustedPlugins`: object entries with a non-empty string id; a malformed pin is dropped (never widened). */
+export function parseTrustedPlugins(raw: unknown): TrustedPluginEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: TrustedPluginEntry[] = [];
+  for (const e of raw) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+    const { id, clientSha256, server } = e as { id?: unknown; clientSha256?: unknown; server?: unknown };
+    if (typeof id !== "string" || id === "" || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      ...(typeof clientSha256 === "string" && /^[0-9a-f]{64}$/.test(clientSha256) ? { clientSha256 } : {}),
+      ...(server === true ? { server: true as const } : {}),
+    });
+  }
+  return out;
+}
+
 function parseAuthConfig(raw: any): AuthConfig | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const providers = raw.providers;
@@ -1798,7 +1864,9 @@ function parseAuthConfig(raw: any): AuthConfig | undefined {
   const hasUrls = Array.isArray(raw.bypassUrls) && raw.bypassUrls.length > 0;
   const hasPasskeys = raw.passkeys?.enabled === true;
   const hasCapabilityPlugins = Array.isArray(raw.capabilityRoutePlugins) && raw.capabilityRoutePlugins.length > 0;
-  if (!hasProviders && !hasHosts && !hasUrls && !hasPasskeys && !hasCapabilityPlugins) return undefined;
+  const trustedPlugins = parseTrustedPlugins(raw.trustedPlugins);
+  const hasTrustedPlugins = trustedPlugins.length > 0;
+  if (!hasProviders && !hasHosts && !hasUrls && !hasPasskeys && !hasCapabilityPlugins && !hasTrustedPlugins) return undefined;
 
   // Validate each provider has at least clientId and clientSecret.
   // validProviders may end up empty when providers is {} or all entries
@@ -1822,7 +1890,7 @@ function parseAuthConfig(raw: any): AuthConfig | undefined {
   // If providers was declared but all entries are malformed AND there is no
   // bypass content, fall back to undefined — same "nothing auth-relevant"
   // rule as the top-level gate.
-  if (Object.keys(validProviders).length === 0 && !hasHosts && !hasUrls && !hasPasskeys && !hasCapabilityPlugins) {
+  if (Object.keys(validProviders).length === 0 && !hasHosts && !hasUrls && !hasPasskeys && !hasCapabilityPlugins && !hasTrustedPlugins) {
     return undefined;
   }
 
@@ -1837,6 +1905,7 @@ function parseAuthConfig(raw: any): AuthConfig | undefined {
     capabilityRoutePlugins: Array.isArray(raw.capabilityRoutePlugins)
       ? raw.capabilityRoutePlugins.filter((u: unknown) => typeof u === "string")
       : [],
+    ...(hasTrustedPlugins ? { trustedPlugins } : {}),
     ...(typeof raw.redirectBaseUrl === "string" && raw.redirectBaseUrl.trim()
       ? { redirectBaseUrl: raw.redirectBaseUrl.trim() }
       : {}),
@@ -2308,32 +2377,163 @@ export function parseModelProxyConfig(raw: any): ModelProxyConfig {
   };
 }
 
-function parseKnownServers(raw: any): KnownServer[] {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  const out: KnownServer[] = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== "object" || typeof entry.host !== "string" || typeof entry.port !== "number") continue;
-    const fingerprint =
-      typeof entry.fingerprint === "string" && /^sha256:.+/.test(entry.fingerprint) ? entry.fingerprint : undefined;
-    if (fingerprint) {
-      // Duplicate (fingerprint, port): first entry wins (stabilize-mdns-server-identity D6).
-      const key = `${fingerprint}|${entry.port}`;
-      if (seen.has(key)) {
-        console.warn(`[known-servers] dropped duplicate identity entry ${entry.host}:${entry.port} (fingerprint already held)`);
-        continue;
-      }
-      seen.add(key);
+/** One valid route, or null: an object with a host, a port 1..65535 and scheme http|https. */
+function parseRoute(input: unknown): Route | null {
+  const raw = input as Partial<Record<keyof Route, unknown>> | null;
+  if (!raw || typeof raw !== "object" || typeof raw.host !== "string" || raw.host.length === 0) return null;
+  if (!isValidPort(raw.port) || !ROUTE_SCHEMES.includes(raw.scheme as RouteScheme)) return null;
+  const source = ROUTE_SOURCES.includes(raw.source as RouteSource) ? (raw.source as RouteSource) : "saved";
+  return { host: raw.host, port: raw.port, scheme: raw.scheme as RouteScheme, source };
+}
+
+/** The valid routes of `input`, de-duplicated (same scheme, normalised host, port), in order. */
+function parseRoutes(input: unknown): Route[] {
+  return unionRoutes([], (Array.isArray(input) ? input : []).map(parseRoute).filter((r): r is Route => r !== null));
+}
+
+/** Append `extra` routes not already held (same scheme, normalised host, port). */
+function unionRoutes(into: Route[], extra: readonly Route[]): Route[] {
+  const keys = new Set(into.map(routeKey));
+  for (const r of extra) {
+    const key = routeKey(r);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    into.push(r);
+  }
+  return into;
+}
+
+function withMirror(entry: KnownServer): KnownServer {
+  const primary = primaryRoute(entry.routes);
+  if (primary) {
+    entry.host = primary.host;
+    entry.port = primary.port;
+  }
+  return entry;
+}
+
+const httpPorts = (e: KnownServer): Set<number> => new Set(e.routes.filter((r) => r.scheme === "http").map((r) => r.port));
+
+/** Same fingerprint and an `http` route port in common: one instance, so one entry. */
+function sameInstance(keep: KnownServer, other: KnownServer): boolean {
+  if (!keep.fingerprint || other.fingerprint !== keep.fingerprint) return false;
+  const ports = httpPorts(keep);
+  return [...httpPorts(other)].some((p) => ports.has(p));
+}
+
+/** Fold `other` into `keep`: keep's routes first, then the ones it lacks; keep's label, else other's. */
+function foldInto(keep: KnownServer, other: KnownServer): void {
+  console.warn(`[known-servers] merged duplicate identity entry ${other.host}:${other.port} into ${keep.host}:${keep.port} (fingerprint already held)`);
+  unionRoutes(keep.routes, other.routes);
+  if (!keep.label && other.label) keep.label = other.label;
+  withMirror(keep);
+}
+
+/** At most one entry per (fingerprint, `http` route port): the later of two such entries folds into the first, until none is left. */
+function collapseKnownServers(list: KnownServer[]): KnownServer[] {
+  const out = [...list];
+  for (let again = true; again; ) {
+    again = false;
+    for (let i = 0; i < out.length && !again; i++) {
+      const j = out.findIndex((other, at) => at > i && sameInstance(out[i], other));
+      if (j === -1) continue;
+      foldInto(out[i], out[j]);
+      out.splice(j, 1);
+      again = true;
     }
-    out.push({
-      host: entry.host,
-      port: entry.port,
-      ...(typeof entry.label === "string" ? { label: entry.label } : {}),
-      addedAt: typeof entry.addedAt === "string" ? entry.addedAt : new Date().toISOString(),
-      ...(fingerprint ? { fingerprint } : {}),
-    });
   }
   return out;
+}
+
+/** One entry in either shape, or null when it has neither a valid route nor a valid `host`/`port` mirror. */
+function parseKnownServer(entry: any): KnownServer | null {
+  if (!entry || typeof entry !== "object") return null;
+  const routes = parseRoutes(entry.routes);
+  if (routes.length === 0) {
+    if (typeof entry.host !== "string" || entry.host.length === 0 || !isValidPort(entry.port)) return null;
+    routes.push({ host: entry.host, port: entry.port, scheme: defaultSchemeForPort(entry.port), source: "saved" });
+  }
+  const fingerprint =
+    typeof entry.fingerprint === "string" && /^sha256:.+/.test(entry.fingerprint) ? entry.fingerprint : undefined;
+  return withMirror({
+    host: routes[0].host,
+    port: routes[0].port,
+    ...(typeof entry.label === "string" ? { label: entry.label } : {}),
+    addedAt: typeof entry.addedAt === "string" ? entry.addedAt : new Date().toISOString(),
+    ...(fingerprint ? { fingerprint } : {}),
+    routes,
+  });
+}
+
+/**
+ * Read `knownServers` in either shape. A legacy entry is one route (https on
+ * 443, else http, source `saved`). Invalid routes are dropped; none left → the
+ * `host`/`port` mirror as one legacy route; valid routes win over a disagreeing
+ * mirror; an entry with neither is skipped. Never rewrites anything.
+ * See change: group-servers-by-identity (D1, D5, D11).
+ */
+export function parseKnownServers(raw: unknown): KnownServer[] {
+  if (!Array.isArray(raw)) return [];
+  return collapseKnownServers(raw.map(parseKnownServer).filter((e): e is KnownServer => e !== null));
+}
+
+/**
+ * The write side: always `routes` plus the `host`/`port` mirror of the primary
+ * route (the previous build drops an entry without them). Stored route fields
+ * are host, port, scheme, source only — kind is derived, never persisted. An
+ * entry built the old way (no routes) is written from its `host`/`port`.
+ */
+export function toStoredKnownServer(entry: Omit<KnownServer, "routes"> & { routes?: readonly Route[] }): KnownServer {
+  const routes = parseRoutes(entry.routes);
+  if (routes.length === 0) routes.push({ host: entry.host, port: entry.port, scheme: defaultSchemeForPort(entry.port), source: "saved" });
+  const primary = primaryRoute(routes) ?? routes[0];
+  return {
+    host: primary.host,
+    port: primary.port,
+    ...(entry.label !== undefined ? { label: entry.label } : {}),
+    addedAt: entry.addedAt,
+    ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}),
+    routes,
+  };
+}
+
+export function toStoredKnownServers(list: ReadonlyArray<Omit<KnownServer, "routes"> & { routes?: readonly Route[] }>): KnownServer[] {
+  return list.map(toStoredKnownServer);
+}
+
+/**
+ * Does this raw `knownServers` value still hold an entry in the previous shape
+ * (no `routes`)? The first write rewrites it in routes shape; the server logs
+ * one line for that migration. An empty or absent list is nothing to migrate.
+ */
+export function rawKnownServersNeedMigration(raw: unknown): boolean {
+  if (!Array.isArray(raw) || raw.length === 0) return false;
+  return raw.some((e) => !(e && typeof e === "object" && Array.isArray((e as { routes?: unknown }).routes) && (e as { routes: unknown[] }).routes.length > 0));
+}
+
+/** {@link rawKnownServersNeedMigration} for the file on disk; unreadable or absent → false. Call it BEFORE the write. */
+export function knownServersNeedMigration(): boolean {
+  try {
+    const file = path.join(os.homedir(), ".pi", "dashboard", "config.json");
+    return rawKnownServersNeedMigration(JSON.parse(fs.readFileSync(file, "utf-8"))?.knownServers);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `liveServer` block: `previewExposure` (only `"exposed"` is kept) and
+ * `previewOrigins`, kept independently of each other. A non-object block → defaults.
+ * Never throws; per-tier problems are reported by `parsePreviewOrigins`.
+ * See change: serve-live-previews-on-capability-origin (D12).
+ */
+function parseLiveServerConfig(raw: unknown): { liveServer?: NonNullable<DashboardConfig["liveServer"]> } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  const r = raw as { previewExposure?: unknown; previewOrigins?: unknown };
+  const liveServer: NonNullable<DashboardConfig["liveServer"]> = {};
+  if (r.previewExposure === "exposed") liveServer.previewExposure = "exposed";
+  if (r.previewOrigins !== undefined) liveServer.previewOrigins = parsePreviewOrigins(r.previewOrigins).value;
+  return Object.keys(liveServer).length > 0 ? { liveServer } : {};
 }
 
 function parseTrustedNetworks(raw: any): string[] {
@@ -2521,7 +2721,6 @@ export function loadConfig(): DashboardConfig {
     const rawStrategy = parsed.spawnStrategy;
     const spawnStrategy: SpawnStrategy =
       VALID_SPAWN_STRATEGIES.includes(rawStrategy) ? rawStrategy : defaults.spawnStrategy;
-    const subagentSaturation = parseSubagentSaturation(parsed.subagentSaturation);
 
     const result: DashboardConfig = {
       port: parsed.port ?? defaults.port,
@@ -2530,6 +2729,8 @@ export function loadConfig(): DashboardConfig {
       autoStart: parsed.autoStart ?? defaults.autoStart,
       autoShutdown: parsed.autoShutdown ?? defaults.autoShutdown,
       shutdownIdleSeconds: parsed.shutdownIdleSeconds ?? defaults.shutdownIdleSeconds,
+      autoSeedProjects:
+        typeof parsed.autoSeedProjects === "boolean" ? parsed.autoSeedProjects : defaults.autoSeedProjects,
       readinessTimeoutMs:
         typeof parsed.readinessTimeoutMs === "number" &&
         Number.isFinite(parsed.readinessTimeoutMs) &&
@@ -2539,15 +2740,6 @@ export function loadConfig(): DashboardConfig {
               Math.max(READINESS_TIMEOUT_MIN_MS, parsed.readinessTimeoutMs),
             )
           : defaults.readinessTimeoutMs,
-      subagentTickThrottleMs:
-        typeof parsed.subagentTickThrottleMs === "number" &&
-        Number.isFinite(parsed.subagentTickThrottleMs) &&
-        parsed.subagentTickThrottleMs >= 0
-          ? parsed.subagentTickThrottleMs
-          : defaults.subagentTickThrottleMs,
-      maxConcurrentSubagents: resolveMaxConcurrentSubagents(parsed.maxConcurrentSubagents),
-      ...(subagentSaturation ? { subagentSaturation } : {}),
-      ...(parsed.subagentTickThrottleMigrated === true ? { subagentTickThrottleMigrated: true } : {}),
       removeBatchCap: clampRemoveBatchCap(parsed.removeBatchCap),
       spawnStrategy,
       tunnel: normalizeTunnelConfig(parsed.tunnel, defaults.tunnel),
@@ -2555,6 +2747,10 @@ export function loadConfig(): DashboardConfig {
       defaultModel: typeof parsed.defaultModel === "string" ? parsed.defaultModel : defaults.defaultModel,
       defaultThinkingLevel:
         typeof parsed.defaultThinkingLevel === "string" ? parsed.defaultThinkingLevel : defaults.defaultThinkingLevel,
+      ...(Array.isArray(parsed.namingModelRefs) && parsed.namingModelRefs.every((r: unknown) => typeof r === "string")
+        ? { namingModelRefs: parsed.namingModelRefs as string[] }
+        : {}),
+      ...(typeof parsed.briefModelRef === "string" ? { briefModelRef: parsed.briefModelRef } : {}),
       auth: parseAuthConfig(parsed.auth),
       identity: parseIdentityConfig(parsed.identity),
       memoryLimits: parseMemoryLimits(parsed.memoryLimits),
@@ -2575,14 +2771,19 @@ export function loadConfig(): DashboardConfig {
         ? parsed.allowedHosts.filter((h: unknown): h is string => typeof h === "string")
         : defaults.allowedHosts,
       hostGate: { mode: parseHostGateMode(parsed.hostGate?.mode) },
+      ...(parsed.security?.trustedTypes !== undefined
+        ? { security: { trustedTypes: parsed.security.trustedTypes } }
+        : {}),
       trustedNetworks: parseTrustedNetworks(parsed.trustedNetworks),
       ...(parseNetworkConfig(parsed.network) ? { network: parseNetworkConfig(parsed.network) } : {}),
-      requireLocalProof: parsed.requireLocalProof === true,
+      requireLocalProof: typeof parsed.requireLocalProof === "boolean" ? parsed.requireLocalProof : true,
+      ...parseLiveServerConfig(parsed.liveServer),
       resolvedTrustedNetworks: [],
       cors: {
         allowedOrigins: Array.isArray(parsed.cors?.allowedOrigins)
           ? parsed.cors.allowedOrigins.filter((o: unknown) => typeof o === "string")
           : defaults.cors.allowedOrigins,
+        allowZrokWildcard: parsed.cors?.allowZrokWildcard === true,
       },
       pairing: {
         publicBaseUrls: Array.isArray(parsed.pairing?.publicBaseUrls)
@@ -2610,6 +2811,7 @@ export function loadConfig(): DashboardConfig {
       },
       piTrustMirror: parsePiTrustMirror(parsed.piTrustMirror),
       agentPathGate: parseAgentPathGate(parsed.agentPathGate),
+      sudoCredentialPrompt: parseSudoCredentialPrompt(parsed.sudoCredentialPrompt),
       bridge: parseBridgeActivation(parsed.bridge),
       knownServers: parseKnownServers(parsed.knownServers),
       reattachPlacement: parseReattachPlacement(parsed.reattachPlacement),
@@ -2633,6 +2835,10 @@ export function loadConfig(): DashboardConfig {
         parsed.windowsGitSource === "auto"
           ? parsed.windowsGitSource
           : defaults.windowsGitSource,
+      windowsBashSource:
+        parsed.windowsBashSource === "host" || parsed.windowsBashSource === "bundled"
+          ? parsed.windowsBashSource
+          : defaults.windowsBashSource,
       modelProxy: parseModelProxyConfig(parsed.modelProxy),
       tls: parseTlsConfig(parsed.tls),
       terminals: parseTerminalsConfig(parsed.terminals),
@@ -2675,11 +2881,6 @@ export function ensureConfig(): void {
     autoShutdown: DEFAULTS.autoShutdown,
     shutdownIdleSeconds: DEFAULTS.shutdownIdleSeconds,
     readinessTimeoutMs: DEFAULTS.readinessTimeoutMs,
-    subagentTickThrottleMs: DEFAULTS.subagentTickThrottleMs,
-    // Seeded unconditionally: a fresh install is already AT the new default, so
-    // a later deliberate `0` must not be re-migrated on the next boot.
-    // See change: heal-orphaned-tool-cards-on-session-end (D5).
-    subagentTickThrottleMigrated: true,
     removeBatchCap: DEFAULTS.removeBatchCap,
     spawnStrategy: DEFAULTS.spawnStrategy,
     tunnel: DEFAULTS.tunnel,

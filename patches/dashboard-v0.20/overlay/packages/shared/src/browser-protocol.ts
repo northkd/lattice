@@ -7,10 +7,12 @@ import type {
   PluginEventBroadcast,
   PluginIntentsMessage,
 } from "./dashboard-plugin/intent-types.js";
+import type { PluginStatus } from "./dashboard-plugin/plugin-status.js";
 import type { DisplayPrefs, PartialDisplayPrefs } from "./display-prefs.js";
-import type { AutoNameOutcome, NotifyLevel } from "./protocol.js";
+import type { PackageProvidersChangedMessage } from "./package-providers.js";
+import type { AutoNameOutcome, BtwCommandFields, BtwDeltaMessage, BtwStateMessage, ContextBreakdownMessage, NotifyLevel } from "./protocol.js";
 import type { QuestionsUpdateMessage } from "./question-types.js";
-import type { ThinkingLevel } from "./role-schema.js";
+import type { ThinkingLevel } from "./model-ref.js";
 import type { GroupByMode, LaneId } from "./session-group-by.js";
 import type { ScienceViewFrameMessage, ScienceViewInputMessage, ScienceViewStatusMessage, ScienceViewSubscribeMessage, ScienceViewUnsubscribeMessage } from "./science-viewer.js";
 import type { TerminalSession } from "./terminal-types.js";
@@ -21,7 +23,6 @@ import type {
   DecoratorDescriptor,
   ExtensionUiModule,
   FileEntry,
-  FlowInfo,
   FollowUpEntryView,
   GoalRecord,
   ImageContent,
@@ -29,6 +30,7 @@ import type {
   OpenSpecData,
   OpenSpecGroup,
   PiSessionInfo,
+  SteerEntryView,
   ViewTarget,
 } from "./types.js";
 
@@ -269,6 +271,20 @@ export interface SessionHistoryWindowMessage {
 }
 
 /**
+ * Gap events one plugin carries across a windowed replay, sent after
+ * `history_window` and before the first `event_replay` on the same delivery
+ * path and class. The client applies them ONLY through the named plugin's
+ * reducer slice and finalizer: no chat rows, no `maxSeq`, no gap bookkeeping.
+ * See change: move-subagents-to-plugin (D2).
+ */
+export interface PluginEventCarryMessage {
+  type: "plugin_event_carry";
+  sessionId: string;
+  pluginId: string;
+  events: Array<{ seq: number; event: DashboardEvent }>;
+}
+
+/**
  * Client request for an explicit seq RANGE inside the gap described by
  * `history_window`. A range — not a `beforeSeq` cursor — because the gap is
  * bounded on both sides and the client knows both bounds.
@@ -296,6 +312,16 @@ export interface HistoryBackfillResultMessage {
   servedTo: number;
   /** Still-servable events in the gap; 0 = nothing more. Client stop rule. */
   remainingGapCount: number;
+  /**
+   * Top-level tool calls whose `tool_execution_start` is in `events` and that
+   * are still open, evaluated at serve time (same synchronous step as the
+   * send, so a later-stored end always follows this result on the wire).
+   * Open = no stored end, non-synthetic `agent_start`, `agent_end` or
+   * assistant `message_start` after the start. Optional and additive: absent
+   * means none; absent on refusals and on relocated (`movedTo`) sessions.
+   * See change: fix-backfill-elides-live-tools (D1).
+   */
+  openToolCallIds?: string[];
   error?: "not_subscribed" | "in_flight" | "out_of_range" | "stale_generation";
 }
 
@@ -303,12 +329,6 @@ export interface BrowserCommandsListMessage {
   type: "commands_list";
   sessionId: string;
   commands: CommandInfo[];
-}
-
-export interface BrowserFlowsListMessage {
-  type: "flows_list";
-  sessionId: string;
-  flows: FlowInfo[];
 }
 
 export interface BrowserExtensionUiRequestMessage {
@@ -415,22 +435,6 @@ export interface ModelsRefreshedMessage {
   type: "models_refreshed";
 }
 
-export interface BrowserRolesListMessage {
-  type: "roles_list";
-  sessionId: string;
-  roles: Record<string, string>;
-  presets: Array<{ name: string; roles: Record<string, string> }>;
-  activePreset: string | null;
-  /**
-   * Built-in (seeded default) role names, equal to `DEFAULT_ROLE_NAMES`.
-   * Forwarded verbatim from the bridge's `roles_list`. The Roles panel reads
-   * it to split roles into Built-in vs Custom and to show "＋ Add custom role".
-   * Additive/optional; older clients ignore it.
-   * See change: fix-builtin-role-names-relay.
-   */
-  builtinRoleNames?: string[];
-}
-
 export interface SessionsListBrowserMessage {
   type: "sessions_list";
   sessionId: string;
@@ -482,6 +486,8 @@ export interface SpawnResultBrowserMessage {
   code?: string;
   /** Interpolation vars for `err.<domain>.<code>`. Additive. */
   vars?: Record<string, string | number>;
+  /** Set on a successful spawn when a model / role / thinking choice was dropped (incl. one ignored for an ACP agent). Absent when nothing was dropped. See change: add-spawn-model-choice. */
+  choiceWarning?: string;
 }
 
 /**
@@ -546,6 +552,14 @@ export interface SpawnRegisterTimeoutMessage {
   stderrTail?: string;
   /** The effective watchdog timeout in ms — so the UI can render e.g. "30s". See change: spawn-failure-diagnostics (fix W2). */
   timeoutMs?: number;
+  /**
+   * The watchdog dispatched its SIGTERM → SIGKILL reclaim to at least one pid
+   * (dispatched, not verified exited). Absent — never `false` — when nothing was
+   * signalled. See change: fix-session-bridge-registration (D3).
+   */
+  terminated?: boolean;
+  /** Pids the reclaim was dispatched to; present iff `terminated`. */
+  terminatedPids?: number[];
   /**
    * The browser `requestId` of the spawn that timed out, when known (looked up
    * from the server's `spawnToken → requestId` map). Lets the folder home
@@ -670,11 +684,24 @@ export interface SessionsSnapshotMessage {
    */
   endedTotals: Record<string, number>;
   /**
+   * PluginIds with a registered `plugin_action` handler at connect time (later changes arrive as
+   * `plugin_action_handlers`). The bus-client keeps no id list of its own.
+   * See change: externalize-flows-and-subagents (C4).
+   */
+  pluginActionHandlers?: string[];
+  /**
    * Folder group key → archived-session count, from the in-memory archive
    * index. Folders with count 0 are omitted. See change:
    * archive-sessions-lazy-load.
    */
   archivedCountByCwd: Record<string, number>;
+  /**
+   * Platform the server folds archive keys with (`pathKey(…, platform)`), so
+   * the client looks `archivedCountByCwd` up with the same key. Optional and
+   * additive: absent from an older server (client falls back to its inferred
+   * platform). See change: fix-archive-fold-key-and-filter-chips.
+   */
+  pathKeyPlatform?: "linux" | "darwin" | "win32";
 }
 
 export interface PinnedDirsUpdatedMessage {
@@ -774,6 +801,23 @@ export interface TerminalLimitReachedMessage {
   cwd: string;
   /** True when the refused request was an inline-terminal open. */
   inline: boolean;
+}
+
+/**
+ * A `create_terminal` / `open_inline_terminal` was refused for a reason other than a
+ * cap: the cwd was not admitted, admission could not be decided, or the inline session
+ * is unknown. Sent only to the requesting socket; no PTY was spawned.
+ * See change: harden-git-terminal-plugin-boundaries (D14).
+ */
+export interface TerminalErrorMessage {
+  type: "terminal_error";
+  code: "cwd_not_admitted" | "cwd_admission_unavailable" | "session_not_found";
+  /** The requested cwd, echoed (empty string when the request carried none). */
+  cwd: string;
+  /** True when the refused request was an inline-terminal open. */
+  inline: boolean;
+  /** Human-readable refusal text (non-empty). */
+  message: string;
 }
 
 /**
@@ -956,6 +1000,80 @@ export interface WorktreeInitFailedMessage {
   stderr: string;
 }
 
+/** One job in the server package queue. See change: rework-addons-browse-tab. */
+export interface PackageQueueJob {
+  id: string;
+  kind: "package" | "exclusive";
+  action?: "install" | "remove" | "update" | "move" | "reset";
+  source?: string;
+  label: string;
+  /** Jobs ahead of this one (the running job counts; 0 = running). */
+  position: number;
+}
+
+/** Action of a counted run job. See change: addons-queue-strip-and-result-banners. */
+export type RunJobAction = "install" | "update" | "remove" | "move" | "reset" | "pi-core";
+
+/** A failed counted job of a run. */
+export interface FailedJob {
+  id: string;
+  label: string;
+  source?: string;
+  action: RunJobAction;
+}
+
+/** Summary of one busy period of counted jobs (package jobs + pi-core updates). */
+export interface RunSummary {
+  id: string;
+  phase: "running" | "ended";
+  /** Set while `phase === "ended"`. */
+  endId: string | null;
+  /** Counted jobs enqueued, cancelled excluded. */
+  total: number;
+  /** succeeded + failed. */
+  finished: number;
+  succeeded: number;
+  succeededActions: RunJobAction[];
+  /** Newest 50. */
+  failed: FailedJob[];
+  failedCount: number;
+  /** Running counted job. */
+  current: { label: string; action: RunJobAction } | null;
+}
+
+/** Held reload offered at a run end with a success. */
+export interface ReloadOffer {
+  endId: string;
+  packages: boolean;
+  piCore: boolean;
+}
+
+/** Authoritative queue snapshot; sent on every enqueue, start, finish and cancel. */
+export interface PackageQueueStateMessage {
+  type: "package_queue_state";
+  running: PackageQueueJob | null;
+  queued: PackageQueueJob[];
+  run: RunSummary | null;
+  reloadOffer: ReloadOffer | null;
+}
+
+/** Sent once after an accepted reload offer was dispatched. */
+export interface PackageQueueDrainedMessage {
+  type: "package_queue_drained";
+  reloaded: number;
+  deferred: number;
+  failed: number;
+  /** Headless sessions respawned for a pi-core update. */
+  respawned: number;
+}
+
+/** A deferred session's reload landed or timed out. */
+export interface PackageReloadSettledMessage {
+  type: "package_reload_settled";
+  sessionId: string;
+  outcome: "reloaded" | "failed";
+}
+
 /** Sent when a package operation finishes (success or failure). */
 export interface PackageOperationCompleteMessage {
   type: "package_operation_complete";
@@ -967,8 +1085,10 @@ export interface PackageOperationCompleteMessage {
   scope: "global" | "local";
   success: boolean;
   error?: string;
-  /** Number of sessions reloaded (only on success). */
-  sessionsReloaded?: number;
+  /** Set when a queued package job was cancelled before it ran (`success` is false). */
+  cancelled?: boolean;
+  /** Machine-readable failure code (e.g. `already_at_destination`). */
+  code?: string;
   /** Set on a composite move OR reset op when install succeeded but remove
    * failed. Move: the package now exists in BOTH scopes. Reset: the published
    * spec installed but the local/git entry is still registered. Either way the
@@ -1048,6 +1168,18 @@ export interface PluginActionErrorMessage {
 }
 
 /**
+ * Server → browser: the pluginIds that currently have a registered
+ * `plugin_action` handler, broadcast when the set changes after connect (the
+ * connect-time set rides `sessions_snapshot.pluginActionHandlers`), so a client
+ * (the bus-client) keeps no list of plugin ids of its own.
+ * See change: externalize-flows-and-subagents (C4).
+ */
+export interface PluginActionHandlersMessage {
+  type: "plugin_action_handlers";
+  pluginIds: string[];
+}
+
+/**
  * Server → browser: a `retry_session` could not be delivered (unknown or
  * disconnected session, or a bridge lacking the handler). Structured
  * negative-ack, mirroring `plugin_action_error` — never a silent drop. The
@@ -1108,6 +1240,15 @@ export interface PluginConfigUpdateMessage {
    * Never contains other plugins' configs.
    */
   config: unknown;
+}
+
+/**
+ * Server → browser: the plugin status set changed (discovery refresh, local-scope
+ * detection). Carries the full list. See change: decouple-plugins-from-core (task 5.8).
+ */
+export interface PluginsChangedMessage {
+  type: "plugins_changed";
+  plugins: PluginStatus[];
 }
 
 /**
@@ -1195,15 +1336,105 @@ export interface AutoNameOutcomeBrowserMessage {
   at: number;
 }
 
+/**
+ * Sudo credential prompt (server ↔ browser). See change: add-sudo-credential-prompt.
+ * The password rides only `SudoCredentialResponseBrowserMessage` (browser → server).
+ */
+export interface SudoCredentialRequestBrowserMessage {
+  type: "sudo_credential_request";
+  sessionId: string;
+  callId: string;
+  commands: string[];
+  prompt: string;
+  promptTruncated?: number;
+}
+
+export interface SudoCredentialDismissBrowserMessage {
+  type: "sudo_credential_dismiss";
+  sessionId: string;
+  callId: string;
+}
+
+export interface SudoCredentialCacheBrowserMessage {
+  type: "sudo_credential_cache";
+  sessionId: string;
+  expiresAt: number | null;
+}
+
+export interface SudoCredentialResponseBrowserMessage {
+  type: "sudo_credential_response";
+  sessionId: string;
+  callId: string;
+  password: string;
+  /**
+   * Optional per-answer remember window in minutes ("Remember for"). Clamped to
+   * 0..min(`cacheMinutes`, 60) by the relay and the bridge; absent = configured `cacheMinutes`; 0 = don't remember.
+   */
+  rememberMinutes?: number;
+}
+
+export interface SudoCredentialCancelBrowserMessage {
+  type: "sudo_credential_cancel";
+  sessionId: string;
+  callId: string;
+}
+
+export interface SudoCredentialForgetBrowserMessage {
+  type: "sudo_credential_forget";
+  sessionId: string;
+}
+
+/** Browser ack: the dialog rendered (counts the tab as able to answer). */
+export interface SudoCredentialShownBrowserMessage {
+  type: "sudo_credential_shown";
+  sessionId: string;
+  callId: string;
+}
+
+/**
+ * Browser → server: this tab can render the negotiated preview tiers (the same token set it sends on a mint).
+ * The server counts it as a tier-5 viewer only when the socket also classified to tier 5 at upgrade (D9).
+ * Old clients never send it. See change: serve-live-previews-on-capability-origin.
+ */
+export interface LivePreviewAcceptBrowserMessage {
+  type: "live_preview_accept";
+  accept: string[];
+}
+/**
+ * Browser → server: side-thread command. Same access checks as `send_prompt`;
+ * refused for sessions without `capabilities.btw`.
+ * See change: add-btw-side-thread (design D2).
+ */
+export interface BtwCommandBrowserMessage extends BtwCommandFields {
+  type: "btw_command";
+  sessionId: string;
+}
+
+/** Server → browser: side-thread state snapshot (session-scoped fan-out). */
+export type BtwStateBrowserMessage = BtwStateMessage;
+/** Server → browser: one side-thread answer delta. */
+export type BtwDeltaBrowserMessage = BtwDeltaMessage;
+
+/** Server → browser: context breakdown (session-scoped, never stored). */
+export type ContextBreakdownBrowserMessage = ContextBreakdownMessage;
+
 export type ServerToBrowserMessage =
+  | ContextBreakdownBrowserMessage
+  | BtwStateBrowserMessage
+  | BtwDeltaBrowserMessage
+  | SudoCredentialRequestBrowserMessage
+  | SudoCredentialDismissBrowserMessage
+  | SudoCredentialCacheBrowserMessage
   | import("./thinking-translation.js").ThinkingTranslationFrame
   | ServerRestartingMessage
   | AutoNameErrorBrowserMessage
   | AutoNameOutcomeBrowserMessage
   | RecoveryOfferMessage
   | PluginConfigUpdateMessage
+  | PluginsChangedMessage
   | EditorTabOpenMessage
   | PluginActionErrorMessage
+  | PluginActionHandlersMessage
   | RetrySessionErrorMessage
   | ArchiveSessionErrorMessage
   | PiTrustMirrorErrorMessage
@@ -1216,9 +1447,9 @@ export type ServerToBrowserMessage =
   | EventMessage
   | EventReplayMessage
   | SessionHistoryWindowMessage
+  | PluginEventCarryMessage
   | HistoryBackfillResultMessage
   | BrowserCommandsListMessage
-  | BrowserFlowsListMessage
   | BrowserExtensionUiRequestMessage
   | BrowserUiDismissMessage
   | BrowserFilesListMessage
@@ -1246,16 +1477,20 @@ export type ServerToBrowserMessage =
   | TerminalAddedMessage
   | TerminalRemovedMessage
   | TerminalLimitReachedMessage
+  | TerminalErrorMessage
   | FolderRefusedMessage
   | TerminalUpdatedMessage
   | SessionStateResetMessage
   | PackageProgressMessage
   | PackageOperationCompleteMessage
+  | PackageQueueStateMessage
+  | PackageQueueDrainedMessage
+  | PackageReloadSettledMessage
+  | PackageProvidersChangedMessage
   | PiCoreUpdateProgressMessage
   | PiCoreUpdateCompleteMessage
   | RuntimeUpdateMessage
   | ForceKillResultMessage
-  | BrowserRolesListMessage
   | ProcessListUpdateMessage
   | ServersDiscoveredMessage
   | ServersUpdatedMessage
@@ -1281,6 +1516,7 @@ export type ServerToBrowserMessage =
   | PromptReceivedToBrowserMessage
   | CanvasIntentMessage
   | CanvasServerChipMessage
+  | PreviewExposureChangedMessage
   | FileChangedMessage
   | BrowserRelayFrameMessage
   | ScienceViewFrameMessage
@@ -1296,6 +1532,11 @@ export type ServerToBrowserMessage =
   | GrantChannelMessage
   | GrantRequestMessage
   | GrantDismissMessage
+  | ProvisionRequestMessage
+  | ProvisionDismissMessage
+  | PipelineTrustRequestMessage
+  | PipelineTrustStateMessage
+  | PipelineTrustReplyMessage
   | PairPendingChangedMessage
   | ServicesChangedMessage;
 
@@ -1320,6 +1561,22 @@ export interface CanvasIntentMessage {
   target: ViewTarget | null;
   mode?: "replace" | "pin";
   title?: string;
+  /**
+   * Tool call id of the `canvas` declare / `write` that produced `target`
+   * (last writer wins). Drives which chat card links to the canvas. Absent on
+   * older servers. See change: improve-canvas-html-and-url-ux (D8).
+   */
+  sourceCallId?: string;
+}
+
+/**
+ * Server push: the dashboard's preview-exposure epoch changed (it became
+ * reachable beyond this machine). Open viewers re-mint without scripts.
+ * See change: improve-canvas-html-and-url-ux (D5).
+ */
+export interface PreviewExposureChangedMessage {
+  type: "preview_exposure_changed";
+  epoch: number;
 }
 
 /**
@@ -1332,6 +1589,10 @@ export interface CanvasServerChipMessage {
   sessionId: string;
   port: number;
   title?: string;
+  /** Path (+query/fragment) of a declared loopback URL, e.g. `/app`. */
+  path?: string;
+  /** Tool call id of the declare that produced this chip. */
+  declarationId?: string;
   /**
    * True = the chip expired at the turn boundary / server-exit and MUST become
    * non-actionable (S32). When set, `port` echoes the expired chip's port; the
@@ -1444,6 +1705,23 @@ export interface RemoveFollowupEntryFromBrowserMessage {
   index: number;
 }
 
+/**
+ * Cancels one bridge-held steer by its stable id. Mutates the bridge steer
+ * buffer only — no pi call. An id already handed to pi (or unknown) is refused
+ * with "already sent or cancelled" feedback. See change: bridge-owned-cancellable-steer.
+ */
+export interface RemoveSteeringEntryFromBrowserMessage {
+  type: "remove_steering_entry";
+  sessionId: string;
+  id: string;
+}
+
+/** Cancels every bridge-held steer. Follow-ups untouched; no pi call. See change: bridge-owned-cancellable-steer. */
+export interface ClearSteeringEntriesFromBrowserMessage {
+  type: "clear_steering_entries";
+  sessionId: string;
+}
+
 /** Moves `bridgeFollowUp[index]` to position 0 via splice + unshift. Silent no-op when `index <= 0`. No pi call. */
 export interface PromoteFollowupEntryFromBrowserMessage {
   type: "promote_followup_entry";
@@ -1459,7 +1737,8 @@ export interface PromoteFollowupEntryFromBrowserMessage {
 export interface QueueUpdateToBrowserMessage {
   type: "queue_update";
   sessionId: string;
-  steering: string[];
+  /** Bridge-held steer views; a plain string is a legacy bridge entry (one release). See change: bridge-owned-cancellable-steer. */
+  steering: (SteerEntryView | string)[];
   /** Entry views: text + image COUNT. Image bytes never cross the wire (design D2). */
   followUp: FollowUpEntryView[];
 }
@@ -2033,27 +2312,10 @@ export interface BrowserExtensionUiResponseMessage {
   cancelled?: boolean;
 }
 
-export interface FlowControlBrowserMessage {
-  type: "flow_control";
-  sessionId: string;
-  action: "abort" | "toggle_autonomous" | "dismiss_summary";
-}
-
 export interface RequestInstalledPackagesBrowserMessage {
   type: "request_installed_packages";
   scope: "global" | "local";
   cwd?: string;
-}
-
-export interface FlowManagementBrowserMessage {
-  type: "flow_management";
-  sessionId: string;
-  action: "run" | "new" | "edit" | "delete" | "set-edit-mode";
-  flowName?: string;
-  task?: string;
-  description?: string;
-  /** For action "set-edit-mode": toggles pi-flows `flows.editFlow`. */
-  enabled?: boolean;
 }
 
 /**
@@ -2065,14 +2327,6 @@ export interface PluginConfigWriteBrowserMessage {
   type: "plugin_config_write";
   id: string;
   config: Record<string, unknown>;
-}
-
-export interface ArchitectPromptResponseBrowserMessage {
-  type: "architect_prompt_response";
-  sessionId: string;
-  promptId: string;
-  answer?: string;
-  cancelled?: boolean;
 }
 
 export interface PromptResponseBrowserMessage {
@@ -2089,47 +2343,6 @@ export interface PromptResponseBrowserMessage {
    * add-ask-user-input-multiline-paste.
    */
   images?: ImageContent[];
-}
-
-export interface RoleSetBrowserMessage {
-  type: "role_set";
-  sessionId: string;
-  role: string;
-  modelId: string;
-}
-
-export interface RolePresetLoadBrowserMessage {
-  type: "role_preset_load";
-  sessionId: string;
-  presetName: string;
-}
-
-export interface RolePresetSaveBrowserMessage {
-  type: "role_preset_save";
-  sessionId: string;
-  presetName: string;
-}
-
-export interface RolePresetDeleteBrowserMessage {
-  type: "role_preset_delete";
-  sessionId: string;
-  presetName: string;
-}
-
-/**
- * Browser → server: remove a CUSTOM role. Forwarded to the target session
- * bridge which purges it via the `roles:remove` handler (built-ins rejected
- * server-side). See change: add-custom-roles-ui.
- */
-export interface RoleRemoveBrowserMessage {
-  type: "role_remove";
-  sessionId: string;
-  role: string;
-}
-
-export interface RequestRolesBrowserMessage {
-  type: "request_roles";
-  sessionId: string;
 }
 
 /**
@@ -2170,6 +2383,12 @@ export interface UiManagementBrowserMessage {
 }
 
 export type BrowserToServerMessage =
+  | BtwCommandBrowserMessage
+  | LivePreviewAcceptBrowserMessage
+  | SudoCredentialResponseBrowserMessage
+  | SudoCredentialCancelBrowserMessage
+  | SudoCredentialForgetBrowserMessage
+  | SudoCredentialShownBrowserMessage
   | SubscribeMessage
   | UnsubscribeMessage
   | HistoryBackfillRequestMessage
@@ -2229,18 +2448,9 @@ export type BrowserToServerMessage =
   | OpenInlineTerminalBrowserMessage
   | CloseInlineTerminalBrowserMessage
   | RenameTerminalBrowserMessage
-  | FlowControlBrowserMessage
   | ForceKillBrowserMessage
-  | FlowManagementBrowserMessage
   | PluginConfigWriteBrowserMessage
-  | ArchitectPromptResponseBrowserMessage
   | PromptResponseBrowserMessage
-  | RoleSetBrowserMessage
-  | RolePresetLoadBrowserMessage
-  | RolePresetSaveBrowserMessage
-  | RolePresetDeleteBrowserMessage
-  | RoleRemoveBrowserMessage
-  | RequestRolesBrowserMessage
   | UiManagementBrowserMessage
   | SessionViewBrowserMessage
   | SessionUnviewBrowserMessage
@@ -2249,6 +2459,8 @@ export type BrowserToServerMessage =
   | ClearFollowupEntriesFromBrowserMessage
   | EditFollowupEntryFromBrowserMessage
   | RemoveFollowupEntryFromBrowserMessage
+  | RemoveSteeringEntryFromBrowserMessage
+  | ClearSteeringEntriesFromBrowserMessage
   | PromoteFollowupEntryFromBrowserMessage
   | WorktreeInitSubscribeMessage
   | WorktreeInitUnsubscribeMessage
@@ -2257,7 +2469,6 @@ export type BrowserToServerMessage =
   | SetSessionTagsBrowserMessage
   | RemoveTagGloballyBrowserMessage
   | RecoveryDismissMessage
-  | SubagentResyncRequestBrowserMessage
   | PromptResyncRequestBrowserMessage
   | BrowserRelaySubscribeMessage
   | BrowserRelayUnsubscribeMessage
@@ -2272,35 +2483,10 @@ export type BrowserToServerMessage =
   | BrowserHostExtDataMessage
   | BrowserHostExtCloseMessage
   | GrantResponseBrowserMessage
+  | ProvisionResponseMessage
+  | PipelineTrustOpenMessage
+  | PipelineTrustResponseMessage
   | WatchFilesBrowserMessage;
-
-/**
- * Browser → server → bridge: request the latest retained snapshot of a
- * still-running subagent's timeline, to recover after a gap/reconnect without
- * waiting for completion. The server forwards it to the owning bridge, which
- * replies with a synthetic `subagent_started` `event_forward`, or no-ops for an
- * unknown/finished agent (the durable completed-case backfill covers those).
- * See change: fix-subagent-live-detail-reliability (D2).
- */
-export interface SubagentResyncRequestBrowserMessage {
-  type: "subagent_resync_request";
-  sessionId: string;
-  agentId: string;
-  /**
-   * Correlation token so the reply is delivered to THIS connection instead of
-   * fanning out to every subscriber of the session. Optional: an older client
-   * omits it and the reply falls back to the broadcast path.
-   * See change: reduce-subagent-details-payload (C5).
-   */
-  requestId?: string;
-  /**
-   * Why this resync fired: `"open"` = the user opened/expanded the inspector,
-   * `"cadence"` = the D4 v1 open-inspector pull loop. Counted separately by the
-   * bridge so the pull loop is provably not a new firehose.
-   * See change: reduce-subagent-details-payload (D6, task 9.4).
-   */
-  reason?: "open" | "cadence";
-}
 
 /**
  * Browser → server → bridge: ask a session's bridge to re-emit every prompt it
@@ -2375,8 +2561,7 @@ export interface ActiveWorktreeInit {
 }
 
 
-// ── Browser relay (change: add-browser-relay) ──────────────────────────
-//
+// ---------------------------------------------------------------------------
 // Live-view messages for the browser plugin's screencast tap. The relay
 // endpoint sockets themselves are NOT in this protocol — they are plugin-owned
 // WS routes (`/ws/browser-ext/<guid>`, `/ws/browser-cdp/<guid>`) and never
@@ -2717,6 +2902,7 @@ export const BROWSER_HOST_SERVER_TYPES = [
 ] as const satisfies readonly BrowserHostServerMessage["type"][];
 
 // ---------------------------------------------------------------------------
+
 // Access-grant prompt protocol (change: add-access-grant-dialog)
 // ---------------------------------------------------------------------------
 
@@ -2724,9 +2910,11 @@ export const BROWSER_HOST_SERVER_TYPES = [
  * The access planes a denial can originate from. Closed on purpose: the wire
  * carries the plane id, the plane registry (server) keys on it, and a typo'd
  * plane must be a type error rather than a silently-unmatched string.
- * `cwd` is the unknown-working-directory plane.
+ * `cwd` is the unknown-working-directory plane. `preview-egress` is the deferred
+ * plane for an external https origin a restricted preview may load, granted per
+ * project (see change: improve-canvas-html-and-url-ux, design D7).
  */
-export type AccessPlaneId = "filesystem" | "cwd" | "network" | "cors";
+export type AccessPlaneId = "filesystem" | "cwd" | "network" | "cors" | "preview-egress";
 
 /**
  * Surfaces YOLO answers: the closed plane ids plus the agent path gate (which is
@@ -2818,6 +3006,20 @@ export interface GrantRequestMessage {
    * expire a prompt early. Optional for compatibility.
    */
   ttlMs?: number;
+  /**
+   * `"write"` when the denial was a text-document write (filesystem plane); absent = read. Display
+   * only: the grant's mode is taken from the server-held entry, never from the browser's answer.
+   * See change: fix-file-link-editor-routing (D2).
+   */
+  action?: "read" | "write";
+  /**
+   * Filesystem only: the project root this denial lies in. Requests sharing `(plane, action, groupRoot)`
+   * are ONE prompt: list every `subject`, answer each `promptId` on its own. Display only: each answer is
+   * validated against that entry's own offered rungs, so joining never widens a grant. A request the chosen
+   * rung does not cover stays pending (`unoffered-subject`) and is shown as its own prompt.
+   * See change: redesign-settings-ux-and-onboarding.
+   */
+  groupRoot?: string;
   copy: GrantPromptCopy;
 }
 
@@ -2849,6 +3051,171 @@ export interface GrantDismissMessage {
   plane: AccessPlaneId;
   subject: string;
   reason: "settled" | "expired";
+}
+
+/** How the server classified one provisioning line (design D4); only `grantable` is approvable. */
+export type ProvisionLineClassification =
+  | "grantable"
+  | "covered"
+  | "in-root"
+  | "forbidden"
+  | "sensitive"
+  | "missing"
+  | "invalid";
+
+/** A remote-access goal an agent may name; the dialog hands it off to the wizard (design D10). */
+export type ProvisionRemoteTarget = "lan" | "internet" | "device";
+
+/** One line of a provisioning request as shown to the operator. */
+export interface ProvisionRequestLine {
+  lineId: string;
+  /** The REAL path the operator is shown and approves (design D4). */
+  path: string;
+  /** Agent-supplied reason: bounded, control characters stripped, rendered as text only. */
+  why: string;
+  classification: ProvisionLineClassification;
+  /** `grantable` line whose real path holds `.git`/`.pi`: show the pi-trust choice (design D9). */
+  projectRoot?: boolean;
+}
+
+/**
+ * Server → browser (operator sockets only: live capability AND operate tier):
+ * an agent proposed a set of access lines for a project. The route writes
+ * nothing; the operator answers per line with `provision_response`.
+ * See change: add-access-provisioning.
+ */
+export interface ProvisionRequestMessage {
+  type: "provision_request";
+  requestId: string;
+  /** Real path of the claimed project root (a label, never proof of ownership). */
+  projectRoot: string;
+  lines: ProvisionRequestLine[];
+  remote: ProvisionRemoteTarget[];
+  /** Epoch ms after which the request expires. */
+  expiresAt: number;
+  /** Milliseconds left when the server sent this (clients re-base on their own clock). */
+  ttlMs?: number;
+}
+
+/**
+ * Browser → server: the operator's per-line answer. Omitted lines are rejected;
+ * an omitted `piTrust` on an approved project-root line means `false`
+ * (design D9). Accepted only from a socket holding a live capability (D3).
+ */
+export interface ProvisionResponseMessage {
+  type: "provision_response";
+  requestId: string;
+  lines: { lineId: string; verdict: "approve" | "reject"; piTrust?: boolean }[];
+}
+
+/**
+ * Server → browser: this request reached a terminal state elsewhere (settled,
+ * expired or dismissed) — remove the dialog without interaction.
+ */
+export interface ProvisionDismissMessage {
+  type: "provision_dismiss";
+  requestId: string;
+  reason: "settled" | "expired" | "dismissed";
+}
+
+// ── pipeline trust (change: dashboard-grant-pipeline-trust, design D2/D3) ────
+
+/** Lifecycle of a pipeline-trust request; every state but `pending` is terminal (first transition wins). */
+export type PipelineTrustState = "pending" | "approved" | "denied" | "expired" | "superseded";
+
+/** A terminal {@link PipelineTrustState}. */
+export type PipelineTrustTerminalState = Exclude<PipelineTrustState, "pending">;
+
+/**
+ * Why a pipeline-trust create / open / approve was refused. Create refusals build no request;
+ * approve refusals leave the request as it was (the first terminal transition wins).
+ */
+export type PipelineTrustCode =
+  // creation
+  | "other_trust_file"
+  | "hash_mismatch"
+  | "already_trusted"
+  | "no_config"
+  | "config_invalid"
+  | "git_unavailable"
+  | "cwd_not_admitted"
+  | "cwd_admission_unavailable"
+  | "invalid_request"
+  // eligibility ladder (create and approve)
+  | "disabled"
+  | "report_mode"
+  | "no_operator"
+  | "prompting_disabled"
+  // bounds (create)
+  | "slots_full"
+  | "rate_limited"
+  // approve / settle
+  | "not_found"
+  | "not_pending"
+  | "expired"
+  | "native_only"
+  | "phrase"
+  | "write_failed"
+  // native result (`trusted` while the hash is not in the store)
+  | "not_trusted";
+
+/**
+ * What the operator is shown for one pipeline-trust request. Every field is derived by the server
+ * from disk (config, git) — never from requester-supplied text.
+ */
+export interface PipelineTrustRequestPayload {
+  id: string;
+  /** Checkout root holding the config (the admitted `cwd` or its enclosing git root). */
+  projectRoot: string;
+  /** Repository main worktree root: the trust key's path half. */
+  mainRoot: string;
+  /** Full `commandsHash`; the typed phrase is `trust <first 8 hex>`. */
+  commandsHash: string;
+  /** Every trusted `key = value` line (`describeTrusted`). */
+  lines: string[];
+  createdAt: number;
+  /** Epoch ms after which the request expires. */
+  expiresAt: number;
+  /** The desktop app is the only approver (server launched by a live Electron app). */
+  nativeOnly: boolean;
+}
+
+/** Browser → server (capability-holding operate socket): open a request for `cwd` ("Review & trust"). */
+export interface PipelineTrustOpenMessage {
+  type: "pipeline_trust_open";
+  cwd: string;
+  /** Echoed in the `pipeline_trust_reply`. */
+  clientRequestId: string;
+}
+
+/** Browser → server (capability-holding operate socket): the operator's answer; `phrase` is `trust <hash8>`. */
+export interface PipelineTrustResponseMessage {
+  type: "pipeline_trust_response";
+  id: string;
+  decision: "approve" | "deny";
+  phrase: string;
+}
+
+/** Server → browser (capability-holding operate sockets): a pending request to show. */
+export interface PipelineTrustRequestMessage extends PipelineTrustRequestPayload {
+  type: "pipeline_trust_request";
+}
+
+/** Server → browser: the request reached a terminal state — close its dialog. */
+export interface PipelineTrustStateMessage {
+  type: "pipeline_trust_state";
+  id: string;
+  state: PipelineTrustTerminalState;
+}
+
+/** Server → browser (to the asking socket): the answer to an open (`clientRequestId`) or a response (`id`). */
+export interface PipelineTrustReplyMessage {
+  type: "pipeline_trust_reply";
+  clientRequestId?: string;
+  id?: string;
+  ok: boolean;
+  /** Present when `ok` is false. */
+  code?: PipelineTrustCode;
 }
 
 /**

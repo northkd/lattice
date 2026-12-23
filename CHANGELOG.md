@@ -1,5 +1,12 @@
 # Changelog
 
+## Lattice 0.32.0 — 2026-12-23
+
+- 默认安装的 Pi Research Dashboard 升级到 0.12.1，并基于固定上游提交 `14f53d25c0`（v0.12.1 之后的 develop 基线）重建 `patches/dashboard-v0.20/overlay/` 本地定制覆盖层（619 个文件）。
+- 同步包含 Lattice 工作台、研究页面、计费与设置等本地定制，并带上本次桌面文档滚动锁定、输入区 Changes 卡片收敛与计划条标题修复。
+- `config/dashboard-v020.json` 更新上游提交与逐文件基线 blob/摘要；`scripts/prepare-dashboard.sh` 改为按固定 commit 抓取上游，避免依赖会移动的 tag 头。
+- 发布前复核覆盖层清单、重复应用幂等性、干净上游上的 overlay 应用校验、离线契约测试与发布边界检查。
+
 ## Lattice 0.31.0 — 2026-12-18
 
 - 项目正式更名为 **Lattice**，GitHub 仓库迁移到 [`northkd/lattice`](https://github.com/northkd/lattice)。上一版 `main` 保留为 [`0.30` 分支](https://github.com/northkd/lattice/tree/0.30)，更早的历史快照仍在 `0.20` 分支。

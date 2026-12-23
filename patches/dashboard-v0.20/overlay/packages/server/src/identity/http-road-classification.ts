@@ -46,6 +46,9 @@ const FAMILY_BY_SEGMENT: Readonly<Record<string, Family>> = {
   browse: "workspace",
   // folder project identity (`GET /api/folder/project`); change: add-project-scoped-apps
   folder: "workspace",
+  // folder home marker + its file route (`/api/folder-home`, `/api/home/:dirId/*`); change: add-welcome-tutorial
+  "folder-home": "workspace",
+  home: "workspace",
   "res-workflow": "workspace",
   "pinned-dirs": "workspace",
   // openspec
@@ -74,6 +77,10 @@ const FAMILY_BY_SEGMENT: Readonly<Record<string, Family>> = {
   // providers / models
   providers: "providers",
   "provider-auth": "providers",
+  // See change: add-provider-advanced-settings.
+  "provider-overrides": "providers",
+  // See change: package-registered-provider-loading.
+  "package-providers": "providers",
   models: "providers",
   "model-proxy": "providers",
   // packages / runtimes / tools
@@ -93,6 +100,8 @@ const FAMILY_BY_SEGMENT: Readonly<Record<string, Family>> = {
   access: "access",
   auth: "access",
   "paired-devices": "access",
+  // openspec-pipeline trust requests + the native approval routes (change: dashboard-grant-pipeline-trust)
+  "pipeline-trust": "access",
   // user directory + passkey invites (change: add-passkey-user-auth)
   users: "access",
   "host-gate": "access",
@@ -125,9 +134,19 @@ const FAMILY_BY_SEGMENT: Readonly<Record<string, Family>> = {
   doctor: "system",
   "spawn-failures": "system",
   "live-server": "system",
+  // Trusted Types / CSP violation counters + signed navigation intents
+  // (change: harden-client-sinks).
+  "csp-violations": "system",
+  // Operator reset of the persisted baseline CSP report counters (change: harden-cors-and-csp-reporting).
+  "csp-reports": "system",
+  "nav-intent": "system",
+  // Framing probe for web-link previews: one outbound HEAD per operator click (change: rich-chat-links).
+  web: "system",
 };
 
-const IDENTITY_ROUTES: ReadonlySet<string> = new Set(["/api/health", "/api/ws-ticket"]);
+// `/api/pi-trust/query` is the bridge's own credentialed call, classified like the ticket mint
+// (change: mirror-dashboard-trust-live-remote).
+const IDENTITY_ROUTES: ReadonlySet<string> = new Set(["/api/health", "/api/ws-ticket", "/api/pi-trust/query"]);
 
 const verbOf = (method: string): "read" | "write" =>
   method.toUpperCase() === "GET" || method.toUpperCase() === "HEAD" ? "read" : "write";
@@ -160,7 +179,7 @@ export function classifyHttpRoad(
   if (route.startsWith("/editor/")) {
     return { road: "non-session", action: "editor.write", resource: { kind: "editor", route } };
   }
-  if (route.startsWith("/live/")) {
+  if (route.startsWith("/live/") || route.startsWith("/preview/")) {
     return { road: "non-session", action: `live.${verbOf(method)}`, resource: { kind: "live", route } };
   }
   if (!route.startsWith("/api/")) return undefined;
@@ -180,6 +199,8 @@ export function classifyHttpRoad(
     return { road: "session-handler" }; // list, archived list, archived/:id
   }
   if (seg === "events" || seg === "session-change") {
+    // The agent event stream filters every event by owner itself (change: add-agent-event-stream).
+    if (seg === "events" && second === "stream") return { road: "session-handler" };
     return second === ":sessionId" ? { road: "session", param: "sessionId" } : undefined;
   }
   if (seg === "session-diff" || seg === "session-file") return { road: "session-handler" };
@@ -193,6 +214,8 @@ export function classifyHttpRoad(
   if (seg === "plugins") {
     if (second === undefined) return core("plugins", method, route);
     if (second === ":id") return core("plugins", method, route);
+    // The runtime-client listing is core plugin management, not a plugin named "runtime-clients".
+    if (second === "runtime-clients") return core("plugins", method, route);
     return plugin(second, method, route);
   }
   if (seg === "config" && second === "plugins") return core("plugins", method, route);

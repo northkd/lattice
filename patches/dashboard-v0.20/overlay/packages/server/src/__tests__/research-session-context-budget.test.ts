@@ -29,7 +29,10 @@ it('the actual token-bound prompt registry admits maximum task briefs without em
   expect(prompt).toContain('READ-ONLY assignment');
   for (const text of ['crossPlanPeers', 'queued peer', 'all-peers', 'Verified workflow finding', 'dispatch-team:peer-0']) expect(prompt).toContain(text);
   const digest = prompt.slice(prompt.indexOf('Workflow context.'), prompt.indexOf('\nOwn subsequent decomposition'));
-  expect(digest.length).toBeLessThanOrEqual(1200);
+  // Current host workflowDigest caps the peer/finding digest at 3200 UTF-8 bytes
+  // (research-host/services/research-session-service.mjs); the whole brief stays
+  // inside the 16 KiB token-bound prompt budget asserted above.
+  expect(Buffer.byteLength(digest)).toBeLessThanOrEqual(3200);
   expect(registry.enqueue(row.workflowCwd, prompt + JSON.stringify(context), 'oversized-legacy-body')).toBe(false);
   expect(registry.enqueue(row.workflowCwd, prompt, row.spawnToken)).toBe(true);
   expect(registry.consume(row.workflowCwd, row.spawnToken)).toBe(prompt);

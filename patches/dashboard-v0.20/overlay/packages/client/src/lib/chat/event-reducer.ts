@@ -3,20 +3,30 @@
  * (state, event) → new state
  */
 
-import {
-  imageBlockData,
-  imageBlockMime,
-  isRenderableImageBlock,
-  isTruncatedImageBlock,
-} from "@blackbelt-technology/pi-dashboard-shared/image-block.js";
+import { findCustomEntryProjector, findFinalizerForEventType, findPluginSessionReducers, findSessionEventReducer, findToolRowFinalizer, listToolRowFinalizers } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 // Flow + architect state derivation moved into flows-plugin per change
 // pluginize-flows-via-registry. The shell carries no flow knowledge.
 // Plugins consume `useSessionEvents(sessionId)` from
 // @blackbelt-technology/dashboard-plugin-runtime to derive their own
 // state; useMessageHandler.ts mirrors every msg.event into the
 // per-session-events store the plugin runtime owns.
+import type { ContextBreakdownMessage } from "@blackbelt-technology/pi-dashboard-shared/protocol.js";
+import type { BtwStateSnapshot } from "@blackbelt-technology/pi-dashboard-shared/btw.js";
+import {
+  type EventTypeOwner,
+  matchEventTypeOwner,matchesEventTypePattern 
+} from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/event-type-owners.js";
+import {
+  imageBlockData,
+  imageBlockMime,
+  isRenderableImageBlock,
+  isTruncatedImageBlock,
+} from "@blackbelt-technology/pi-dashboard-shared/image-block.js";
 import { parseSkillBlock, type SkillBlock } from "@blackbelt-technology/pi-dashboard-shared/skill-block-parser.js";
 import type { DashboardEvent } from "@blackbelt-technology/pi-dashboard-shared/types.js";
+import { ownerOfEventType } from "../plugins/event-type-owners.js";
+import { isPluginEntryType } from "../plugins/plugin-entry-types.js";
+import { applyBtwReplay } from "./btw-state.js";
 import {
   applyNestedEnd,
   applyNestedStart,
@@ -94,6 +104,15 @@ export interface ChatMessage {
   nested?: NestedCallState[];
   /** `false` when pi's nested-call record says it is incomplete. */
   nestedComplete?: boolean;
+  /**
+   * Present ONLY on the `rawEvent` group row of a plugin-owned event type: one
+   * row per type per session, placed at the type's first event. `count` grows
+   * in place; `payloads` holds the last {@link OWNED_GROUP_PAYLOAD_CAP} event
+   * payloads. The row's `toolName` is the event type. The chat view decides at
+   * render time (from plugin availability) whether it shows.
+   * See change: decouple-plugins-from-core.
+   */
+  ownedGroup?: { ownerId: string; count: number; payloads: unknown[] };
   /** Epoch ms when the block started (for live elapsed counter) */
   startedAt?: number;
   /** Duration in ms (set when complete) */
@@ -397,22 +416,6 @@ export interface InteractiveUiRequest {
   result?: unknown;
 }
 
-/**
- * Per-step timeline entry for a subagent's run. Populated by the
- * `pi-dashboard-subagents` extension via `details.entries[]` on every
- * `subagents:*` event.
- *
- * Shape mirrors `FlowDetailEntry` (see flows-plugin) for visual consistency.
- * See change: add-subagent-inspector.
- */
-// Subagent timeline types now live in the subagents plugin so producers and
-// consumers share a single canonical location. Re-exported here for shell-side
-// consumers that still reference them via `../lib/event-reducer.js`.
-// See change: add-subagent-inspector.
-export type { SubagentState, SubagentTimelineEntry } from "@blackbelt-technology/pi-dashboard-subagents-plugin/client";
-
-import type { SubagentLiveBlock, SubagentLiveTail, SubagentState, SubagentTimelineEntry } from "@blackbelt-technology/pi-dashboard-subagents-plugin/client";
-
 export interface SessionState {
   messages: ChatMessage[];
   toolCalls: Map<string, ToolCallState>;
@@ -440,6 +443,15 @@ export interface SessionState {
   status: "idle" | "streaming" | "ended";
   turnStats: TurnStat[];
   contextUsage?: { tokens: number | null; contextWindow: number };
+  /** Latest context breakdown for the session (cleared by `session_state_reset`). See change: add-context-breakdown-view. */
+  contextBreakdown?: ContextBreakdownMessage;
+  /**
+   * Hidden transcript being rebuilt by the replay that follows a
+   * `session_state_reset`. While set, `messages` keeps showing the previous
+   * transcript; on the terminal replay batch the two are merged by session-file
+   * entry identity. See change: fix-reload-during-run (D6).
+   */
+  rebuild?: SessionState;
   /**
    * Compaction metadata captured from the most recent `session_compact` (pi
    * 0.79.8/0.79.10+). Absent when pi carried none of the fields (legacy
@@ -452,8 +464,12 @@ export interface SessionState {
   interactiveRequests: InteractiveUiRequest[];
   /** Whether any Write/Edit tool calls have been seen (for Changed Files button) */
   hasFileChanges: boolean;
-  /** Active subagents from pi-dashboard-subagents (foreground, in-memory). */
-  subagents: Map<string, SubagentState>;
+  /**
+   * Opaque per-plugin client state, keyed by plugin id. Written only by that plugin's
+   * session event reducer slice / finalizer; core never reads a slot.
+   * See change: move-subagents-to-plugin (D8).
+   */
+  pluginState: Map<string, unknown>;
   /** Total turn count (for turnIndex assignment and sliding window offset) */
   turnCount: number;
   /**
@@ -527,129 +543,12 @@ export interface SessionState {
     entryId?: string;
     requestedAt: number;
   };
-}
-
-/** Max chars of a subagent live tail kept in client state. */
-const LIVE_TAIL_MAX = 280;
-const CLEARED_LIVE_TAIL: SubagentLiveTail = { kind: "none", text: "" };
-
-/**
- * Normalize a wire `details.liveTail`, never rejecting. Any plain object
- * overwrites: a valid thinking/text tail is kept (text capped at 280), every
- * other object — sentinel, malformed, future shape — becomes the cleared tail.
- * Non-objects return undefined (key ignored, prior state kept).
- * Also used by `AgentToolRenderer` for its session-less `details.liveTail`
- * fallback, so both paths normalize identically.
- * See change: stream-subagent-reasoning-and-stable-card (D8).
- */
-export function readLiveTail(raw: unknown): SubagentLiveTail | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const { kind, text } = raw as Record<string, unknown>;
-  if ((kind === "thinking" || kind === "text") && typeof text === "string") {
-    return { kind, text: text.length > LIVE_TAIL_MAX ? text.slice(-LIVE_TAIL_MAX) : text };
-  }
-  return CLEARED_LIVE_TAIL;
-}
-
-/**
- * Pull optional Phase-2 fields (`entries`, `activity`, `displayName`, model,
- * etc.) from a streamed `AgentDetails`-shaped object. Returns a partial that
- * spreads into a `SubagentState`. All fields are optional; absent keys yield
- * `undefined` which leaves any existing value intact when used as a `...spread`.
- *
- * See change: add-subagent-inspector.
- */
-function readSubagentDetails(
-  details: Record<string, unknown> | undefined,
-): Partial<SubagentState> {
-  if (!details) return {};
-  const out: Partial<SubagentState> = {};
-  // D3 empty-array overwrite guard: only replace `entries` when the incoming
-  // array is non-empty. An incoming `[]` (initial subagent_started, or a
-  // late/reordered frame) omits the key so the `...spread` merge preserves any
-  // already-populated timeline. Entries only ever grow within a run, so a
-  // legitimate transition to zero entries never occurs.
-  // See change: fix-subagent-live-detail-reliability (D3).
-  if (Array.isArray(details.entries) && details.entries.length > 0) {
-    out.entries = details.entries as SubagentTimelineEntry[];
-  }
-  if (typeof details.entryCount === "number" && Number.isSafeInteger(details.entryCount) && details.entryCount >= 0) {
-    out.entryCount = details.entryCount;
-  }
-  if (typeof details.activity === "string") out.activity = details.activity;
-  const liveTail = readLiveTail(details.liveTail);
-  if (liveTail) out.liveTail = liveTail;
-  if (typeof details.displayName === "string") out.displayName = details.displayName;
-  if (typeof details.modelName === "string") out.modelName = details.modelName;
-  if (typeof details.thinkingLevel === "string" && details.thinkingLevel) out.thinkingLevel = details.thinkingLevel;
-  if (typeof details.subagentType === "string") out.subagentType = details.subagentType;
-  if (typeof details.toolUses === "number") out.toolUses = details.toolUses;
-  if (typeof details.durationMs === "number") out.durationMs = details.durationMs;
-  if (typeof details.agentMdPath === "string") out.agentMdPath = details.agentMdPath;
-  // Runner session id (v7): when the producer supplies it, persist it so the
-  // reducer can dual-index the state under both the agentId and this id.
-  // Absent with an older producer (< 0.2.3) → single-key, as today.
-  // See change: resolve-subagent-inspector-by-session-id (D1/D2).
-  if (typeof details.agentSessionId === "string") out.agentSessionId = details.agentSessionId;
-  return out;
-}
-
-/** Filled step count of a (possibly sparse) streamed timeline. */
-export function countSteps(entries: SubagentTimelineEntry[] | undefined): number {
-  if (!entries) return 0;
-  let n = 0;
-  for (const e of entries) if (e) n++;
-  return n;
-}
-
-/** Display marker inserted where a streamed block lost a piece. */
-export const LIVE_BLOCK_GAP_MARKER = " … ";
-
-/**
- * Apply one `subagent_delta` piece to the in-progress block (D7): append when
- * contiguous, ignore a fully covered duplicate, append the uncovered tail of a
- * partial overlap, and mark a gap when the piece starts past the logical end.
- * Returns undefined when the piece must be ignored (closed block / stale id).
- */
-export function applyLiveBlockPiece(
-  prev: SubagentState | undefined,
-  piece: { blockId: number; kind: "thinking" | "text"; offset: number; text: string },
-): SubagentLiveBlock | undefined {
-  if (prev?.status === "completed" || prev?.status === "failed") return undefined;
-  if (prev?.closedBlockMax !== undefined && piece.blockId <= prev.closedBlockMax) return undefined;
-  let lb = prev?.liveBlock;
-  if (lb && piece.blockId < lb.blockId) return undefined;
-  if (!lb || lb.blockId !== piece.blockId) lb = { blockId: piece.blockId, kind: piece.kind, text: "", end: 0, gap: false };
-  const { offset, text } = piece;
-  const pieceEnd = offset + text.length;
-  if (pieceEnd <= lb.end) return lb; // covered duplicate
-  if (offset > lb.end) {
-    return { ...lb, text: lb.text + (lb.text ? LIVE_BLOCK_GAP_MARKER : "") + text, end: pieceEnd, gap: true };
-  }
-  return { ...lb, text: lb.text + text.slice(lb.end - offset), end: pieceEnd };
-}
-
-/**
- * Dual-index a subagent state into the `subagents` map. Always sets the
- * canonical `state.id` (v4 agentId) key; when `state.agentSessionId` (v7) is
- * present, ALSO sets that key to the SAME reference so a lookup by either id
- * resolves the run. Both keys are a PAIR pointing at one object — any future
- * change deleting one on completion MUST delete the other (paired-key
- * invariant, design N1). Do NOT enumerate this map with `.values()/.entries()`
- * without de-duping by `state.id`: a dual-indexed agent appears under two keys.
- * See change: resolve-subagent-inspector-by-session-id (D2).
- */
-function setSubagentState(map: Map<string, SubagentState>, state: SubagentState): void {
-  // A streamed timeline (subagent_entry) never shrinks: a later tick or terminal
-  // frame whose `entries` is empty or holds fewer steps keeps the resident list.
-  // A legacy frame with at least as many steps still replaces it.
-  // See change: add-plugin-bridge-contributions (D7).
-  const prev = map.get(state.id);
-  if (prev?.entries && prev.entries !== state.entries && countSteps(state.entries) < countSteps(prev.entries)) {
-    state = { ...state, entries: prev.entries };
-  }
-  map.set(state.id, state);
-  if (state.agentSessionId) map.set(state.agentSessionId, state);
+  /**
+   * Side-thread (`/btw`) slice for this session: written by the `btw_state` /
+   * `btw_delta` messages and the replayed `btw_state` event (`lib/chat/btw-state.ts`),
+   * never by a chat row. See change: add-btw-side-thread.
+   */
+  btw?: BtwStateSnapshot;
 }
 
 export function createInitialState(): SessionState {
@@ -669,7 +568,7 @@ export function createInitialState(): SessionState {
     turnStats: [],
     interactiveRequests: [],
     hasFileChanges: false,
-    subagents: new Map(),
+    pluginState: new Map(),
     turnCount: 0,
     assistantInferenceSeq: 0,
   };
@@ -715,116 +614,125 @@ export function synthesizeSupersededEnd(toolCallId: string, now: number): Dashbo
 }
 
 
-/** Result of a subagent-stop heal when the subagent reported no result. */
-export const SUBAGENT_DONE_NO_RESULT = "subagent finished";
-/** Result of a subagent-stop heal when the subagent failed without error text. */
-export const SUBAGENT_FAILED_NO_ERROR = "subagent failed";
-/** Body of the neutral settle heal: the turn ended, the subagent's outcome never arrived. */
-export const SUBAGENT_STOPPED_SENTINEL_BODY = "subagent stopped — result not received";
-
 /** Detail keys that exist only because a heal set them; a real end clears them. */
 const HEAL_ONLY_DETAIL_KEYS = ["healedBy", "resultMissing"] as const;
 
 /**
- * Index of the newest eligible Agent row for a finalize heal (design D2):
- * top-level `toolResult` row, `toolName:"Agent"`, row running, `toolCalls`
- * entry running. `agentId` narrows to the row linked to that subagent.
- */
-function findEligibleAgentRows(state: SessionState, agentId?: string): number[] {
-  const out: number[] = [];
-  for (let i = state.messages.length - 1; i >= 0; i--) {
-    const m = state.messages[i];
-    if (m.role !== "toolResult" || m.toolName !== "Agent" || m.toolStatus !== "running" || !m.toolCallId) continue;
-    if (state.toolCalls.get(m.toolCallId)?.status !== "running") continue;
-    if (agentId !== undefined && m.toolDetails?.agentId !== agentId) continue;
-    out.push(i);
-    if (agentId !== undefined) break;
-  }
-  return out;
-}
-
-/**
- * Finalize one running Agent row from its subagent's terminal state by reducing
- * a synthesized `tool_execution_end` through the real end arm (design D1). The
- * timestamp is the TRIGGER's, so the same stream yields the same `duration`.
- * A later real end overwrites it. See change: finalize-agent-card-on-subagent-stop.
- */
-function finalizeAgentRowFromSubagent(
-  state: SessionState,
-  toolCallId: string,
-  sub: SubagentState,
-  healedBy: string,
-  timestamp: number,
-): SessionState {
-  const failedSub = sub.status === "failed";
-  const result = failedSub
-    ? sub.error || SUBAGENT_FAILED_NO_ERROR
-    : sub.result || SUBAGENT_DONE_NO_RESULT;
-  const details: Record<string, unknown> = {
-    agentId: sub.id,
-    status: failedSub ? "error" : "completed",
-    ...(failedSub ? { error: result } : {}),
-    ...(sub.durationMs !== undefined ? { durationMs: sub.durationMs } : {}),
-    ...(sub.toolUses !== undefined ? { toolUses: sub.toolUses } : {}),
-  };
-  return reduceEvent(state, {
-    eventType: "tool_execution_end",
-    timestamp,
-    data: { toolCallId, toolName: "Agent", result, isError: failedSub, healedBy, details },
-  });
-}
-
-/**
  * A live `tool_execution_update` for a row finalized by a `session_ended` heal
  * proves the producing process is alive (a live bridge replay fabricated that
- * end). Restore the row, its `toolCalls` entry and, for `Agent`, a subagent the
- * same heal failed, to `running`. Real terminals and every other heal are left
- * alone. Mutates `next` (messages array and toolCalls map are already copies).
- * See change: fix-replay-fabricates-orphan-end-for-live-calls (D6).
+ * end). Restore the row and its `toolCalls` entry to `running`. Real terminals
+ * and every other heal are left alone. This is the ROW half: the subagents
+ * plugin's Agent finalizer reopens a subagent the same heal failed (it is asked
+ * right after, with the pre-event state). Mutates `next` (messages array is
+ * already a copy); acquire map ownership only if reopening writes.
+ * See change: fix-replay-fabricates-orphan-end-for-live-calls (D6), decouple-plugins-from-core (4.6).
  */
-function reopenSessionEndedRow(next: SessionState, idx: number, toolCallId: string, partialResult: unknown): void {
+function reopenSessionEndedRow(next: SessionState, idx: number, toolCallId: string, writeToolCalls: () => SessionState["toolCalls"]): void {
   const row = next.messages[idx];
   if (row.toolStatus === "running" || row.toolDetails?.healedBy !== "session_ended") return;
   const { healedBy: _h, resultMissing: _m, error: _e, ...restDetails } = row.toolDetails;
   next.messages[idx] = { ...row, toolStatus: "running", duration: undefined, toolDetails: { ...restDetails, status: "running" } };
   const tc = next.toolCalls.get(toolCallId);
-  if (tc) next.toolCalls.set(toolCallId, { ...tc, status: "running" });
-  if (row.toolName !== "Agent") return;
-  const tickDetails =
-    typeof partialResult === "object" && partialResult !== null
-      ? ((partialResult as Record<string, unknown>).details as Record<string, unknown> | undefined)
-      : undefined;
-  const agentId =
-    typeof tickDetails?.agentId === "string"
-      ? tickDetails.agentId
-      : typeof row.toolDetails.agentId === "string"
-        ? row.toolDetails.agentId
-        : undefined;
-  const sub = agentId ? next.subagents.get(agentId) : undefined;
-  if (!sub || sub.healedBy !== "session_ended") return;
-  const { healedBy: _sh, error: _se, ...restSub } = sub;
-  next.subagents = new Map(next.subagents);
-  setSubagentState(next.subagents, { ...restSub, status: "running" });
+  if (tc) writeToolCalls().set(toolCallId, { ...tc, status: "running" });
 }
 
 /**
- * Neutral settle heal (design D4): the turn ended but neither the end nor the
- * subagent's outcome reached this client. The row stops spinning with the
- * sentinel body and `resultMissing`; the `toolCalls` entry stays `running` so
- * the stale reconcile can still fetch the authoritative result. No subagent
- * backfill: an unknown subagent is not recorded as completed.
+ * The complete `toolCalls` entry for a top-level row that was kept or made
+ * `running` outside the live start path (backfill splice, elided revive).
+ * `startedAt` makes it visible to the stale reconcile; `emittedAtInferenceSeq`
+ * = the CURRENT counter, so the supersede proof (`>`) holds only after a
+ * strictly later assistant inference — genuine evidence the end was lost.
+ * Returns `toolCalls` unchanged (same Map) when a RUNNING entry already exists;
+ * a terminal entry is restored to running with a refreshed inference stamp.
+ * Changed cases copy the map and replace the entry; input maps, rows and nested
+ * values stay immutable. Backfill callers can use this without reducer ownership.
+ * See change: fix-backfill-elides-live-tools (D2, D3).
  */
-function neutralSettleAgentRow(state: SessionState, idx: number, timestamp: number): SessionState {
-  const m = state.messages[idx];
-  const messages = [...state.messages];
-  messages[idx] = {
-    ...m,
-    toolStatus: "complete",
-    result: SUBAGENT_STOPPED_SENTINEL_BODY,
-    duration: m.startedAt ? timestamp - m.startedAt : undefined,
-    toolDetails: { ...(m.toolDetails ?? {}), status: "completed", healedBy: "turn_settled", resultMissing: true },
-  };
-  return { ...state, messages };
+export function seedRunningToolCall(
+  toolCalls: Map<string, ToolCallState>,
+  row: ChatMessage,
+  inferenceSeq: number,
+  fallbackStartedAt?: number,
+): Map<string, ToolCallState> {
+  const toolCallId = row.toolCallId;
+  if (!toolCallId) return toolCalls;
+  const existing = toolCalls.get(toolCallId);
+  if (existing?.status === "running") return toolCalls;
+  const out = new Map(toolCalls);
+  if (existing) {
+    // Tracked as terminal (e.g. a client-side heal) yet proven running: restore it,
+    // or the stale reconcile and the activity bar (both `status === "running"`) skip it.
+    out.set(toolCallId, { ...existing, status: "running", emittedAtInferenceSeq: inferenceSeq });
+    return out;
+  }
+  out.set(toolCallId, {
+    toolCallId,
+    toolName: row.toolName ?? "unknown",
+    args: row.args,
+    status: "running",
+    startedAt: row.startedAt ?? fallbackStartedAt,
+    emittedAtInferenceSeq: inferenceSeq,
+  });
+  return out;
+}
+
+/**
+ * A top-level `tool_execution_update` for an `elided` row proves the call is
+ * still running: the backfill stamped it because its start landed in a gap
+ * segment before its end happened. Revive the row (dropping heal-only detail
+ * keys, mirroring `reopenSessionEndedRow`) and re-seat the `toolCalls` entry
+ * the splice never had, so a real end, the `session_ended` heal, the stale
+ * reconcile and the superseded heal can all close it. The Agent finalizer
+ * (asked afterwards with the pre-event state) restores the row when its
+ * subagent is already terminal. Mutates `next` (messages array already a copy).
+ * See change: fix-backfill-elides-live-tools (D3).
+ */
+function reviveElidedRow(next: SessionState, idx: number): void {
+  const row = next.messages[idx];
+  if (row.toolStatus !== "elided") return;
+  let toolDetails = row.toolDetails;
+  if (toolDetails) {
+    const { healedBy: _h, resultMissing: _m, ...rest } = toolDetails;
+    toolDetails = { ...rest, status: "running" };
+  }
+  next.messages[idx] = { ...row, toolStatus: "running", ...(toolDetails ? { toolDetails } : {}) };
+  next.toolCalls = seedRunningToolCall(next.toolCalls, row, next.assistantInferenceSeq);
+}
+
+/** Body of the generic settle heal: the turn ended, the tool's result never arrived. */
+export const TOOL_STOPPED_SENTINEL_BODY = "tool stopped — result not received";
+
+/**
+ * Generic neutral settle heal: a tool call cannot outlive its parent's settle. Every
+ * top-level tool row with progress `details` still `running` (row + `toolCalls` entry) after the plugin finalizers
+ * ran — none registered, or each declined — stops spinning with a generic body and
+ * `resultMissing`. The `toolCalls` entry stays `running` so the stale reconcile can still
+ * fetch the authoritative result. See change: move-subagents-to-plugin (D8).
+ */
+function neutralSettleRunningRows(state: SessionState, timestamp: number): SessionState {
+  let messages: SessionState["messages"] | undefined;
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (m.role !== "toolResult" || m.toolStatus !== "running" || !m.toolCallId) continue;
+    if (state.toolCalls.get(m.toolCallId)?.status !== "running") continue;
+    // Only rows that carry structured progress `details` (a delegating tool streaming its
+    // own state); plain tools (bash, read, …) are left to the stale reconcile (E15).
+    if (!m.toolDetails) continue;
+    messages ??= [...state.messages];
+    messages[i] = {
+      ...m,
+      toolStatus: "complete",
+      result: TOOL_STOPPED_SENTINEL_BODY,
+      duration: m.startedAt ? timestamp - m.startedAt : undefined,
+      toolDetails: { ...(m.toolDetails ?? {}), status: "completed", healedBy: "turn_settled", resultMissing: true },
+    };
+  }
+  return messages ? { ...state, messages } : state;
+}
+
+/** Options core hands a tool-row finalizer: re-entry into this reducer for synthesized events. */
+function finalizerOpts(isLive: boolean | undefined) {
+  return { isLive, reduce: (s: SessionState, e: DashboardEvent) => reduceEvent(s, e) };
 }
 
 /** Body of the placeholder end synthesized for a server-vouched eviction. */
@@ -1255,13 +1163,6 @@ export function toDisplayString(value: unknown): string {
   return String(value);
 }
 
-export function truncateLines(text: string | unknown, maxLines: number): string {
-  const str = toDisplayString(text);
-  const lines = str.split("\n");
-  if (lines.length <= maxLines) return str;
-  return lines.slice(0, maxLines).join("\n");
-}
-
 /**
  * Extract the display body for a custom row from unknown payload content
  * (design D4 of render-inline-reasoning-and-custom-entries).
@@ -1290,6 +1191,28 @@ export function truncateLines(text: string | unknown, maxLines: number): string 
  * (security-hardening pass, advisory #2).
  */
 export const CUSTOM_BODY_MAX_CHARS = 64_000;
+
+const warnedProjectors = new Set<string>();
+
+/**
+ * Apply the enabled plugin's `customEntryProjectors` entry for `customType` to the
+ * raw payload BEFORE extraction + truncation (design D14). A throw falls back to the
+ * raw content with one `console.warn` per (plugin, customType). Core names no type.
+ */
+function projectCustomEntryContent(customType: string, content: unknown): unknown {
+  const found = findCustomEntryProjector(customType);
+  if (!found) return content;
+  try {
+    return found.projector.project(content);
+  } catch (err) {
+    const key = `${found.pluginId}\u0000${customType}`;
+    if (!warnedProjectors.has(key)) {
+      warnedProjectors.add(key);
+      console.warn(`[event-reducer] custom entry projector of plugin "${found.pluginId}" threw for "${customType}"; showing raw content`, err);
+    }
+    return content;
+  }
+}
 
 function extractCustomEntryBody(content: unknown): string {
   const body = extractCustomEntryBodyUncapped(content);
@@ -1702,32 +1625,34 @@ export function deriveBannerState(state: SessionState): BannerState {
 
 /**
  * Correctness floor for a fully-reduced BACKFILL segment: stamp every row still
- * `running` as `elided`, and finalize every row the segment left mid-stream.
+ * `running` as `elided` — except a call the backfill response reports open
+ * (`openToolCallIds`) — and finalize every row the segment left mid-stream.
  *
- * Stamp ALL of them, not "the ones at a seam". Within a slice a dangling
- * `tool_execution_start`'s end is always ABOVE the slice — i.e. in content the
- * client already holds — and later slices are strictly lower, so every
- * still-running row in a COMPLETED backfill segment is provably unjoinable. A
- * seam-scoped rule would fire nowhere and ship the bug intact.
+ * A still-running row is ambiguous inside a segment: its end may sit above the
+ * slice (content the client already holds), or the call may still be executing
+ * (tail-only replay moves long-running starts into backfill). Only the server
+ * can tell; it reports the latter at serve time. Absent the field (older
+ * server), every still-running row elides and a live tick revives it
+ * (`reviveElidedRow`). Stamp ALL unreported rows, not "the ones at a seam".
  *
  * Scoped to backfill segments, never the initial windowed replay: a live
  * session reopened mid-tool-run has a dangling start whose end simply has not
- * happened yet. Stamping that would label a genuinely running tool "not
- * loaded" AND remove it from supersede-heal eligibility (the heal selects
- * `status === "running"`).
+ * happened yet.
  *
- * Row-level, because the splice merges `messages` only and discards
- * `seg.toolCalls` — renderers read `msg.toolStatus`, so a status written into
- * the tool-call map would be unobservable.
+ * Row-level, because the splice merges `messages` (plus seeded entries for
+ * kept-running calls) — renderers read `msg.toolStatus`.
  *
  * `isStreaming` is the identical defect one type over: a slice whose top edge
  * lands mid-message produces an assistant row nothing ever clears, i.e. a
  * permanently "streaming" bubble.
- * See change: fix-lazy-history-backfill-ux (D5).
+ * See change: fix-lazy-history-backfill-ux (D5), fix-backfill-elides-live-tools (D2).
  */
-export function finalizeBackfillSegment(messages: ChatMessage[]): ChatMessage[] {
+export function finalizeBackfillSegment(
+  messages: ChatMessage[],
+  openToolCallIds?: ReadonlySet<string>,
+): ChatMessage[] {
   return messages.map((m) => {
-    const elide = m.toolStatus === "running";
+    const elide = m.toolStatus === "running" && !(m.toolCallId !== undefined && openToolCallIds?.has(m.toolCallId));
     const finalize = m.isStreaming === true;
     if (!elide && !finalize) return m;
     const out = { ...m };
@@ -1794,11 +1719,12 @@ function writeNested(
   next: SessionState,
   rootId: string,
   list: NestedCallState[],
+  writeToolCalls: () => SessionState["toolCalls"],
   complete?: boolean,
 ): void {
   const patch = { nested: list, ...(complete !== undefined ? { nestedComplete: complete } : {}) };
   const tc = next.toolCalls.get(rootId);
-  if (tc) next.toolCalls.set(rootId, { ...tc, ...patch });
+  if (tc) writeToolCalls().set(rootId, { ...tc, ...patch });
   const idx = findToolRowIndex(next.messages, rootId);
   if (idx !== -1) {
     next.messages = [...next.messages];
@@ -1807,16 +1733,16 @@ function writeNested(
 }
 
 /** Merge a `nestedCalls` record into its root, then enforce the terminal-root invariant. */
-function mergeRecordIntoRoot(next: SessionState, rootId: string, record: unknown): void {
+function mergeRecordIntoRoot(next: SessionState, rootId: string, record: unknown, writeToolCalls: () => SessionState["toolCalls"]): void {
   const env = readNestedCallsEnvelope(record);
   if (!env || !isKnownRoot(next, rootId)) return;
   let list = mergeNestedRecord(nestedListOf(next, rootId), env.calls);
   if (isRootTerminal(next, rootId)) list = closeRunningNested(list);
-  writeNested(next, rootId, list, env.complete);
+  writeNested(next, rootId, list, writeToolCalls, env.complete);
 }
 
 /** Reduce a nested `tool_execution_*` event into its root's list. Never touches top-level state. */
-function reduceNestedToolEvent(next: SessionState, event: DashboardEvent): void {
+function reduceNestedToolEvent(next: SessionState, event: DashboardEvent, writeToolCalls: () => SessionState["toolCalls"]): void {
   const data = event.data;
   const id = data.toolCallId;
   const parentId = data.parentToolCallId as string;
@@ -1832,13 +1758,14 @@ function reduceNestedToolEvent(next: SessionState, event: DashboardEvent): void 
         next,
         rootId,
         applyNestedStart(list, { id, parentId, name, args, startedAt: event.timestamp }, isRootTerminal(next, rootId)),
+        writeToolCalls,
       );
       return;
     }
     case "tool_execution_update": {
       const partial = data.partialResult;
       const text = partial == null ? undefined : truncateOutputForDisplay(partial);
-      writeNested(next, rootId, applyNestedUpdate(list, id, text));
+      writeNested(next, rootId, applyNestedUpdate(list, id, text), writeToolCalls);
       return;
     }
     case "tool_execution_end": {
@@ -1847,10 +1774,112 @@ function reduceNestedToolEvent(next: SessionState, event: DashboardEvent): void 
         next,
         rootId,
         applyNestedEnd(list, { id, parentId, name, isError: data.isError === true, result, endedAt: event.timestamp }),
+        writeToolCalls,
       );
       return;
     }
   }
+}
+
+/** Most recent payloads kept per owned-event group row; the count keeps growing. */
+const OWNED_GROUP_PAYLOAD_CAP = 50;
+
+function ownedGroupRow(
+  ownerId: string,
+  eventType: string,
+  timestamp: number,
+  count: number,
+  payloads: unknown[],
+): ChatMessage {
+  return {
+    id: `owned-${eventType}`,
+    role: "rawEvent",
+    content: "",
+    timestamp,
+    toolName: eventType,
+    ownedGroup: { ownerId, count, payloads: payloads.slice(-OWNED_GROUP_PAYLOAD_CAP) },
+  };
+}
+
+/**
+ * Add one event to its type's group row (creating it at the tail on the type's
+ * first event). Returns a new array; the previous row object is never mutated.
+ */
+function foldIntoOwnedGroup(
+  messages: ChatMessage[],
+  ownerId: string,
+  eventType: string,
+  timestamp: number,
+  payload: unknown,
+): ChatMessage[] {
+  const idx = messages.findLastIndex((m) => m.role === "rawEvent" && m.ownedGroup && m.toolName === eventType);
+  if (idx < 0) return [...messages, ownedGroupRow(ownerId, eventType, timestamp, 1, [payload])];
+  const prev = messages[idx];
+  const group = prev.ownedGroup as NonNullable<ChatMessage["ownedGroup"]>;
+  const out = messages.slice();
+  out[idx] = {
+    ...ownedGroupRow(ownerId, eventType, prev.timestamp, group.count + 1, [...group.payloads, payload]),
+    id: prev.id,
+  };
+  return out;
+}
+
+/**
+ * Late owner: replace the raw rows of every type `owners` now claim with one
+ * group row per type at the position of the type's first row. Pure; returns
+ * the SAME state when nothing matches. Used when a runtime plugin registers
+ * `eventTypes` after events of those types were reduced as unowned.
+ * See change: decouple-plugins-from-core (design D5 item 4, "Late owner").
+ */
+export function regroupOwnedEvents(state: SessionState, owners: readonly EventTypeOwner[]): SessionState {
+  const groups = new Map<string, { ownerId: string; first: number; count: number; payloads: unknown[] }>();
+  state.messages.forEach((m, i) => {
+    if (m.role !== "rawEvent" || m.ownedGroup || m.toolName === undefined) return;
+    const owner = matchEventTypeOwner(owners, m.toolName);
+    if (!owner) return;
+    let payload: unknown = m.content;
+    try {
+      payload = JSON.parse(m.content);
+    } catch {
+      /* keep the raw text */
+    }
+    const g = groups.get(m.toolName);
+    if (g) {
+      g.count += 1;
+      g.payloads.push(payload);
+    } else {
+      groups.set(m.toolName, { ownerId: owner.ownerId, first: i, count: 1, payloads: [payload] });
+    }
+  });
+  if (groups.size === 0) return state;
+  const messages: ChatMessage[] = [];
+  state.messages.forEach((m, i) => {
+    const g = m.role === "rawEvent" && !m.ownedGroup && m.toolName !== undefined ? groups.get(m.toolName) : undefined;
+    if (!g) {
+      messages.push(m);
+    } else if (g.first === i) {
+      messages.push(ownedGroupRow(g.ownerId, m.toolName as string, m.timestamp, g.count, g.payloads));
+    }
+  });
+  return { ...state, messages };
+}
+
+/**
+ * Apply one carried gap event (`plugin_event_carry`) through ONLY the named
+ * plugin's slice reducer and `onSessionEvent` finalizer, mirroring the slice
+ * branch of {@link reduceEvent}. No chat row is created and nothing but plugin
+ * state (and an existing tool row the finalizer settles) changes. Returns the
+ * same state when the plugin is disabled or the event is not its own.
+ * See change: move-subagents-to-plugin (D2).
+ */
+export function reduceCarriedEvent(state: SessionState, pluginId: string, event: DashboardEvent): SessionState {
+  const { slice, finalizers } = findPluginSessionReducers<SessionState>(pluginId);
+  if (!slice?.eventTypes.some((p) => matchesEventTypePattern(p, event.eventType))) return state;
+  for (const finalizer of finalizers) {
+    const settled = finalizer.onSessionEvent?.(state, event, finalizerOpts(false));
+    if (settled) return settled;
+  }
+  return slice.reduce(state, event, { isLive: false });
 }
 
 export function reduceEvent(
@@ -1859,7 +1888,22 @@ export function reduceEvent(
   opts?: { isLive?: boolean },
 ): SessionState {
   const isLive = opts?.isLive === true;
-  const next = { ...state, toolCalls: new Map(state.toolCalls) };
+  const next = { ...state };
+  let ownedToolCalls: SessionState["toolCalls"] | undefined;
+  // Ownership belongs only to this reduction. Publishing a state to a plugin,
+  // prior snapshot or nested reducer ends exclusivity, even if it returns that
+  // same map. Helpers replace entries/nested arrays, never mutate shared values.
+  const writeToolCalls = () => {
+    if (ownedToolCalls !== next.toolCalls) {
+      next.toolCalls = new Map(next.toolCalls);
+      ownedToolCalls = next.toolCalls;
+    }
+    return next.toolCalls;
+  };
+  const shareToolCalls = () => {
+    ownedToolCalls = undefined;
+    return next;
+  };
   const data = event.data;
 
   switch (event.eventType) {
@@ -1933,21 +1977,17 @@ export function reduceEvent(
       // set lastError on failure. See change: retry-forever-with-stop-control.
       next.retryState = undefined;
       next.retryCancelled = undefined;
-      // A foreground Agent call cannot outlive its parent's settle: finalize any
-      // card still spinning (its end was lost). Known terminal subagent → its
-      // outcome; otherwise a neutral heal. See change:
-      // finalize-agent-card-on-subagent-stop (D4).
+      // Every enabled plugin finalizer gets `onTurnSettled`: a tool call cannot outlive
+      // its parent's settle, so each finalizes (or neutrally heals) the rows it owns whose
+      // end was lost. See change: finalize-agent-card-on-subagent-stop (D4),
+      // move-subagents-to-plugin (D8).
       {
-        let healed: SessionState = next;
-        for (const idx of findEligibleAgentRows(next)) {
-          const m = healed.messages[idx];
-          const agentId = typeof m.toolDetails?.agentId === "string" ? m.toolDetails.agentId : undefined;
-          const sub = agentId ? healed.subagents.get(agentId) : undefined;
-          healed =
-            sub && (sub.status === "completed" || sub.status === "failed")
-              ? finalizeAgentRowFromSubagent(healed, m.toolCallId!, sub, "turn_settled", event.timestamp)
-              : neutralSettleAgentRow(healed, idx, event.timestamp);
+        let healed: SessionState = shareToolCalls();
+        for (const finalizer of listToolRowFinalizers<SessionState>()) {
+          healed = finalizer.onTurnSettled?.(healed, event, finalizerOpts(isLive)) ?? healed;
         }
+        // Generic fallback: no finalizer (plugin disabled) or a declining one.
+        healed = neutralSettleRunningRows(healed, event.timestamp);
         if (healed !== next) return healed;
       }
       break;
@@ -2074,7 +2114,7 @@ export function reduceEvent(
       // Live nested-call record rides the root's toolResult message.
       // See change: render-nested-tool-calls (D1).
       if (msg?.role === "toolResult" && typeof msg.toolCallId === "string" && msg.nestedCalls !== undefined) {
-        mergeRecordIntoRoot(next, msg.toolCallId, msg.nestedCalls);
+        mergeRecordIntoRoot(next, msg.toolCallId, msg.nestedCalls, writeToolCalls);
       }
       if (msg?.role === "assistant") {
         // Reset the per-message flush flag at the start of every assistant
@@ -2283,7 +2323,7 @@ export function reduceEvent(
       // Live nested-call record rides the root's toolResult message.
       // See change: render-nested-tool-calls (D1).
       if (msg?.role === "toolResult" && typeof msg.toolCallId === "string" && msg.nestedCalls !== undefined) {
-        mergeRecordIntoRoot(next, msg.toolCallId, msg.nestedCalls);
+        mergeRecordIntoRoot(next, msg.toolCallId, msg.nestedCalls, writeToolCalls);
       }
       if (msg?.role === "custom") {
         // Custom MESSAGE row (pi.sendMessage) — change:
@@ -2291,11 +2331,11 @@ export function reduceEvent(
         // false` exclusion (D5): pi normalizes content but NOT display, so
         // an untyped extension omitting the flag yields undefined — which
         // RENDERS (absent flag = meant to be seen; a truthiness check would
-        // silently drop it). `display: false` is LLM-context-only. flow-event
-        // is refused for parity with the custom_entry arm (E8; label-
-        // spoofing guard).
+        // silently drop it). `display: false` is LLM-context-only. A
+        // plugin-declared entry type is refused for parity with the
+        // custom_entry arm (E8; label-spoofing guard).
         if (msg.display === false) break;
-        if (msg.customType === "flow-event") break;
+        if (typeof msg.customType === "string" && isPluginEntryType(msg.customType)) break;
         next.messages = [
           ...next.messages,
           {
@@ -2309,7 +2349,9 @@ export function reduceEvent(
             ...(typeof msg.groupId === "string" && msg.groupId !== "" ? { groupId: msg.groupId } : {}),
             // Extraction first, truncation second, AT ROW CREATION — live and
             // replay render identically (D4).
-            content: truncateOutputForDisplay(extractCustomEntryBody(msg.content)),
+            content: truncateOutputForDisplay(extractCustomEntryBody(
+              typeof msg.customType === "string" ? projectCustomEntryContent(msg.customType, msg.content) : msg.content,
+            )),
             timestamp: event.timestamp,
             // entryId/nonce deliberately NOT stamped: bridge id resolution is
             // unreliable for custom messages (no entry_persisted correlation
@@ -2493,14 +2535,15 @@ export function reduceEvent(
       // render-inline-reasoning-and-custom-entries. Same row shape as the
       // message_end role=custom arm, so rendering is single-sourced (D1).
       // Defense-in-depth (E8): the bridge AND state-replay already exclude
-      // `flow-event` (pi-flows owns its card); the reducer refuses it too, so
-      // a future forward path cannot double-render flow runs.
+      // plugin-declared entry types (the owning plugin renders its card); the
+      // reducer refuses them too, so a future forward path cannot double-render.
+      // See change: update-flows-plugin (D3).
       const customType = typeof data.customType === "string" && data.customType !== ""
         ? data.customType
         : "custom";
       // The native undo extension persists this control marker to retain the
       // selected branch. Its text is the withdrawn prompt, not a new chat row.
-      if (customType === "flow-event" || customType === "dashboard_undo_last") break;
+      if (isPluginEntryType(customType) || customType === "dashboard_undo_last") break;
       const entryId = typeof data.entryId === "string" ? data.entryId : undefined;
       const groupId = typeof data.groupId === "string" && data.groupId !== "" ? data.groupId : undefined;
       next.messages = [
@@ -2513,7 +2556,7 @@ export function reduceEvent(
           // the catch-all `other` group.
           ...(groupId ? { groupId } : {}),
           // Extraction first, truncation second, AT ROW CREATION (D4).
-          content: truncateOutputForDisplay(extractCustomEntryBody(data.data)),
+          content: truncateOutputForDisplay(extractCustomEntryBody(projectCustomEntryContent(customType, data.data))),
           timestamp: event.timestamp,
           // The entryId arrives IN the event payload (bridge/replay both know
           // it exactly), so it is reliable here — unlike the live message_end
@@ -2528,7 +2571,7 @@ export function reduceEvent(
       // Nested call: attach to its root; no row, no flush, no currentTool.
       // See change: render-nested-tool-calls (D1).
       if (isNestedToolEvent(data)) {
-        reduceNestedToolEvent(next, event);
+        reduceNestedToolEvent(next, event, writeToolCalls);
         break;
       }
       const toolCallId = data.toolCallId as string;
@@ -2556,7 +2599,7 @@ export function reduceEvent(
         );
       }
       const args = data.args as Record<string, unknown> | undefined;
-      next.toolCalls.set(toolCallId, {
+      writeToolCalls().set(toolCallId, {
         toolCallId,
         toolName,
         args,
@@ -2619,16 +2662,37 @@ export function reduceEvent(
 
     case "tool_execution_update": {
       if (isNestedToolEvent(data)) {
-        reduceNestedToolEvent(next, event);
+        reduceNestedToolEvent(next, event, writeToolCalls);
         break;
       }
       const toolCallId = data.toolCallId as string;
       const partialResult = data.partialResult;
+      const rowIdx = next.messages.findLastIndex((m) => m.toolCallId === toolCallId);
+      // Agent rows: the registered finalizer owns the subagent half of this tick. It
+      // gets the pre-event state (`prior`, shared immutable `toolCalls`) so it can tell a row
+      // the reopen/revive below restored from one that was already running, and undo
+      // the revive for a subagent it records as terminal.
+      const finalizer =
+        rowIdx !== -1 ? findToolRowFinalizer<SessionState>(next.messages[rowIdx].toolName ?? "") : undefined;
+      const prior: SessionState | undefined = finalizer ? { ...shareToolCalls() } : undefined;
+      // Any top-level tick — with or without a partial result — revives an elided row.
+      // See change: fix-backfill-elides-live-tools (D3).
+      if (rowIdx !== -1 && next.messages[rowIdx].toolStatus === "elided") {
+        next.messages = [...next.messages];
+        reviveElidedRow(next, rowIdx);
+        // No structured partial result → the structured arm below never asks the
+        // finalizer, yet a revive for a subagent it records as terminal must still be
+        // undone (missing or plain-string `partialResult`).
+        if (!partialResult || typeof partialResult !== "object") {
+          const finalized = finalizer?.onToolExecution?.(shareToolCalls(), event, { ...finalizerOpts(isLive), prior });
+          if (finalized) return finalized;
+        }
+      }
       if (partialResult) {
-        const idx = next.messages.findLastIndex((m) => m.toolCallId === toolCallId);
+        const idx = rowIdx;
         if (idx !== -1) {
           next.messages = [...next.messages];
-          reopenSessionEndedRow(next, idx, toolCallId, partialResult);
+          reopenSessionEndedRow(next, idx, toolCallId, writeToolCalls);
           // Structured partialResult (e.g. Agent tool sends { content, details })
           if (typeof partialResult === "object" && partialResult !== null) {
             const structured = partialResult as Record<string, unknown>;
@@ -2648,87 +2712,26 @@ export function reduceEvent(
               ...(details ? { toolDetails: details } : {}),
             };
 
-            // Durable live hydration of the subagent inspector map. The Agent
-            // tool's partial `details` carry the full running snapshot
-            // (entries[], status, tokens…) on every ~250ms tick and ride this
-            // DURABLE message channel, which survives the WS back-pressure /
-            // bridge-not-ready loss that silently drops the ephemeral
-            // `subagent_*` event_forward frames. Mirror the tool_execution_end
-            // backfill (below) so the map is fed live from this channel too,
-            // not only at completion — otherwise expand/popout shows "Subagent
-            // not found" for the whole run under load. Self-selecting: only the
-            // Agent tool's details carry `agentId`.
-            // See change: fix-subagent-live-detail-durable-hydration.
-            const liveAgentId =
-              next.messages[idx].toolName === "Agent" && details && typeof details.agentId === "string"
-                ? (details.agentId as string)
-                : undefined;
-            if (liveAgentId) {
-              next.subagents = new Map(next.subagents);
-              const existingSub = next.subagents.get(liveAgentId);
-              const isTerminal = existingSub?.status === "completed" || existingSub?.status === "failed";
-              const tokensUsage = details!.tokensUsage as SubagentState["tokens"] | undefined;
-              const patch: Partial<SubagentState> = {
-                // Never regress a terminal state a late/reordered partial races.
-                ...(isTerminal ? {} : { status: "running" }),
-                ...(tokensUsage !== undefined ? { tokens: tokensUsage } : {}),
-                ...readSubagentDetails(details),
-              };
-              const merged: SubagentState = {
-                id: liveAgentId,
-                type:
-                  existingSub?.type ??
-                  (typeof details!.subagentType === "string" ? (details!.subagentType as string) : "unknown"),
-                description:
-                  existingSub?.description ??
-                  (typeof details!.description === "string" ? (details!.description as string) : ""),
-                ...existingSub,
-                ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)),
-              } as SubagentState;
-              // The heal marker records why the CURRENT terminal status exists;
-              // a running write drops it. See change:
-              // fix-replay-fabricates-orphan-end-for-live-calls (D5).
-              if (!isTerminal) delete merged.healedBy;
-              setSubagentState(next.subagents, merged);
+            // A heal-settled card (`turn_settled`) is not reopened by a late tick: keep the
+            // prior terminal fields, let the rest (stats) merge. (Row-only; the subagents
+            // plugin keeps a card of a finished subagent terminal the same way.)
+            // See change: finalize-agent-card-on-subagent-stop (D5).
+            if (finalizer && priorRow.toolStatus !== "running" && priorRow.toolDetails?.healedBy === "turn_settled") {
+              const kept: Record<string, unknown> = { ...(next.messages[idx].toolDetails ?? {}) };
+              for (const key of ["status", "error", ...HEAL_ONLY_DETAIL_KEYS]) {
+                if (priorRow.toolDetails && key in priorRow.toolDetails) kept[key] = priorRow.toolDetails[key];
+                else delete kept[key];
+              }
+              next.messages[idx] = { ...next.messages[idx], result: priorRow.result, toolDetails: kept };
             }
 
-            // A finished subagent's card is not reopened by a late tick: keep
-            // the prior terminal fields, let the rest (stats) merge.
-            // See change: finalize-agent-card-on-subagent-stop (D5).
-            if (priorRow.toolName === "Agent" && priorRow.toolStatus !== "running") {
-              const priorAgentId =
-                typeof priorRow.toolDetails?.agentId === "string" ? priorRow.toolDetails.agentId : liveAgentId;
-              const priorSub = priorAgentId ? next.subagents.get(priorAgentId) : undefined;
-              // A `session_ended` orphan-close backfills the subagent as failed
-              // itself, so that status is not knowledge. Such a row was already
-              // reopened above by `reopenSessionEndedRow` (D6), so this branch
-              // only sees it when the reopen did not apply.
-              const priorHeal = priorRow.toolDetails?.healedBy;
-              const subFinished =
-                priorHeal !== "session_ended" && (priorSub?.status === "completed" || priorSub?.status === "failed");
-              if (subFinished || priorHeal === "turn_settled") {
-                const kept: Record<string, unknown> = { ...(next.messages[idx].toolDetails ?? {}) };
-                for (const key of ["status", "error", ...HEAL_ONLY_DETAIL_KEYS]) {
-                  if (priorRow.toolDetails && key in priorRow.toolDetails) kept[key] = priorRow.toolDetails[key];
-                  else delete kept[key];
-                }
-                next.messages[idx] = { ...next.messages[idx], result: priorRow.result, toolDetails: kept };
-              }
-            } else if (liveAgentId) {
-              // The row just learned an agent id whose subagent already stopped.
-              // See change: finalize-agent-card-on-subagent-stop (D3b).
-              // Subagent state first: the common running tick does no scan.
-              const sub = next.subagents.get(liveAgentId);
-              if (
-                sub &&
-                (sub.status === "completed" || sub.status === "failed") &&
-                priorRow.toolStatus === "running" &&
-                priorRow.role === "toolResult" &&
-                next.toolCalls.get(toolCallId)?.status === "running"
-              ) {
-                return finalizeAgentRowFromSubagent(next, toolCallId, sub, "subagent_stopped", event.timestamp);
-              }
-            }
+            // Durable live hydration of the subagent inspector map + the late-tick block
+            // (a finished subagent keeps its card terminal; finalize on a newly learned
+            // stopped subagent) are the Agent finalizer's. None registered, or it declines
+            // → no plugin state is written.
+            // See change: fix-subagent-live-detail-durable-hydration, decouple-plugins-from-core (4.6).
+            const finalized = finalizer?.onToolExecution?.(shareToolCalls(), event, { ...finalizerOpts(isLive), prior });
+            if (finalized) return finalized;
           } else {
             // Plain string partialResult (standard tools)
             next.messages[idx] = {
@@ -2743,7 +2746,7 @@ export function reduceEvent(
 
     case "tool_execution_end": {
       if (isNestedToolEvent(data)) {
-        reduceNestedToolEvent(next, event);
+        reduceNestedToolEvent(next, event, writeToolCalls);
         break;
       }
       const toolCallId = data.toolCallId as string;
@@ -2763,7 +2766,7 @@ export function reduceEvent(
         break;
       }
       if (existing) {
-        next.toolCalls.set(toolCallId, {
+        writeToolCalls().set(toolCallId, {
           ...existing,
           status: (data.isError as boolean) ? "error" : "complete",
         });
@@ -2853,97 +2856,29 @@ export function reduceEvent(
       // nested record, then close any still-running nested entry. An orphan end
       // (no row, no map entry) creates nothing.
       // See change: render-nested-tool-calls (D1, D3).
-      if (data.nestedCalls !== undefined) mergeRecordIntoRoot(next, toolCallId, data.nestedCalls);
+      if (data.nestedCalls !== undefined) mergeRecordIntoRoot(next, toolCallId, data.nestedCalls, writeToolCalls);
       {
         const nestedList = nestedListOf(next, toolCallId);
         const closed = closeRunningNested(nestedList);
-        if (closed !== nestedList) writeNested(next, toolCallId, closed);
+        if (closed !== nestedList) writeNested(next, toolCallId, closed, writeToolCalls);
       }
 
-      // Subagent backfill: when this tool_execution_end refers to a completed
-      // Agent run (toolName === "Agent" + details.agentId), also write to
-      // next.subagents so `/resume` and page-refresh re-hydrate the inspector
-      // map. Live `subagent_*` events normally populate this map, but
-      // state-replay.ts does NOT synthesize them — it only re-emits the
-      // tool_execution_end. Without this branch, expand/popout for completed
-      // subagents shows "Subagent not found" after refresh.
-      //
-      // Merge semantics preserve prior non-undefined fields (live
-      // subagent_completed could arrive before or after this backfill),
-      // making the two paths commutative.
-      //
-      // See change: add-subagent-inspector §12 and design.md Decision 7.
+      // Subagent backfill: a `tool_execution_end` of a completed Agent run
+      // (details.agentId) also feeds the owning plugin's state so `/resume` and
+      // page-refresh re-hydrate the inspector map (state-replay re-emits only
+      // the end, never the live frames). That write belongs to the owning
+      // plugin's registered Agent finalizer (merge keeps prior non-undefined
+      // fields so live and replay commute; a `healedBy` end never changes a
+      // terminal subagent; heal provenance recorded/cleared). None registered,
+      // or it declines → the row is finalized above and no plugin state is written.
+      // See change: add-subagent-inspector §12 and design.md Decision 7,
+      // decouple-plugins-from-core (4.6).
       {
         const toolName = data.toolName as string | undefined;
-        const endDetails = data.details as Record<string, unknown> | undefined;
-        const agentId =
-          endDetails && typeof endDetails.agentId === "string" ? endDetails.agentId : undefined;
-        const existingBackfillSub = agentId ? next.subagents.get(agentId) : undefined;
-        const subagentIsTerminal =
-          existingBackfillSub?.status === "completed" || existingBackfillSub?.status === "failed";
-        // The patch below sets `status` unconditionally and is spread AFTER
-        // `existingSub`, so a synthesized end would overwrite a REAL
-        // `completed` subagent with `failed` — reachable whenever
-        // `subagent_completed` arrived but the process died before the Agent
-        // tool's own end. A heal only reduces a non-terminal subagent.
-        // See change: heal-orphaned-tool-cards-on-session-end (design D4).
-        if (toolName === "Agent" && agentId && !(healedBy !== undefined && subagentIsTerminal)) {
-          const isError = data.isError as boolean;
-          const resultStr = typeof data.result === "string" ? (data.result as string) : undefined;
-          const detailError =
-            endDetails && typeof endDetails.error === "string"
-              ? (endDetails.error as string)
-              : undefined;
-          const durationMs =
-            endDetails && typeof endDetails.durationMs === "number"
-              ? (endDetails.durationMs as number)
-              : undefined;
-          const tokensUsage = endDetails?.tokensUsage as SubagentState["tokens"] | undefined;
-          const toolUses =
-            endDetails && typeof endDetails.toolUses === "number"
-              ? (endDetails.toolUses as number)
-              : undefined;
-          const detailsPatch = readSubagentDetails(endDetails);
-
-          // Build the patch with the explicit-fields-take-precedence rule.
-          const patch: Partial<SubagentState> = {
-            status: isError ? "failed" : "completed",
-            ...(resultStr && !isError ? { result: resultStr } : {}),
-            ...(isError ? { error: resultStr ?? detailError } : {}),
-            ...(durationMs !== undefined ? { durationMs } : {}),
-            ...(tokensUsage !== undefined ? { tokens: tokensUsage } : {}),
-            ...(toolUses !== undefined ? { toolUses } : {}),
-            ...detailsPatch,
-          };
-
-          next.subagents = new Map(next.subagents);
-          const existingSub = next.subagents.get(agentId);
-          // mergeNonUndefined semantics: preserve prior non-undefined fields
-          // rather than overwrite with undefined. This makes live + replay
-          // paths commutative regardless of arrival order.
-          const merged: SubagentState = {
-            id: agentId,
-            type:
-              existingSub?.type ??
-              (typeof endDetails?.subagentType === "string"
-                ? (endDetails.subagentType as string)
-                : "unknown"),
-            description:
-              existingSub?.description ??
-              (typeof endDetails?.description === "string"
-                ? (endDetails.description as string)
-                : ""),
-            ...existingSub,
-            ...Object.fromEntries(
-              Object.entries(patch).filter(([, v]) => v !== undefined),
-            ),
-          } as SubagentState;
-          // Record which heal produced this terminal; a real end clears it.
-          // See change: fix-replay-fabricates-orphan-end-for-live-calls (D5).
-          if (typeof healedBy === "string" && healedBy) merged.healedBy = healedBy;
-          else delete merged.healedBy;
-          setSubagentState(next.subagents, merged);
-        }
+        const finalized = toolName
+          ? findToolRowFinalizer<SessionState>(toolName)?.onToolExecution?.(shareToolCalls(), event, finalizerOpts(isLive))
+          : undefined;
+        if (finalized) return finalized;
       }
       break;
     }
@@ -3157,7 +3092,10 @@ export function reduceEvent(
       // transitions the most recent matching started row in place, instead of
       // appending a duplicate. Keeps chat clean for started → terminal pairs.
       // See change: fix-extension-slash-commands-in-dashboard.
-      if (status === "completed" || status === "error") {
+      // `started` also takes over a pending `deferred` row of the same command
+      // (a queued /reload firing), so one row walks deferred → started →
+      // terminal. See change: fix-reload-during-run.
+      if (status === "completed" || status === "error" || status === "started") {
         let replaced = false;
         const updated = next.messages.slice();
         for (let i = updated.length - 1; i >= 0; i--) {
@@ -3165,7 +3103,7 @@ export function reduceEvent(
           if (
             m?.role === "commandFeedback" &&
             m?.args?.command === command &&
-            m?.args?.status === "started"
+            (status === "started" ? m?.args?.status === "deferred" : m?.args?.status === "started" || m?.args?.status === "deferred")
           ) {
             updated[i] = {
               ...m,
@@ -3195,129 +3133,11 @@ export function reduceEvent(
       break;
     }
 
-    case "subagent_created": {
-      const id = data.id as string;
-      const details = (data.details as Record<string, unknown> | undefined) ?? undefined;
-      next.subagents = new Map(next.subagents);
-      setSubagentState(next.subagents, {
-        id,
-        type: data.type as string ?? "unknown",
-        description: data.description as string ?? "",
-        status: "created",
-        ...readSubagentDetails(details),
-      });
-      break;
-    }
-
-    case "subagent_started": {
-      const id = data.id as string;
-      const details = (data.details as Record<string, unknown> | undefined) ?? undefined;
-      next.subagents = new Map(next.subagents);
-      const existing = next.subagents.get(id);
-      setSubagentState(next.subagents, {
-        ...(existing ?? { id, type: data.type as string ?? "unknown", description: data.description as string ?? "" }),
-        status: "running",
-        healedBy: undefined,
-        startedAt: existing?.startedAt ?? (typeof event.timestamp === "number" ? event.timestamp : Date.now()),
-        ...readSubagentDetails(details),
-      });
-      break;
-    }
-
-    case "subagent_completed":
-    case "subagent_failed": {
-      const id = data.id as string;
-      const details = (data.details as Record<string, unknown> | undefined) ?? undefined;
-      const existingSubagent = next.subagents.get(id);
-      // Same rule as the Agent backfill: a synthesized heal never regresses a
-      // subagent that already reported a real terminal state.
-      // See change: heal-orphaned-tool-cards-on-session-end (design D4).
-      if (
-        data.healedBy !== undefined &&
-        (existingSubagent?.status === "completed" || existingSubagent?.status === "failed")
-      ) {
-        break;
-      }
-      next.subagents = new Map(next.subagents);
-      const existing = existingSubagent;
-      setSubagentState(next.subagents, {
-        ...(existing ?? { id, type: data.type as string ?? "unknown", description: data.description as string ?? "" }),
-        status: event.eventType === "subagent_completed" ? "completed" : "failed",
-        // Heal provenance (D5): set by a synthesized terminal, cleared by a real one.
-        healedBy: typeof data.healedBy === "string" && data.healedBy ? data.healedBy : undefined,
-        result: data.result as string | undefined,
-        error: data.error as string | undefined,
-        durationMs: data.durationMs as number | undefined,
-        tokens: data.tokens as SubagentState["tokens"],
-        toolUses: data.toolUses as number | undefined,
-        ...readSubagentDetails(details),
-        liveBlock: undefined,
-      });
-      // The subagent stopped: finalize its Agent card even if the tool's own end
-      // was lost. Propagates the trigger's heal marker (e.g. `session_ended`).
-      // See change: finalize-agent-card-on-subagent-stop (D3a).
-      if (typeof id === "string") {
-        const [idx] = findEligibleAgentRows(next, id);
-        const sub = next.subagents.get(id);
-        if (idx !== undefined && sub) {
-          const healedBy = typeof data.healedBy === "string" && data.healedBy ? data.healedBy : "subagent_stopped";
-          return finalizeAgentRowFromSubagent(next, next.messages[idx].toolCallId!, sub, healedBy, event.timestamp);
-        }
-      }
-      break;
-    }
-
-    // One finished timeline step from the producer's entry stream (≥ 0.3.0),
-    // forwarded by the subagents plugin's bridge declaration. Placed at its
-    // stable `index` (duplicate index ignored); a `blockId` closes that
-    // in-progress block. See change: add-plugin-bridge-contributions (D7).
-    case "subagent_entry": {
-      const agentId = data.agentId;
-      const index = data.index;
-      const entry = data.entry;
-      if (typeof agentId !== "string" || typeof index !== "number" || !Number.isInteger(index) || index < 0) break;
-      if (!entry || typeof entry !== "object") break;
-      const existing = next.subagents.get(agentId);
-      const blockId = typeof data.blockId === "number" ? data.blockId : undefined;
-      if (existing?.entries?.[index] && blockId === undefined) break; // duplicate
-      next.subagents = new Map(next.subagents);
-      const entries = existing?.entries ? [...existing.entries] : [];
-      if (!entries[index]) entries[index] = entry as SubagentTimelineEntry;
-      let liveBlock = existing?.liveBlock;
-      let closedBlockMax = existing?.closedBlockMax;
-      if (blockId !== undefined) {
-        closedBlockMax = Math.max(closedBlockMax ?? -1, blockId);
-        if (liveBlock && liveBlock.blockId <= blockId) liveBlock = undefined;
-      }
-      setSubagentState(next.subagents, {
-        ...(existing ?? { id: agentId, type: "unknown", description: "", status: "running" }),
-        entries,
-        liveBlock,
-        closedBlockMax,
-      });
-      break;
-    }
-
-    // One append-only piece of the subagent's in-progress block (producer
-    // ≥ 0.4.0). See change: add-plugin-bridge-contributions (D7).
-    case "subagent_delta": {
-      const agentId = data.agentId;
-      const blockId = data.blockId;
-      const offset = data.offset;
-      const kind = data.kind;
-      if (typeof agentId !== "string") break;
-      if (typeof blockId !== "number" || !Number.isInteger(blockId) || blockId < 0) break;
-      if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0) break;
-      if (kind !== "thinking" && kind !== "text") break;
-      const text = typeof data.text === "string" ? data.text : "";
-      const existing = next.subagents.get(agentId);
-      const liveBlock = applyLiveBlockPiece(existing, { blockId, kind, offset, text });
-      if (!liveBlock || liveBlock === existing?.liveBlock) break;
-      next.subagents = new Map(next.subagents);
-      setSubagentState(next.subagents, {
-        ...(existing ?? { id: agentId, type: "unknown", description: "", status: "running" }),
-        liveBlock,
-      });
+    case "btw_state": {
+      // Replayed side-thread snapshot (state-replay core path): thread + staleness
+      // only, and NEVER a chat row. See change: add-btw-side-thread.
+      const snapshot = (data as { state?: BtwStateSnapshot }).state;
+      if (snapshot && typeof snapshot === "object") return applyBtwReplay(next, snapshot);
       break;
     }
 
@@ -3394,22 +3214,31 @@ export function reduceEvent(
     }
 
     default: {
-      // Flow / architect events flow through the plugin's own reducer
-      // via useSessionEvents in flows-plugin. The shell ignores them
-      // here; the plugin runtime mirrors msg.event into the per-session
-      // events store from useMessageHandler.ts so plugin contributions
-      // re-render in response. Anything not recognised by any plugin's
-      // reducer falls through to the rawEvent message rendering, which
-      // shows up as an expandable JSON block in the chat. See change:
-      // pluginize-flows-via-registry.
-      const isFlow = event.eventType.startsWith("flow_");
-      // Native subagent monitoring is a projection, not chat content. The
-      // bridge emits `native_subagents_snapshot` for the panel/event store;
-      // appending every snapshot here produced one raw JSON card per refresh
-      // (the idle-session spam this guards against). `native_subagents_*`
-      // still reaches the plugin-runtime event store via useMessageHandler.
-      const isNativeSubagents = event.eventType.startsWith("native_subagent");
-      if (!isFlow && !isNativeSubagents) {
+      // Anything no arm and no slice consumed. An event type a plugin manifest
+      // declares in `eventTypes` folds into ONE group row per type (placed at
+      // the type's first event, count updated in place, payloads capped); any
+      // other type keeps the expandable raw-event row. Ownership is a reducer
+      // input; availability is NOT — the chat view decides at render time
+      // whether a group row shows (design D5 item 4, R8).
+      // See change: decouple-plugins-from-core.
+      //
+      // A slice an ENABLED plugin registered for this type runs first (the owning
+      // plugin's slice); its
+      // reduce is pure and returns the state it was given when nothing changed.
+      // A disabled plugin has no slice, so its events fold into the group row.
+      //
+      // The owner's finalizer (resolved from the event type's ownership, never a tool
+      // name) settles a slice-owned event that ends a tool row and declines the rest;
+      // a decline leaves the slice to reduce. See change: move-subagents-to-plugin (D8).
+      const slice = findSessionEventReducer<SessionState>(event.eventType);
+      if (slice) {
+        const settled = findFinalizerForEventType<SessionState>(event.eventType)?.onSessionEvent?.(shareToolCalls(), event, finalizerOpts(isLive));
+        return settled ?? slice.reduce(shareToolCalls(), event, { isLive });
+      }
+      const owner = ownerOfEventType(event.eventType);
+      if (owner) {
+        next.messages = foldIntoOwnedGroup(next.messages, owner.ownerId, event.eventType, event.timestamp, event.data);
+      } else if (!event.eventType.startsWith("native_subagent")) {
         next.messages = [...next.messages, {
           id: `raw-${event.eventType}-${event.timestamp}-${next.messages.length}`,
           role: "rawEvent" as const,

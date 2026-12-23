@@ -21,7 +21,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerPluginContext } from "@blackbelt-technology/dashboard-plugin-runtime/server";
 import type { DashboardSession } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import { registerPlugin } from "../index.js";
+import registerPlugin from "../index.js";
 
 /** Controllable fake ServerPluginContext with vi.fn() seams + captured subs. */
 function makeFakeCtx(opts: { knownCwds: string[] }) {
@@ -249,17 +249,26 @@ describe("goal-plugin composition root (fake ctx)", () => {
     // A passing snapshot from the driver: verdict recorded + status projected.
     handlers.forEach((h2) => h2({ sessionId: "s1", payload: { status: "active", verdict: "pass", turnsUsed: 1 } }));
     await settle();
-    let res = await app.inject({ method: "GET", url: `/api/folders/goals?cwd=${encodeURIComponent(cwd)}` });
-    let record = (JSON.parse(res.payload).data as Array<Record<string, unknown>>).find((r) => r.id === goalId)!;
-    expect(record.status).toBe("pursuing");
-    expect(record.totalTurnsUsed).toBe(1);
+    // Poll instead of trusting the settle budget: the store write is real fs I/O
+    // and still lagged settle() on a loaded CI runner (nightly 2026-10-20).
+    // vi.waitFor runs on real timers, unaffected by the faked clock.
+    await vi.waitFor(
+      async () => {
+        await flush();
+        const res = await app.inject({ method: "GET", url: `/api/folders/goals?cwd=${encodeURIComponent(cwd)}` });
+        const record = (JSON.parse(res.payload).data as Array<Record<string, unknown>>).find((r) => r.id === goalId)!;
+        expect(record.status).toBe("pursuing");
+        expect(record.totalTurnsUsed).toBe(1);
+      },
+      { timeout: 5_000, interval: 50 },
+    );
 
     // A legacy cap does not stop progress or change the saved record.
     handlers.forEach((h2) => h2({ sessionId: "s1", payload: { status: "active", verdict: "pass", turnsUsed: 5 } }));
     await settle();
     expect(h.mocks.sendToSession).not.toHaveBeenCalledWith("s1", "/goal pause");
-    res = await app.inject({ method: "GET", url: `/api/folders/goals?cwd=${encodeURIComponent(cwd)}` });
-    record = (JSON.parse(res.payload).data as Array<Record<string, unknown>>).find((r) => r.id === goalId)!;
+    let res = await app.inject({ method: "GET", url: `/api/folders/goals?cwd=${encodeURIComponent(cwd)}` });
+    let record = (JSON.parse(res.payload).data as Array<Record<string, unknown>>).find((r) => r.id === goalId)!;
     expect(record.status).toBe("pursuing");
     expect(record.totalTurnsUsed).toBe(5);
     expect(record.budget).toEqual({ maxTurns: 2 });
@@ -491,14 +500,18 @@ describe("goal-plugin composition root (fake ctx)", () => {
       url: `/api/folders/goals/${goalId}/sessions?cwd=${encodeURIComponent(cwd)}`,
       payload: { spawn: true },
     });
-    // First register: s1 becomes the driver.
+    // First register: s1 becomes the driver. The handover chain ends in a real
+    // fs write (`replaceDriver`) that can outlast settle()'s 150 ms floor on a
+    // loaded CI fork (nightly 11-08/11-20): wait on the stamp, not on time.
     h.captured.sessionResolved.forEach((h2) => h2("s1", { goalId }));
+    await vi.waitFor(() => expect(h.mocks.assignSessionRef).toHaveBeenCalledWith("s1", { goalId }), { timeout: 10_000 });
     await settle();
 
     // The prior driver dies; a respawned s2 registers with the same ref.
     h.sessions.set("s2", { id: "s2", cwd, goalId, status: "active" });
     h.mocks.assignSessionRef.mockClear();
     h.captured.sessionResolved.forEach((h2) => h2("s2", { goalId }));
+    await vi.waitFor(() => expect(h.mocks.assignSessionRef).toHaveBeenCalledWith("s2", { goalId }), { timeout: 10_000 });
     await settle();
 
     // C2e: the OUTGOING driver's in-memory goalId was cleared memory-only.
@@ -545,10 +558,18 @@ describe("goal-plugin composition root (fake ctx)", () => {
 
     expect(h.mocks.sendToSession).not.toHaveBeenCalled();
     expect(h.mocks.assignSessionRef).not.toHaveBeenCalled();
-    const res = await app.inject({ method: "GET", url: `/api/folders/goals?cwd=${encodeURIComponent(cwd)}` });
-    const record = (JSON.parse(res.payload).data as Array<{ id: string; driverSessionId?: string }>).find(
-      (r) => r.id === goalId,
-    )!;
-    expect(record.driverSessionId).toBe("s1");
+    // Poll the persisted record (real fs I/O; it lagged settle() on a loaded CI
+    // runner, as E22 did). vi.waitFor runs on real timers.
+    await vi.waitFor(
+      async () => {
+        await flush();
+        const res = await app.inject({ method: "GET", url: `/api/folders/goals?cwd=${encodeURIComponent(cwd)}` });
+        const record = (JSON.parse(res.payload).data as Array<{ id: string; driverSessionId?: string }>).find(
+          (r) => r.id === goalId,
+        )!;
+        expect(record.driverSessionId).toBe("s1");
+      },
+      { timeout: 5_000, interval: 50 },
+    );
   });
 });

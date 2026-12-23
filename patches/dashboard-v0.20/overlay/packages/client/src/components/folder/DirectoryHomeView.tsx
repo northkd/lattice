@@ -32,8 +32,8 @@ import { useI18n } from "../../lib/i18n/i18n.js";
 import { isFolderPaneId } from "../../lib/layout/folder-pane-id.js";
 import { PopoverBoundaryProvider } from "../../lib/state/PopoverBoundaryContext.js";
 import { AgentSelect } from "../AgentSelect.js";
-import { YoloComposerStrip } from "../access-grant/YoloIndicators.js";
 import { CommandInput } from "../chat/CommandInput.js";
+import { ComposerDock } from "../chat/ComposerDock.js";
 import { EditorPane } from "../editor-pane/EditorPane.js";
 import { ResWorkflowSpawnChoice } from "../research/ResWorkflowSpawnChoice.js";
 import { WorkspaceBillingControls, WorkspaceNavigation } from "../split/WorkspaceNavigation.js";
@@ -97,6 +97,9 @@ export interface DirectoryHomeViewProps {
    */
   researchOpen?: boolean;
 }
+
+/** The folder home has no lanes, so there is nothing to open. */
+const NOOP_OPEN_LANE = () => {};
 
 function folderName(cwd: string): string {
   const trimmed = cwd.replace(/\/+$/, "");
@@ -223,8 +226,9 @@ export function DirectoryHomeView({
       sentDraftRef.current = text;
       const opts = {
         ...(text ? { initialPrompt: text } : {}),
-        ...(effectiveModel ? { model: effectiveModel } : {}),
-        ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
+        // pi only: an ACP agent takes no model / thinking. See change: add-spawn-model-choice (D7).
+        ...(!agent && effectiveModel ? { model: effectiveModel } : {}),
+        ...(!agent && effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
         ...(agent ? { agent } : {}),
         ...extra,
       };
@@ -343,8 +347,9 @@ export function DirectoryHomeView({
 
         <fieldset disabled={composerDisabled} aria-label={t("directoryHome.newSessionIn", { name }, `New session in ${name}`)} className="contents">
         <AgentSelect cwd={cwd} onChange={setAgent} className="mx-3 mb-1 flex items-center gap-2 text-xs" />
-        {/* Active-YOLO strip directly above the composer. See change: fix-yolo-indicator-overflow. */}
-        <YoloComposerStrip cwd={cwd} />
+        {/* Dock with the YOLO footer only (no session, so no lanes), directly above the composer.
+            See change: add-composer-dock (task 8.2). */}
+        <ComposerDock session={undefined} cwd={cwd} openLane={null} onOpenLaneChange={NOOP_OPEN_LANE} />
         <CommandInput
           commands={commands}
           commandsOrigin={commandsOrigin}
@@ -418,6 +423,7 @@ export function DirectoryHomeView({
         <Suspense fallback={null}>
         <LazyWorktreeSpawnDialog
           cwd={cwd}
+          modelChoice="hidden"
           onCancel={() => {
             setWorktreeOpen(false);
             setRunLocation("folder");

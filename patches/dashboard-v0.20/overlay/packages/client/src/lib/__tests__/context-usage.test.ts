@@ -15,7 +15,13 @@ describe("buildContextUsageMap", () => {
     const states = new Map([["s1", { contextUsage: { tokens: 5000, contextWindow: 200000 } }]]);
     const sessions = new Map([["s1", { contextTokens: 999, contextWindow: 999 }]]);
     const map = buildContextUsageMap(states, sessions);
-    expect(map.get("s1")).toEqual({ tokens: 5000, contextWindow: 200000 });
+    expect(map.get("s1")).toEqual({ tokens: 5000, contextWindow: 999 });
+  });
+
+  it("uses the reducer value alone when the session has no window", () => {
+    const states = new Map([["s1", { contextUsage: { tokens: 5000, contextWindow: 200000 } }]]);
+    const sessions = new Map([["s1", { contextTokens: 999 }]]);
+    expect(buildContextUsageMap(states, sessions).get("s1")).toEqual({ tokens: 5000, contextWindow: 200000 });
   });
 
   it("falls back to persisted contextTokens + contextWindow when no live value", () => {

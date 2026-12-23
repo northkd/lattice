@@ -33,11 +33,17 @@ import { Redirect, useRoute, useSearchParams } from "wouter";
 import { buildFolderSettingsUrl } from "../../lib/nav/route-builders.js";
 import { useArchiveRoute } from "../../lib/nav/useArchiveRoute.js";
 import { decodeFolderPath } from "../../lib/util/folder-encoding.js";
+import { SessionResolving } from "../session/SessionNotFound.js";
 
 /** Folder-settings pages the shell will honour; anything else falls back. */
 const VALID_FOLDER_SETTINGS_PAGES = [
-  "instructions",
   "add-ons",
+  "library",
+  "session-cards",
+  "agent-instructions",
+  "folder-access",
+  "addon",
+  "instructions",
   "cards",
   "skills",
   "agents",
@@ -58,7 +64,7 @@ export interface ShellContentRenderers {
   renderDiff: (sessionId: string) => ReactNode;
   renderPiResourceFile: (path: string, title: string) => ReactNode;
   renderPiResourcesRedirect: (cwd: string) => ReactNode;
-  renderFolderSettings: (cwd: string, page: FolderSettingsPage) => ReactNode;
+  renderFolderSettings: (cwd: string, page: FolderSettingsPage, sub: string | null) => ReactNode;
   renderOpenSpecPreview: (cwd: string, changeName: string, artifactId: string) => ReactNode;
   renderFilePreview: (cwd: string, path: string) => ReactNode;
   renderUrlPreview: (url: string) => ReactNode;
@@ -69,7 +75,23 @@ export interface ShellContentRenderers {
   /** `frozen` is true when this tree is a route-backed overlay UNDERLAY, so
    *  the renderer must not consult live route matches. */
   renderSession: (sessionId: string, frozen: boolean) => ReactNode;
-  renderLanding: () => ReactNode;
+  renderLanding: (frozen?: boolean) => ReactNode;
+  /** The not-found / ambiguous state of an unresolved `/session/:id` URL.
+   *  See change: add-session-ui-deep-links-for-agents. */
+  renderSessionNotFound?: (info: { id: string; candidates?: string[]; lookupFailed?: boolean; onRetry: () => void }) => ReactNode;
+}
+
+/**
+ * The resolved state of the live `/session/:id[/diff|/editor]` route, computed
+ * by App's `useSessionRouteResolution`. `ok` carries the canonical held id;
+ * every other status replaces the session surface. Ignored by a frozen underlay.
+ */
+export interface SessionRouteView {
+  status: "none" | "pending" | "ok" | "ambiguous" | "notFound" | "vanished";
+  canonicalId?: string;
+  candidates?: string[];
+  lookupFailed?: boolean;
+  onRetry: () => void;
 }
 
 interface Props extends ShellContentRenderers {
@@ -84,13 +106,40 @@ interface Props extends ShellContentRenderers {
    * be told to skip it. See change: add-route-backed-overlay-dialogs.
    */
   frozen?: boolean;
+  /** Live-route resolution of the session id (see `SessionRouteView`). */
+  sessionRoute?: SessionRouteView;
+}
+
+/**
+ * Not-found / resolving replacement for a session surface whose route id is not
+ * (yet) resolved. `null` when the route is resolved (`ok` / `none`).
+ */
+function renderGatedSession(
+  gate: SessionRouteView,
+  id: string,
+  render: Pick<ShellContentRenderers, "renderSessionNotFound">,
+): ReactNode {
+  if (gate.status === "ok" || gate.status === "none") return null;
+  if (gate.status === "notFound" || gate.status === "ambiguous") {
+    return (
+      <>
+        {render.renderSessionNotFound?.({
+          id,
+          candidates: gate.candidates,
+          lookupFailed: gate.lookupFailed,
+          onRetry: gate.onRetry,
+        }) ?? null}
+      </>
+    );
+  }
+  return <SessionResolving />;
 }
 
 /**
  * Resolves the shell's content branch from the AMBIENT wouter location — live
  * in the normal tree, frozen when rendered as a `RouteBackedOverlay` underlay.
  */
-export function ShellContent({ variant, frozen = false, ...render }: Props) {
+export function ShellContent({ variant, frozen = false, sessionRoute, ...render }: Props) {
   const [openspecPreviewMatch, openspecPreviewParams] = useRoute(
     "/folder/:encodedCwd/openspec/:changeName/:artifactId",
   );
@@ -99,7 +148,7 @@ export function ShellContent({ variant, frozen = false, ...render }: Props) {
   const [specsMatch, specsParams] = useRoute("/folder/:encodedCwd/openspec/specs");
   const [piResourcesMatch, piResourcesParams] = useRoute("/folder/:encodedCwd/pi-resources");
   const [researchMatch, researchParams] = useRoute("/folder/:encodedCwd/research");
-  const [folderSettingsMatch, folderSettingsParams] = useRoute("/folder/:encodedCwd/settings/:page?");
+  const [folderSettingsMatch, folderSettingsParams] = useRoute<{ encodedCwd: string; page?: string; sub?: string }>("/folder/:encodedCwd/settings/:page?/:sub?");
   const [fileViewMatch, fileViewParams] = useRoute("/folder/:encodedCwd/view");
   const [urlViewMatch] = useRoute("/pi-view");
   const [piResourceFileMatch] = useRoute("/pi-resource");
@@ -143,13 +192,20 @@ export function ShellContent({ variant, frozen = false, ...render }: Props) {
   // Desktop guards a run of branches with `!selectedId`; mobile does not.
   const free = variant === "mobile" || !selectedId;
 
+  // Session surfaces: the resolved route replaces the raw id. A frozen underlay
+  // keeps the raw id (its URL was canonicalized before the overlay opened).
+  const gate = !frozen && sessionRoute && selectedId ? sessionRoute : null;
+  const sessionId = gate?.status === "ok" && gate.canonicalId ? gate.canonicalId : selectedId;
+
   if (openspecBoardMatch && openspecBoardCwd) return <>{render.renderOpenSpecBoard(openspecBoardCwd)}</>;
   if (archiveRoute)
     return <>{render.renderArchive(archiveRoute.cwd, archiveRoute.entry ? { entry: archiveRoute.entry, artifact: archiveRoute.artifact } : undefined)}</>;
   if (specsMatch && specsCwd) return <>{render.renderSpecs(specsCwd)}</>;
   // Desktop reaches diff through `selectedId` -> session chat, so it has no
   // diff branch of its own here.
-  if (variant === "mobile" && diffMatch && diffParams?.id) return <>{render.renderDiff(diffParams.id)}</>;
+  const gated = gate && renderGatedSession(gate, selectedId as string, render);
+  if (gated) return gated;
+  if (variant === "mobile" && diffMatch && diffParams?.id) return <>{render.renderDiff(sessionId ?? diffParams.id)}</>;
   if (piResourceFileMatch && piResourceFilePath)
     return <>{render.renderPiResourceFile(piResourceFilePath, piResourceFileTitle)}</>;
   if (piResourcesMatch && piResourcesCwd && free) return <>{render.renderPiResourcesRedirect(piResourcesCwd)}</>;
@@ -157,7 +213,7 @@ export function ShellContent({ variant, frozen = false, ...render }: Props) {
   if (folderSettingsMatch && folderSettingsCwd && free && folderSettingsPageRaw === "packages")
     return <Redirect to={buildFolderSettingsUrl(folderSettingsCwd, "add-ons")} replace />;
   if (folderSettingsMatch && folderSettingsCwd && free)
-    return <>{render.renderFolderSettings(folderSettingsCwd, folderSettingsPage)}</>;
+    return <>{render.renderFolderSettings(folderSettingsCwd, folderSettingsPage, folderSettingsMatch ? folderSettingsParams?.sub ?? null : null)}</>;
   if (openspecPreviewMatch && openspecPreviewCwd && openspecPreviewParams && openspecPreviewParams.changeName !== "archive" && free)
     return (
       <>
@@ -176,6 +232,6 @@ export function ShellContent({ variant, frozen = false, ...render }: Props) {
   if (researchCwd) return <>{render.renderResearch(researchCwd)}</>;
   if (folderHomeCwd && free) return <>{render.renderFolderHome(folderHomeCwd)}</>;
 
-  const session = selectedId ? render.renderSession(selectedId, frozen) : null;
-  return <>{session ?? render.renderLanding()}</>;
+  const session = sessionId ? render.renderSession(sessionId, frozen) : null;
+  return <>{session ?? render.renderLanding(frozen)}</>;
 }

@@ -3,8 +3,18 @@
  * invariants. Totality over the REAL registered route set (core + plugin
  * routes attributed at load) lives in `http-road-classification-live.test.ts`.
  */
-import { hasRouteTier, ROUTE_TIERS, routeTier } from "@blackbelt-technology/pi-dashboard-shared/route-tiers.js";
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { readWorkspaceDeclarations } from "@blackbelt-technology/dashboard-plugin-runtime/server";
+import {
+  clearPluginRouteTiers,
+  hasRouteTier,
+  ROUTE_TIERS,
+  registerPluginRouteTiers,
+  routeTier,
+} from "@blackbelt-technology/pi-dashboard-shared/route-tiers.js";
+import { afterEach, describe, expect, it } from "vitest";
 import { classifyHttpRoad } from "../http-road-classification.js";
 
 describe("classifyHttpRoad — invariants over ROUTE_TIERS", () => {
@@ -57,6 +67,8 @@ describe("classifyHttpRoad — roads", () => {
       ["GET", "/api/identity/login-config"],
       ["GET", "/api/identity/me"],
       ["POST", "/api/ws-ticket"],
+      // test-plan #E26 (mirror-dashboard-trust-live-remote): the bridge's live trust query
+      ["POST", "/api/pi-trust/query"],
     ] as const) {
       expect(classifyHttpRoad(m, p)?.road, p).toBe("identity");
     }
@@ -76,6 +88,9 @@ describe("classifyHttpRoad — roads", () => {
     expect(a("GET", "/api/providers")).toBe("providers.read providers");
     // See change: add-provider-models-refresh (test-plan #E8).
     expect(a("POST", "/api/providers/:name/refresh")).toBe("providers.write providers");
+    // See change: add-provider-advanced-settings (test-plan #E30).
+    expect(a("GET", "/api/provider-overrides/:provider")).toBe("providers.read providers");
+    expect(a("PUT", "/api/provider-overrides/:provider")).toBe("providers.write providers");
     expect(a("POST", "/api/packages/install")).toBe("packages.write packages");
     expect(a("POST", "/api/access/grants")).toBe("access.write access");
     expect(a("POST", "/api/tunnel-connect")).toBe("gateway.write gateway");
@@ -97,6 +112,22 @@ describe("classifyHttpRoad — roads", () => {
     expect(row?.tier).toBe("observe");
   });
 
+  // The flows rows live in the flows manifest now (change: externalize-flows-and-subagents, C1):
+  // register the workspace manifest's declared tiers exactly as the loader does before asserting.
+  afterEach(() => clearPluginRouteTiers());
+  const flowsLoaded = fs.existsSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../flows-plugin/package.json"));
+  it.skipIf(!flowsLoaded)("flows edit-mode routes: both GETs observe, the global-default PUT operate (#E12)", () => {
+    // See change: stop-flows-edit-mode-project-writes (D5).
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../..");
+    registerPluginRouteTiers("flows", readWorkspaceDeclarations(root).routeTiers.filter((r) => r.path.startsWith("/api/plugins/flows/")));
+    expect(hasRouteTier("GET", "/api/plugins/flows/edit-mode-default")).toBe(true);
+    expect(hasRouteTier("GET", "/api/plugins/flows/edit-mode-state")).toBe(true);
+    expect(hasRouteTier("PUT", "/api/plugins/flows/edit-mode-default")).toBe(true);
+    expect(routeTier("GET", "/api/plugins/flows/edit-mode-default")).toBe("observe");
+    expect(routeTier("GET", "/api/plugins/flows/edit-mode-state")).toBe("observe");
+    expect(routeTier("PUT", "/api/plugins/flows/edit-mode-default")).toBe("operate");
+  });
+
   it("core plugin management is plugins.*; plugin-owned routes are namespaced plugin:<id>:<verb>", () => {
     const toggle = classifyHttpRoad("POST", "/api/plugins/:id/toggle");
     expect(toggle).toMatchObject({ road: "non-session", action: "plugins.write", resource: { kind: "plugin" } });
@@ -106,6 +137,15 @@ describe("classifyHttpRoad — roads", () => {
       action: "plugin:automation:write",
       resource: { kind: "plugin", pluginId: "automation" },
     });
+  });
+
+  it("E81: the runtime-client routes are core plugin management at their tiers (trust = operate, listing = observe)", () => {
+    expect(classifyHttpRoad("GET", "/api/plugins/runtime-clients")).toMatchObject({ road: "non-session", action: "plugins.read", resource: { kind: "plugin" } });
+    expect(classifyHttpRoad("POST", "/api/plugins/:id/trust")).toMatchObject({ road: "non-session", action: "plugins.write", resource: { kind: "plugin" } });
+    expect(classifyHttpRoad("DELETE", "/api/plugins/:id/trust")).toMatchObject({ road: "non-session", action: "plugins.write" });
+    expect(routeTier("GET", "/api/plugins/runtime-clients")).toBe("observe");
+    expect(routeTier("POST", "/api/plugins/:id/trust")).toBe("operate");
+    expect(routeTier("DELETE", "/api/plugins/:id/trust")).toBe("operate");
   });
 
   it("a plugin-registered route outside /api/plugins/ is namespaced by its registering plugin", () => {
@@ -151,5 +191,14 @@ describe("operator-host pin reset route (E34)", () => {
   it("DELETE /api/browser/operator-hosts/:hostId is listed at operate", () => {
     expect(hasRouteTier("DELETE", "/api/browser/operator-hosts/:hostId")).toBe(true);
     expect(routeTier("DELETE", "/api/browser/operator-hosts/:hostId")).toBe("operate");
+  });
+});
+
+describe("live pi-trust query route registration (#E26)", () => {
+  it("is classified like /api/ws-ticket and sits at the operate tier", async () => {
+    const { routeTier } = await import("@blackbelt-technology/pi-dashboard-shared/route-tiers.js");
+    expect(classifyHttpRoad("POST", "/api/pi-trust/query")).toEqual(classifyHttpRoad("POST", "/api/ws-ticket"));
+    expect(routeTier("POST", "/api/pi-trust/query")).toBe("operate");
+    expect(routeTier("POST", "/api/pi-trust/query")).toBe(routeTier("POST", "/api/ws-ticket"));
   });
 });

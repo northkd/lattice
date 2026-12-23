@@ -1,32 +1,34 @@
-import { isWidgetBarPrompt, useSlotClaimsVersion } from "@blackbelt-technology/dashboard-plugin-runtime";
-import { useSlotRegistryOrNull } from "@blackbelt-technology/dashboard-plugin-runtime/context";
+import { isWidgetBarPrompt, useSlotClaimsVersion, useSlotRegistryOrNull } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { EmptyState } from "@blackbelt-technology/pi-dashboard-client-utils/EmptyState";
 import { Skeleton } from "@blackbelt-technology/pi-dashboard-client-utils/Skeleton";
+import { useMediaQuery } from "@blackbelt-technology/pi-dashboard-client-utils/useMediaQuery";
 import {
   isNotifyRowVisible,
   toolCallPrefKey,
 } from "@blackbelt-technology/pi-dashboard-shared/display-prefs.js";
+import type { SteerEntryView } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { mdiAlertCircleOutline, mdiCheck, mdiChevronDown, mdiChevronUp, mdiClose, mdiCommentQuestionOutline, mdiContentCopy, mdiLanDisconnect, mdiLoading, mdiSourceFork, mdiTextBox, mdiUndo } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
-import React, { forwardRef, lazy, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { forwardRef, lazy, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useActiveChatSelection } from "../../hooks/useActiveChatSelection.js";
-import { isDebugTool } from "../../hooks/useDebugToolsVisible.js";
 import { useChatMotion } from "../../hooks/useChatMotion.js";
+import { isDebugTool } from "../../hooks/useDebugToolsVisible.js";
 import { useDisplayPrefs } from "../../hooks/useDisplayPrefs.js";
 import { useFxVisibility } from "../../hooks/useFxVisibility.js";
 import { useMobile } from "../../hooks/useMobile.js";
 import { attachmentOriginalUrl } from "../../lib/chat/attachment-original-url.js";
 import { ChatMotionContext, type ChatMotionValue } from "../../lib/chat/chat-motion-context.js";
-import { FollowGlide, planBottomPin } from "../../lib/chat/follow-glide.js";
-import { buildSelectionClipboardText } from "../../lib/chat/chat-selection-copy.js";
-import { buildTurnToFirstRowIndex, computeRowTextChars, estimateVirtualRowSize, extendRangeWithSelection, isBurst, isGroup, rangeToRowIndexSpan, type SelectionRowSpan, virtualRowKey } from "../../lib/chat/chat-virtual-rows.js";
+import { assembleClipboardParts, buildOutsideClipboardText, buildSelectionClipboardText, splitRangeAroundContainer } from "../../lib/chat/chat-selection-copy.js";
+import { buildRowKeyToIndex, buildToolCallToRowIndex, buildTurnToFirstRowIndex, computeRowTextChars, estimateVirtualRowSize, isBurst, isGroup, liveSelectionRowSpan, mergeCopySpan, rangeRowSpanInContainer, rangeToRowIndexSpan, retainedSelectionRows, type SelectionRowSpan, virtualRowKey } from "../../lib/chat/chat-virtual-rows.js";
 import { collapseRepeatedNotifies } from "../../lib/chat/collapse-repeated-notifies.js";
 import { findActiveInteractiveToolResultIds, findRetriedErrorIds, findSurfaceSuppressedErrorIds } from "../../lib/chat/collapse-retried-errors.js";
 // RetryBanner + ErrorBanner replaced by the unified SessionBanner mounted
 // in App.tsx (sticky above the command input). See change:
 // unify-status-banner-and-terminal-limit-stop.
 import type { ChatImage, ChatMessage, InteractiveUiRequest, SessionState } from "../../lib/chat/event-reducer.js";
+import { FollowGlide, planBottomPin } from "../../lib/chat/follow-glide.js";
 import { type BurstItem, groupToolBursts, type ToolBurstGroup as ToolBurstGroupData } from "../../lib/chat/group-tool-bursts.js";
 import type { ToolCallGroup } from "../../lib/chat/group-tool-calls.js";
 import {
@@ -36,17 +38,20 @@ import {
   SETTLE_MS,
   shouldAutoLoadHistory,
 } from "../../lib/chat/history-gap.js";
-import { type ArrivalInput, ArrivalTracker, type ArrivalToolRow, BULK_ARRIVAL_LIMIT, NO_ARRIVALS, sameDecision } from "../../lib/chat/live-arrival.js";
+import { type ArrivalInput, type ArrivalToolRow, ArrivalTracker, BULK_ARRIVAL_LIMIT, NO_ARRIVALS, sameDecision } from "../../lib/chat/live-arrival.js";
 import { derivePendingFreeFloating } from "../../lib/chat/pending-free-floating.js";
-import { splitTopLevelBlocks } from "../../lib/chat/split-markdown-blocks.js";
-import { usePacedText } from "../../lib/chat/use-paced-text.js";
 import { computeAnchorCorrection } from "../../lib/chat/selection-anchor.js";
+import { splitTopLevelBlocks } from "../../lib/chat/split-markdown-blocks.js";
+import { getClaimDisplayCategory, isToolCallKindVisible } from "../../lib/chat/tool-summary.js";
+import { usePacedText } from "../../lib/chat/use-paced-text.js";
 import { t as i18nT } from "../../lib/i18n/i18n.js";
 import {
   CHAT_TRANSCRIPT_BOUND,
   CHAT_TRANSCRIPT_FLOOR,
   CHAT_TRANSCRIPT_WEIGHT,
 } from "../../lib/layout/chat-pane-row-class.js";
+import { ownerDisplayName } from "../../lib/plugins/event-type-owners.js";
+import { usePluginAvailability } from "../../lib/plugins/plugin-availability.js";
 import type { HistoryLoadPhase } from "../../lib/replay/history-load-phase.js";
 import { REPLAY_PILL_DELAY_MS } from "../../lib/replay/loading-history.js";
 import { promptDesyncGatesFromState, usePromptDesync } from "../../lib/session/prompt-desync.js";
@@ -60,10 +65,12 @@ import { ImageLightbox } from "../preview/ImageLightbox.js";
 import { MarkdownContent } from "../preview/MarkdownContent.js";
 import { CopyButton } from "../primitives/CopyButton.js";
 import { ErrorBoundary } from "../primitives/ErrorBoundary.js";
+import { Toast, useToast } from "../primitives/Toast.js";
 import { RetriedErrorBadge } from "../session/RetriedErrorBadge.js";
-import { ChatEnter } from "./ChatEnter.js";
-import { TrailingEdge } from "./TrailingEdge.js";
 import { useOptionalSplitWorkspace } from "../split/SplitWorkspaceContext.js";
+import { ChatEnter } from "./ChatEnter.js";
+import { normalizeSteering, PendingSteerCard, PendingSteerClearAll } from "./PendingSteerCard.js";
+import { TrailingEdge } from "./TrailingEdge.js";
 
 // D2/D3b (change: add-lazy-terminal-diff-bootstrap): the inline terminal card is
 // a lazy boundary so a chat transcript without terminal history does not fetch
@@ -80,8 +87,10 @@ import { CollapsedToolGroup } from "./CollapsedToolGroup.js";
 import { CommandFeedbackCard } from "./CommandFeedbackCard.js";
 import { CustomEntryRow } from "./CustomEntryRow.js";
 import { HistoryGapDivider } from "./HistoryGapDivider.js";
+import { TranscriptLinkScope } from "./LinkResolutionProvider.js";
 import { MissingToolInlineError } from "./MissingToolInlineError.js";
 import { MultiAskPanel } from "./MultiAskPanel.js";
+import { OwnedEventGroupCard } from "./OwnedEventGroupCard.js";
 import { RawEventCard } from "./RawEventCard.js";
 import { SkillInvocationCard } from "./SkillInvocationCard.js";
 import { SlowLoadNotice } from "./SlowLoadNotice.js";
@@ -93,6 +102,12 @@ interface Props {
   sessionId?: string;
   state: SessionState;
   toolContext: ToolContext;
+  /**
+   * Pre-confirm file links in this transcript (icon slot, found/missing/gated state, batched resolution).
+   * Only the dashboard `App` sets it; the `ui:chat-view` plugin primitive and dialogs leave it off and render
+   * links as before. See change: rich-chat-links (D1).
+   */
+  transcriptLinks?: boolean;
   // onCancelPending removed — pi exposes no queue-mutation API, so the
   // cancel-pending callback was always a shadow-only lie. See change:
   // honest-mid-turn-queue-surface.
@@ -137,13 +152,18 @@ interface Props {
   // onDismissError / onRetryAfterError moved to App.tsx → SessionBanner.
   // See change: unify-status-banner-and-terminal-limit-stop.
   /**
-   * Pending steer messages from `Session.pendingQueues.steering`. Rendered
-   * inline at the bottom of the chat list as user-style bubbles with a
-   * "STEERING" header + spinner + ✕ cancel. Once pi drains them on
-   * `turn_end`, the bridge clears the shadow and the chat naturally shows
-   * the real user message via `message_end`. See change: add-followup-edit-and-steer-cancel.
+   * Pending steer messages from `Session.pendingQueues.steering` — steers the
+   * bridge still holds. Rendered inline at the bottom of the chat list as
+   * `PendingSteerCard` bubbles (✕ cancel, image badge, `Clear all` from two
+   * entries). At hand-off the bridge drops the entry and pi renders the real
+   * user message. Legacy string entries render without a cancel control.
+   * See change: add-followup-edit-and-steer-cancel, bridge-owned-cancellable-steer.
    */
-  pendingSteering?: string[];
+  pendingSteering?: readonly (SteerEntryView | string)[];
+  /** Cancel one held steer (`remove_steering_entry`). See change: bridge-owned-cancellable-steer. */
+  onCancelSteer?: (id: string) => void;
+  /** Cancel every held steer (`clear_steering_entries`). */
+  onClearSteers?: () => void;
   /**
    * Selected session's "history loading" flag. When true and the chat is
    * empty, render a loading indicator instead of the "No messages yet"
@@ -202,9 +222,6 @@ interface Props {
   historyStartedAt?: number;
   /** Retry = full re-request (`handleRefreshChat`). */
   onRetryHistory?: () => void;
-  // onCancelSteering / onCancelPending omitted: pi exposes no queue-mutation
-  // API. Steering bubbles render display-only; cancellation requires upstream
-  // pi support (tracked separately). See change: honest-mid-turn-queue-surface.
   /**
    * Send the per-session display-prefs override. Optional — omit when the
    * menu should not render (e.g. archived/dataUnavailable views).
@@ -434,14 +451,16 @@ function MessageBubble({
   );
 }
 
-function InteractiveUiCard({ request, onRespondToUi }: {
+function InteractiveUiCard({ request, sessionId, onRespondToUi }: {
   request: InteractiveUiRequest;
+  sessionId?: string;
   onRespondToUi?: (requestId: string, result?: unknown, cancelled?: boolean) => void;
 }) {
   const Renderer = getInteractiveRenderer(request.method);
   const card = (
     <Renderer
       requestId={request.requestId}
+      sessionId={sessionId}
       method={request.method}
       params={request.params}
       status={request.status}
@@ -469,7 +488,7 @@ function hasMermaid(content: string): boolean {
 const SCROLL_THRESHOLD = 50;
 /** Stable empties for the live-arrival inputs (motion off / no steering). See change: add-fluid-chat-motion. */
 const EMPTY_ARRIVAL_ROWS: readonly ArrivalToolRow[] = [];
-const EMPTY_STEERING_TEXTS: readonly string[] = [];
+const EMPTY_STEERING_KEYS: readonly string[] = [];
 
 /**
  * A scroll event whose position is the bottom-pin's own write after a
@@ -497,21 +516,38 @@ function isPinnedBottomClamp(
   );
 }
 
-// Retained-row ceiling for an active selection (change:
-// preserve-chat-selection-during-churn, D3). The `rangeExtractor` keeps up to
-// this many selection-intersecting rows mounted; past it the view actively
-// clears the selection rather than force-mounting the span. Device-aware: rows
+// Retained-row ceilings for an active selection (changes:
+// preserve-chat-selection-during-churn D3, keep-oversized-chat-selection D1/D5).
+// Within the ceiling the `rangeExtractor` keeps EVERY selection-intersecting row
+// mounted; past it only the endpoint rows stay mounted and the selection is
+// NEVER cleared (copy fidelity comes from the copy handler's transient full-span
+// mount, not from retention). Keyed on POINTER modality, not viewport size: rows
 // carry heavy subtrees (Prism/xterm/mermaid/SubagentDetailView) + one
-// ResizeObserver each, so mobile drag stays bounded lower. Coarse interim
-// units pending a measured pixel/node budget.
-const SELECTION_RETAIN_CAP_DESKTOP = 100;
-const SELECTION_RETAIN_CAP_MOBILE = 40;
+// ResizeObserver each, so a touch drag stays bounded lower.
+const SELECTION_RETAIN_CAP_FINE = 100;
+const SELECTION_RETAIN_CAP_COARSE = 40;
+// Copy ceilings (D3): the transcript part of a copy larger than this is
+// declined with a toast instead of freezing the tab mounting hundreds of rows.
+// Calibrated end-to-end on the product build (design D3).
+const SELECTION_COPY_CAP_FINE = 500;
+const SELECTION_COPY_CAP_COARSE = 150;
+
+/** Test-only copy timing sink: `window.__piCopyTimingEnabled = true` turns it on. */
+function recordCopyTiming(ms: number) {
+  const w = window as unknown as { __piCopyTimingEnabled?: boolean; __piCopyTiming?: number[] };
+  if (!w.__piCopyTimingEnabled) return;
+  (w.__piCopyTiming ??= []).push(ms);
+}
+
+const EDITABLE_SELECTOR = 'input, textarea, [contenteditable]:not([contenteditable="false"])';
 
 // Per-session scroll state, persisted across session switches
 const scrollStateMap = new Map<string, { anchorRowId: string | null; offset: number; nearBottom: boolean }>();
 
 export interface ChatViewHandle {
   scrollToTurn: (turnIndex: number) => void;
+  /** Scroll to the row rendering a tool call (composer dock Show). No-op when the row is hidden. */
+  scrollToTool: (toolCallId: string) => void;
 }
 
 const INTERNAL_RESEARCH_HARNESS_USER_RE =
@@ -525,7 +561,7 @@ export function isInternalResearchHarnessMessage(msg: { role?: string; content?:
   );
 }
 
-const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sessionId, state, toolContext: suppliedToolContext, onRespondToUi, onPromptResync, onAbort, onForceKill, onForkFromMessage, onUndoLast, onClearUndoPending, onRetryPendingPrompt, onForkPendingPrompt, onCloseInlineTerminal, pendingSteering, loadingHistory, retainedTranscript, replayInFlight, historyGap, onLoadEarlier, historySpliceRev, onCollapseStreamingThinking, historyPhase, historyStartedAt, onRetryHistory }, ref) {
+const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sessionId, state, toolContext: suppliedToolContext, transcriptLinks, onRespondToUi, onPromptResync, onAbort, onForceKill, onForkFromMessage, onUndoLast, onClearUndoPending, onRetryPendingPrompt, onForkPendingPrompt, onCloseInlineTerminal, pendingSteering, onCancelSteer, onClearSteers, loadingHistory, retainedTranscript, replayInFlight, historyGap, onLoadEarlier, historySpliceRev, onCollapseStreamingThinking, historyPhase, historyStartedAt, onRetryHistory }, ref) {
   // `ToolContext` is a published surface (re-exported from `chat-embed`), so an
   // external embedder builds one by hand and would carry no `fileLink` —
   // silently losing file-mention linkification with no type error. Merge a
@@ -535,6 +571,13 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
   // an inline merge would hand it a fresh `context` reference on every render
   // and defeat the memo. See change: cleanup-import-cycles (D4b).
   const toolContext = useMemo(() => withDefaultFileLink(suppliedToolContext), [suppliedToolContext]);
+  // Link pre-confirmation (rich-chat-links): streaming text is never "settled", and every finished tool call of the
+  // session can have created / deleted files, so the provider drops the session's cached link states when it grows.
+  const streamingToolContext = useMemo<ToolContext>(() => ({ ...toolContext, linkSettled: false }), [toolContext]);
+  const toolCompletions = useMemo(
+    () => (transcriptLinks ? state.messages.reduce((n, m) => (m.toolStatus && m.toolStatus !== "running" ? n + 1 : n), 0) : 0),
+    [transcriptLinks, state.messages],
+  );
   // Show-delay for the replay-in-flight pill: paint only once the flag has
   // been true for REPLAY_PILL_DELAY_MS, so a fast replay never flashes an
   // indicator. Deliberately NOT conditioned on replay-cache state.
@@ -1003,6 +1046,9 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
   const effectiveMotionRef = useRef(effectiveMotion);
   effectiveMotionRef.current = effectiveMotion;
   const showDebugTools = prefs.debugTools;
+  // Plugin availability for owned-event group rows; a status change swaps the
+  // snapshot, re-renders and re-filters — it never re-reduces.
+  const availability = usePluginAvailability();
 
   // Per-turn change-summary blocks (change: add-change-summary-table). Derived
   // client-side from the raw (unfiltered) Edit/Write events so counts are
@@ -1257,8 +1303,8 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           return prefs.reasoning;
         case "toolResult": {
           if (!showDebugTools && isDebugTool(msg.toolName ?? "")) return false;
-          const kindKey = toolCallPrefKey(msg.toolName ?? "");
-          if (kindKey !== null && !prefs.toolCalls[kindKey]) return false;
+          const kindKey = toolCallPrefKey(msg.toolName ?? "", getClaimDisplayCategory(msg.toolName ?? "", slotRegistry));
+          if (kindKey !== null && !isToolCallKindVisible(prefs.toolCalls, kindKey, slotRegistry)) return false;
           if (hiddenToolResultIds.has(msg.id)) return false;
           return true;
         }
@@ -1286,6 +1332,11 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           );
         }
         case "rawEvent":
+          // An owned-event group row ignores the debug-tools setting: it shows
+          // only while its owner is unavailable (decided here at render time,
+          // never in the reducer). A plain raw row keeps the debug gate.
+          // See change: decouple-plugins-from-core.
+          if (msg.ownedGroup) return availability.isUnavailable(msg.ownedGroup.ownerId);
           return showDebugTools;
         case "custom":
           // Render-time gate only (rawEvent precedent): rows stay in state, so
@@ -1298,7 +1349,8 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           return true;
       }
     },
-    [prefs, showDebugTools, hiddenToolResultIds, panelRequestIds],
+    // biome-ignore lint/correctness/useExhaustiveDependencies: `claimsVersion` is the invalidation key for the claim category lookup
+    [prefs, showDebugTools, hiddenToolResultIds, panelRequestIds, availability, slotRegistry, claimsVersion],
   );
   const displayRows = useMemo(() => {
     const rows = groupedMessages.filter(isRowVisible);
@@ -1326,6 +1378,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
   // walks content blocks. Feeds the content-aware estimate (Decision 1).
   const rowTextChars = useMemo(() => displayRows.map(computeRowTextChars), [displayRows]);
   const turnToFirstRowIndex = useMemo(() => buildTurnToFirstRowIndex(displayRows), [displayRows]);
+  const toolCallToRowIndex = useMemo(() => buildToolCallToRowIndex(displayRows), [displayRows]);
 
   // --- Active-selection preservation (change: preserve-chat-selection-during-churn) ---
   // Row count + device-aware retained-row ceiling read as refs so the stable
@@ -1333,22 +1386,39 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
   // latest values without re-subscribing.
   const rowCountRef = useRef(0);
   rowCountRef.current = displayRows.length;
-  const selectionCapRef = useRef(SELECTION_RETAIN_CAP_DESKTOP);
-  selectionCapRef.current = isMobile ? SELECTION_RETAIN_CAP_MOBILE : SELECTION_RETAIN_CAP_DESKTOP;
+  // Ceilings follow the primary POINTER (D5), never the viewport: a short
+  // desktop window is still a fine pointer. `useMobile()` stays for layout only.
+  const coarsePointer = useMediaQuery("(pointer: coarse)");
+  const selectionCapRef = useRef(SELECTION_RETAIN_CAP_FINE);
+  selectionCapRef.current = coarsePointer ? SELECTION_RETAIN_CAP_COARSE : SELECTION_RETAIN_CAP_FINE;
+  const copyCapRef = useRef(SELECTION_COPY_CAP_FINE);
+  copyCapRef.current = coarsePointer ? SELECTION_COPY_CAP_COARSE : SELECTION_COPY_CAP_FINE;
+  // displayRows key → index, so a live Range endpoint resolves by stable row
+  // identity (the DOM `data-index` still holds pre-splice numbers right after a
+  // splice). Memoized: rebuilt only when the transcript changes (D4).
+  const keyToIndex = useMemo(() => buildRowKeyToIndex(displayRows), [displayRows]);
+  const keyToIndexRef = useRef(keyToIndex);
+  keyToIndexRef.current = keyToIndex;
+  // Transient COPY span (D2): set only inside the copy handler, while the rows
+  // of a past-the-working-set selection are force-mounted to be serialized.
+  // `copyOnlyRef` is the subset mounted ONLY for that copy — the row render loop
+  // leaves them unmeasured so the virtualizer size cache and scrollTop are
+  // untouched. `bumpCopyGen` is the render trigger (the extractor is an inline
+  // closure, so every render recomputes the range).
+  const copySpanRef = useRef<SelectionRowSpan | null>(null);
+  const copyOnlyRef = useRef<ReadonlySet<number>>(new Set());
+  const [, bumpCopyGen] = useReducer((n: number) => n + 1, 0);
+  const { messages: copyToasts, showToast: showCopyToast, dismissToast: dismissCopyToast } = useToast();
+  const showCopyToastRef = useRef(showCopyToast);
+  showCopyToastRef.current = showCopyToast;
 
+  // The span is only RECORDED here. Past the retained-row ceiling the selection
+  // is never cleared (change: keep-oversized-chat-selection, D1): the extractor
+  // keeps the endpoint rows mounted, so neither Range boundary moves.
   const mapChatRange = useCallback((range: Range): SelectionRowSpan | null => {
     const el = scrollRef.current;
     if (!el) return null;
-    const span = rangeToRowIndexSpan(range, el, rowCountRef.current);
-    if (span && span.max - span.min + 1 > selectionCapRef.current) {
-      // Past the retained-row ceiling (notably Select-All): ACTIVELY clear the
-      // selection so the outcome is visible, NOT a silently-truncated copy.
-      // Passive non-extension does not collapse a Range whose endpoints sit in
-      // two different removed rows — it persists with garbage offsets. See D3.
-      window.getSelection()?.removeAllRanges();
-      return null;
-    }
-    return span;
+    return rangeToRowIndexSpan(range, el, rowCountRef.current);
   }, []);
 
   const { isSelecting, isSelectingRef, selectionSpanRef, selectionAnchorRef } = useActiveChatSelection(
@@ -1432,23 +1502,89 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
     }
   }, [isSelecting]);
 
-  // Rebuild clipboard text from the active selection (change:
-  // chat-copy-fidelity-intercept). Intercept the container `copy` so partial
-  // rows copy exactly the selected characters and capping renderers that opt in
-  // via `data-copy-text` copy their full text — never what happens to be
-  // mounted. Skip selections that don't touch the transcript so the browser's
-  // native copy still owns cross-boundary drags.
-  const handleCopy = useCallback((e: React.ClipboardEvent<HTMLDivElement>) => {
-    const container = scrollRef.current;
-    const sel = window.getSelection();
-    if (!container || !sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-    const range = sel.getRangeAt(0);
-    if (!container.contains(range.commonAncestorContainer)) return;
-    const text = buildSelectionClipboardText(range, container);
-    if (!text) return;
-    e.clipboardData.setData("text/plain", text);
-    e.preventDefault();
-  }, []);
+  // Rebuild clipboard text for ANY copy whose selection intersects the
+  // transcript (changes: chat-copy-fidelity-intercept, keep-oversized-chat-
+  // selection D2/D3/D7). A `document` listener — a range that STARTS outside the
+  // transcript never reaches a container `onCopy`. It acts only when (a) the copy
+  // does not originate in an editable field, (b) the range intersects this
+  // container and (c) this container is the FIRST transcript the range
+  // intersects (document-order arbitration between ChatView instances; a range
+  // intersecting several transcripts is declined with a toast).
+  //
+  // The transcript part is serialized after force-mounting its full row span in
+  // one synchronous task (copy-only rows are unmeasured and never painted); the
+  // parts before/after the transcript are plain DOM reads. A transcript part
+  // above the copy ceiling is DECLINED (preventDefault, no setData — the prior
+  // clipboard survives) with a toast; the selection is never touched.
+  useEffect(() => {
+    const onCopy = (e: ClipboardEvent) => {
+      const container = scrollRef.current;
+      const sel = window.getSelection();
+      if (!container || !sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      const target = e.target instanceof Element ? e.target : ((e.target as Node | null)?.parentElement ?? null);
+      if (target?.closest(EDITABLE_SELECTOR)) return;
+      const range = sel.getRangeAt(0);
+      if (!range.intersectsNode(container)) return;
+      const hit = Array.from(document.querySelectorAll('[data-testid="chat-scroll-container"]')).filter((c) =>
+        range.intersectsNode(c),
+      );
+      if (hit[0] !== container) return;
+      const decline = (key: string, text: string) => {
+        e.preventDefault();
+        showCopyToastRef.current(text, "warning", { key });
+      };
+      if (hit.length > 1) {
+        decline(
+          "chat-copy-multi",
+          i18nT("chat.copyMultiTranscript", undefined, "The selection spans several transcripts. Copy each transcript separately."),
+        );
+        return;
+      }
+      const parts = splitRangeAroundContainer(range, container);
+      if (!parts?.mid) return;
+      const span = rangeRowSpanInContainer(range, container, keyToIndexRef.current, rowCountRef.current, selectionSpanRef.current);
+      if (!span) return;
+      if (span.max - span.min + 1 > copyCapRef.current) {
+        decline(
+          "chat-copy-too-large",
+          i18nT("chat.copyTooLarge", undefined, "Selection too large to copy at once. Copy it in parts."),
+        );
+        return;
+      }
+      const started = performance.now();
+      let midText: string;
+      try {
+        try {
+          copySpanRef.current = span;
+          flushSync(bumpCopyGen);
+          midText = buildSelectionClipboardText(parts.mid, container);
+        } finally {
+          copySpanRef.current = null;
+          try {
+            flushSync(bumpCopyGen);
+          } catch {
+            bumpCopyGen();
+          }
+        }
+        const text = assembleClipboardParts([
+          parts.pre && buildOutsideClipboardText(parts.pre, document.body),
+          midText,
+          parts.post && buildOutsideClipboardText(parts.post, document.body),
+        ]);
+        if (!text) return;
+        e.clipboardData?.setData("text/plain", text);
+        e.preventDefault();
+      } catch (err) {
+        // Serialization failed: leave the browser's native copy in charge (it
+        // copies what is mounted) and surface the cause instead of swallowing it.
+        console.error("[ChatView] transcript copy serialization failed", err);
+      } finally {
+        recordCopyTiming(performance.now() - started);
+      }
+    };
+    document.addEventListener("copy", onCopy);
+    return () => document.removeEventListener("copy", onCopy);
+  }, [selectionSpanRef]);
   // Anchor-shift compensation state (change:
   // anchor-chat-selection-against-row-growth). `isSelectingRef` now comes from
   // the hook, published synchronously inside the `selectionchange` listener
@@ -1537,6 +1673,41 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
     el.scrollTop = el.scrollHeight;
     pinnedSnapshotRef.current = { top: el.scrollTop, height: el.scrollHeight };
   };
+  const pinBottomRef = useRef(pinBottom);
+  pinBottomRef.current = pinBottom;
+
+  // Re-pin when the SCROLLER itself resizes (e.g. the canvas chip slot above the
+  // composer appears and the transcript gives up its height). The virtualizer
+  // `onChange` re-pins only on a `scrollHeight` change; a viewport shrink leaves
+  // scrollTop/scrollHeight untouched, so the newest row would end up hidden.
+  // Follow mode only, same guards as the measure pin (+ no descent in flight); a
+  // scrolled-up reader is never moved. Keyed on `sessionId`: the scroller sits
+  // under `<FilePreviewProvider key={sessionId}>`, so a session switch remounts
+  // it and the observer must follow the new node. See change:
+  // fix-chat-transcript-layout (D6).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refs read at callback time; sessionId re-attaches to the remounted scroller
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastClientHeight = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight === lastClientHeight) return;
+      lastClientHeight = el.clientHeight;
+      if (
+        stickToBottomRef.current &&
+        !descendingRef.current &&
+        !isSelectingRef.current &&
+        !copySpanRef.current &&
+        !spliceSuppressRef.current
+      ) {
+        // "measure": re-targets an in-flight follow glide instead of cancelling it.
+        pinBottomRef.current("measure", { guardsPass: true });
+        lastScrollHeightRef.current = el.scrollHeight;
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [sessionId]);
 
   const virtualizer = useVirtualizer({
     count: displayRows.length,
@@ -1544,21 +1715,27 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
     estimateSize: (i) => estimateVirtualRowSize(displayRows[i], rowTextChars[i]),
     getItemKey: (i) => virtualRowKey(displayRows[i], i),
     overscan: 6,
-    // Union any active selection's row span into the mounted range (D3), so
-    // rows the selection intersects stay mounted, positioned, and measured by
-    // the virtualizer itself. Runs on EVERY recompute before the unmount
-    // decision; reading the proactively-tracked span ref here keeps selected
-    // rows from ever unmounting (avoids the synchronous Range-mutation race).
-    // `getTotalSize()` may change as a retained row measures — accepted normal
-    // virtualizer behavior. Past the device-aware ceiling the span ref is null
-    // (mapChatRange cleared the selection) so the default range is returned.
-    rangeExtractor: (range) =>
-      extendRangeWithSelection(
-        defaultRangeExtractor(range),
-        selectionSpanRef.current,
-        selectionCapRef.current,
-        range.count,
-      ),
+    // Union the retained selection rows into the mounted range (D3/D4), so rows
+    // the selection intersects stay mounted, positioned and measured by the
+    // virtualizer itself. Runs on EVERY recompute before the unmount decision.
+    // Two sources, one union: the event-time stored span (covers churn between
+    // `selectionchange` events) and a READ-ONLY live read of the Selection
+    // (covers a late/swallowed event), resolved by row key. Within the retained
+    // ceiling every row of the hull is kept; past it only the endpoint rows, so
+    // the Range boundaries never move and the selection is never cleared. A
+    // transient copy span (D2) is unioned on top; its rows are published in
+    // `copyOnlyRef` so the render loop leaves them unmeasured. The closure is
+    // new every render, so every ChatView render recomputes the range — key any
+    // future `useCallback` on all of: stored span, live selection, copy span.
+    rangeExtractor: (range) => {
+      const container = scrollRef.current;
+      const stored = selectionSpanRef.current;
+      const live = container ? liveSelectionRowSpan(container, keyToIndexRef.current, range.count, stored) : null;
+      const retained = retainedSelectionRows(stored, live, selectionCapRef.current, range.count);
+      const { rows, copyOnly } = mergeCopySpan(defaultRangeExtractor(range), retained, copySpanRef.current, range.count);
+      copyOnlyRef.current = copyOnly;
+      return rows;
+    },
     // Re-pin the bottom on measurement-driven size changes while following.
     // Bottom-pin stays DOM-measured (CR-1): getTotalSize() excludes the live
     // tail siblings, so pin to the real scrollHeight, not the virtual total.
@@ -1578,7 +1755,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
       // is NOT cleared — follow resumes on collapse.
       // A backfill splice grows the content from ABOVE the reading position, so
       // any user inside the near-bottom band would be yanked to the bottom (D6).
-      if (grew && stickToBottomRef.current && !isSelectingRef.current && (!spliceSuppressRef.current || glideRef.current?.isActive())) {
+      if (grew && stickToBottomRef.current && !isSelectingRef.current && !copySpanRef.current && (!spliceSuppressRef.current || glideRef.current?.isActive())) {
         pinBottom("measure", { guardsPass: !spliceSuppressRef.current });
       }
       // Ascending: re-target index 0 whenever a measurement grows the total
@@ -1738,11 +1915,21 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
     (from: HTMLElement | null) => {
       const row = from?.closest?.("[data-index]") as HTMLElement | null;
       if (!row) return;
-      pendingRowMeasure.current.set(Number(row.getAttribute("data-index")), row);
+      const index = Number(row.getAttribute("data-index"));
+      // A copy-only row is mounted for one synchronous copy and is deliberately
+      // unmeasured: feeding it to the size cache would shift the scroll position.
+      if (copyOnlyRef.current.has(index)) return;
+      pendingRowMeasure.current.set(index, row);
       if (rowMeasureRaf.current != null) return;
       rowMeasureRaf.current = requestAnimationFrame(() => {
         rowMeasureRaf.current = null;
-        for (const node of pendingRowMeasure.current.values()) virtualizer.measureElement(node);
+        // Skip nodes that unmounted (or were replaced) while queued — e.g. an
+        // `<img onLoad>` firing after a copy released its transient rows would
+        // otherwise measure a DETACHED node into the size cache.
+        const live = new Set(virtualizer.getVirtualItems().map((vi) => vi.index));
+        for (const [i, node] of pendingRowMeasure.current) {
+          if (node.isConnected && live.has(i) && !copyOnlyRef.current.has(i)) virtualizer.measureElement(node);
+        }
         pendingRowMeasure.current.clear();
       });
     },
@@ -2080,8 +2267,8 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const anchorEl = selectionAnchorRef.current;
-    // A detached anchor (rangeExtractor bug, or a selection past the retain cap)
-    // must STOP compensation, never correct against a stale rect.
+    // A detached anchor (a rangeExtractor bug; the drag-origin row is an endpoint
+    // row, retained even past the retained-row ceiling) must STOP compensation, never correct against a stale rect.
     if (!el || !isSelectingRef.current || !anchorEl?.isConnected) {
       anchorPrevTopRef.current = null;
       return;
@@ -2160,7 +2347,18 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
       stampProgrammaticScroll();
       virtualizer.scrollToIndex(rowIndex, { align: "start" });
     },
-  }), [turnToFirstRowIndex, virtualizer, stampProgrammaticScroll]);
+    scrollToTool(toolCallId: string) {
+      const rowIndex = toolCallToRowIndex.get(toolCallId);
+      if (rowIndex == null) return;
+      // Same jump semantics as `scrollToTurn`: leave the sticky bottom so the
+      // stream does not pull the user off the command they asked to see.
+      descendingRef.current = false;
+      stickToBottomRef.current = false;
+      setShowScrollButton(true);
+      stampProgrammaticScroll();
+      virtualizer.scrollToIndex(rowIndex, { align: "center" });
+    },
+  }), [turnToFirstRowIndex, toolCallToRowIndex, virtualizer, stampProgrammaticScroll]);
 
   // ── Live-arrival detection (change: add-fluid-chat-motion, D2) ──────────────
   // The decision is a READ in render; the commit is recorded in a layout effect
@@ -2180,13 +2378,17 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
         : EMPTY_ARRIVAL_ROWS,
     [effectiveMotion, state.messages],
   );
+  // Held steers, normalised (legacy strings → no id). Keyed by id so two
+  // steers with the same text stay distinct. See change: bridge-owned-cancellable-steer.
+  const pendingSteers = useMemo(() => normalizeSteering(pendingSteering), [pendingSteering]);
+  const pendingSteerKeys = useMemo(() => pendingSteers.map((steer) => steer.key), [pendingSteers]);
   const arrivalInput: ArrivalInput = {
     sessionId,
     toolRows: arrivalToolRows,
     hasPendingPrompt: !!state.pendingPrompt,
     hasTail: !!streamingTailText,
     hasThinking: !!(state.streamingThinking && prefs.reasoning),
-    steering: pendingSteering ?? EMPTY_STEERING_TEXTS,
+    steering: pendingSteerKeys.length > 0 ? pendingSteerKeys : EMPTY_STEERING_KEYS,
     motionActive: effectiveMotion,
     replayAware: replayInFlight !== undefined,
     following: stickToBottomRef.current,
@@ -2211,6 +2413,8 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
     // Key by sessionId so switching sessions (ChatView is reused, not remounted)
     // resets the hoisted preview — a preview open in session A never leaks into B.
     <FilePreviewProvider key={sessionId}>
+    {/* The link provider wraps the transcript only: `FilePreviewHost` below (and every overlay) stays outside it. */}
+    <TranscriptLinkScope enabled={transcriptLinks} sessionId={toolContext.sessionId ?? sessionId} toolCompletions={toolCompletions}>
     <div
       style={{
         flex: `${CHAT_TRANSCRIPT_WEIGHT} ${CHAT_TRANSCRIPT_WEIGHT} ${CHAT_TRANSCRIPT_FLOOR}px`,
@@ -2218,13 +2422,16 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
       }}
       className="relative overflow-hidden flex flex-col"
     >
+    {/* Keyed "selection too large / several transcripts" copy-decline toast. Local
+        to ChatView so embedders (plugin chat primitive) get it without App's host. */}
+    <Toast messages={copyToasts} onDismiss={dismissCopyToast} />
     {/* overflowAnchor:"none" is load-bearing: TanStack's built-in above-viewport
         correction (resizeItem) drives scroll compensation itself, so browser
         scroll-anchoring must stay OFF (it would double-move). Do NOT add
         `scroll-behavior: smooth` here or on an ancestor — smooth would animate
         each synchronous measurement correction and race the next, reintroducing
         the scroll-to-top drift. See change: fix-chat-scroll-to-top-estimate-drift. */}
-    <div ref={scrollRef} onScroll={handleScroll} onCopy={handleCopy} onWheel={cancelDescent} onTouchMove={cancelDescent} style={{ overflowAnchor: "none" }} data-testid="chat-scroll-container" data-chat-motion-busy={motionBusy ? "" : undefined} className={`chat-cv h-full overflow-y-auto ${isMobile ? "p-2" : "p-4"}`}>
+    <div ref={scrollRef} onScroll={handleScroll} onWheel={cancelDescent} onTouchMove={cancelDescent} style={{ overflowAnchor: "none" }} data-testid="chat-scroll-container" data-tour="I-transcript" data-selection-retain-cap={selectionCapRef.current} data-selection-copy-cap={copyCapRef.current} data-chat-motion-busy={motionBusy ? "" : undefined} className={`chat-cv h-full overflow-y-auto ${isMobile ? "p-2" : "p-4"}`}>
       {/* Windowed historical rows (TanStack Virtual): only viewport + overscan
           are mounted. The spacer reserves getTotalSize(); each row is absolutely
           positioned + re-measured on mount. chat-cv-skip keeps Step A's
@@ -2246,7 +2453,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
                  because the same index denotes a DIFFERENT row post-splice.
                  See change: add-tail-only-replay-window (D7a). */
               data-row-key={vi.key}
-              ref={virtualizer.measureElement}
+              ref={copyOnlyRef.current.has(vi.index) ? undefined : virtualizer.measureElement}
               style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${vi.start}px)` }}
             >
               {((): React.ReactNode => {
@@ -2388,8 +2595,8 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           if (!showDebugTools && isDebugTool(msg.toolName ?? "")) return null;
           // Gate by tool-kind preference. `ask_user` is non-hidable
           // (toolCallPrefKey returns null → always render).
-          const kindKey = toolCallPrefKey(msg.toolName ?? "");
-          if (kindKey !== null && !prefs.toolCalls[kindKey]) return null;
+          const kindKey = toolCallPrefKey(msg.toolName ?? "", getClaimDisplayCategory(msg.toolName ?? "", slotRegistry));
+          if (kindKey !== null && !isToolCallKindVisible(prefs.toolCalls, kindKey, slotRegistry)) return null;
           if (hiddenToolResultIds.has(msg.id)) return null;
           if (retriedErrorIds.has(msg.id) || surfaceSuppressedIds.has(msg.id)) {
             return (
@@ -2497,7 +2704,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
         if (msg.role === "interactiveUi") {
           const args = msg.args as any;
           // Suppress widget-bar-placed prompts from chat. A widget-bar slot
-          // owns the render (e.g. the flow plugin's FlowQuestionCard). The
+          // owns the render (a plugin's widget-bar prompt component). The
           // shell uses the placement primitive only — no plugin-specific
           // component-type literals. See change: fix-flows-plugin-polish (B2).
           const cmp = (args?.params as Record<string, unknown> | undefined)?._promptBusComponent as
@@ -2533,6 +2740,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
             <InteractiveUiCard
               key={msg.id}
               request={request}
+              sessionId={sessionId}
               onRespondToUi={onRespondToUi}
             />
           );
@@ -2559,6 +2767,19 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
         }
 
         if (msg.role === "rawEvent") {
+          if (msg.ownedGroup) {
+            // Mirrors the visibility gate above (second gate site).
+            if (!availability.isUnavailable(msg.ownedGroup.ownerId)) return null;
+            return (
+              <OwnedEventGroupCard
+                key={msg.id}
+                eventType={msg.toolName ?? "unknown"}
+                pluginName={ownerDisplayName(msg.ownedGroup.ownerId)}
+                count={msg.ownedGroup.count}
+                payloads={msg.ownedGroup.payloads}
+              />
+            );
+          }
           if (!showDebugTools) return null;
           return (
             <RawEventCard
@@ -2622,11 +2843,11 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
                 {tailBlocks.map((block, i) => (
                   // Index keys are stable: blocks only append, and a completed block's text never changes.
                   // biome-ignore lint/suspicious/noArrayIndexKey: append-only parser blocks
-                  <MarkdownContent key={i} content={block} context={toolContext} />
+                  <MarkdownContent key={i} content={block} context={streamingToolContext} />
                 ))}
               </div>
             ) : (
-              <MarkdownContent content={streamingTailText} context={toolContext} />
+              <MarkdownContent content={streamingTailText} context={streamingToolContext} />
             )}
             {trailingEdgeOn && <TrailingEdge text={revealedTail} revealing={revealedTail.length < state.streamingText.length} />}
             {state.streamingText && (
@@ -2651,31 +2872,25 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
         </div>
       )}
 
-      {/* Inline-chat steering: pending steer entries render here as user-style
-          bubbles, positioned at the bottom of the chat list. Once pi drains
-          the entry on turn_end, the bridge splices the shadow (drain-by-
-          matcher), the bubble disappears, and the chat shows the prompt as a
-          regular user message via the subsequent `message_end`. Display only
-          — pi exposes no queue-mutation API to extensions. See change:
-          honest-mid-turn-queue-surface. */}
-      {pendingSteering && pendingSteering.length > 0 && pendingSteering.map((steerText, idx) => (
-        <ChatEnter key={`pending-steer-${idx}-${steerText.slice(0, 16)}`} entering={arrival.steering[idx] ?? false} data-testid="pending-steer-card" className="mt-4 mb-4 flex justify-end chat-cv-skip">
-          <div className={`relative bg-blue-500/10 border border-blue-500/20 border-l-2 border-l-blue-400 rounded-xl shadow-md px-4 py-2 ${bubbleMax}`}>
-            <div className="flex items-center gap-1.5 mb-1 text-[10px] uppercase tracking-wider text-blue-400/80 font-medium">
-              <Icon path={mdiLoading} size={0.45} className="animate-spin" />
-              {i18nT("session.steering", undefined, "Steering")}
-            </div>
-            <MarkdownContent content={steerText} />
-          </div>
+      {/* Inline-chat steering: steers the bridge still holds render here as
+          user-style bubbles at the bottom of the chat list, cancellable until
+          the bridge hands them to pi (completed turn_end, or the settle
+          drain). At hand-off the bubble disappears and pi renders the real
+          user message. See change: honest-mid-turn-queue-surface,
+          bridge-owned-cancellable-steer. */}
+      {pendingSteers.map((steer, idx) => (
+        <ChatEnter key={`pending-steer-${steer.key}`} entering={arrival.steering[idx] ?? false} data-testid="pending-steer-card" className="mt-4 mb-4 flex justify-end chat-cv-skip">
+          <PendingSteerCard steer={steer} maxWidthClass={bubbleMax} onCancel={onCancelSteer} />
         </ChatEnter>
       ))}
+      {pendingSteers.length >= 2 && onClearSteers && <PendingSteerClearAll onClear={onClearSteers} />}
 
       {/* Grouped multi-ask panel: concurrently-pending free-floating asks
           render here as one cohesive stack, each answering its own requestId.
           Hidden inline (isRowVisible) while pending; reappears inline as an
           answered/history card once resolved. See change:
           surface-concurrent-ask-user-prompts. */}
-      <MultiAskPanel requests={pendingFreeFloating} onRespondToUi={onRespondToUi} />
+      <MultiAskPanel requests={pendingFreeFloating} sessionId={sessionId} onRespondToUi={onRespondToUi} />
 
       {/* Optimistic pending-prompt card (idle-scoped). Re-wired write site in
           useSessionActions.handleSend / handleSendPromptToSession. Two progress
@@ -2692,7 +2907,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
             )}
             <div className="flex items-start gap-2">
               <div className="flex-1">
-                <MarkdownContent content={state.pendingPrompt.text} />
+                {state.pendingPrompt.text && <MarkdownContent content={state.pendingPrompt.text} />}
               </div>
               <div className="flex items-center gap-1.5 shrink-0 mt-0.5">
                 {state.pendingPrompt.status === "sending" ? (
@@ -2936,6 +3151,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
       </button>
     )}
     </div>
+    </TranscriptLinkScope>
     <FilePreviewHost />
     </FilePreviewProvider>
   );
@@ -2945,7 +3161,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
 // re-render the full transcript. Prerequisite for honest Phase 3 batching
 // measurement — un-memoized renders otherwise mask the gains.
 // See change: reduce-chat-render-cpu-umbrella (Phase 4).
-// Props are stabilized at the call site (App.tsx): the previously-unstable
-// props (onForkFromMessage, onUndoLast, onCloseInlineTerminal, onCollapseStreamingThinking,
+// Props are stabilized at the call site (App.tsx): the 4 previously-unstable
+// props (onForkFromMessage, onCloseInlineTerminal, onCollapseStreamingThinking,
 // pendingSteering) are now referentially stable via useCallback / EMPTY const.
 export const ChatView = React.memo(ChatViewInner);

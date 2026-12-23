@@ -4,6 +4,7 @@
  */
 
 import type {
+  PluginEventCarryMessage,
   PreflightReason,
   ServerToBrowserMessage,
   SpawnFailureCode,
@@ -12,14 +13,15 @@ import type { CardSectionPrefs } from "@blackbelt-technology/pi-dashboard-shared
 import type { DisplayPrefs } from "@blackbelt-technology/pi-dashboard-shared/display-prefs.js";
 import type { ProviderRefreshError } from "@blackbelt-technology/pi-dashboard-shared/protocol.js";
 import type { TerminalSession } from "@blackbelt-technology/pi-dashboard-shared/terminal-types.js";
-import type { CommandInfo, DashboardSession, FileEntry, ModelInfo, OpenSpecData, OpenSpecGroup, RoleInfo } from "@blackbelt-technology/pi-dashboard-shared/types.js";
+import type { CommandInfo, DashboardSession, FileEntry, ModelInfo, OpenSpecData, OpenSpecGroup } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { useCallback, useEffect, useRef } from "react";
 import type { DiscoveredServerInfo } from "../components/connectivity/ServerSelector.js";
 import type { ToastVariant } from "../components/primitives/Toast.js";
 import { filterVisibleModels } from "../lib/api/models-api.js";
 import { EMPTY_CANVAS_STATE, reduceCanvasChip, reduceCanvasIntent } from "../lib/canvas/canvas-gate.js";
+import { applyBtwDelta, applyBtwSnapshot } from "../lib/chat/btw-state.js";
 import { foldLiveEvents, type QueuedLiveEvent } from "../lib/chat/coalesce-live-events.js";
-import { addInteractiveRequest, addNotify, applyPromptReceived, carryInteractiveRequests, carryPendingPrompt, createInitialState, dismissInteractiveRequest, finalizeBackfillSegment, reduceEvent, reseatTimedNotifies, retailPendingInteractiveRows, type SessionState } from "../lib/chat/event-reducer.js";
+import { addInteractiveRequest, addNotify, applyPromptReceived, carryInteractiveRequests, carryPendingPrompt, createInitialState, dismissInteractiveRequest, finalizeBackfillSegment, reduceCarriedEvent, reduceEvent, reseatTimedNotifies, retailPendingInteractiveRows, type SessionState, seedRunningToolCall } from "../lib/chat/event-reducer.js";
 import {
   createHistoryGapRow,
   createHistoryGapState,
@@ -29,16 +31,34 @@ import {
 } from "../lib/chat/history-gap.js";
 import { dispatchInitEvent } from "../lib/git/worktree-init-bus.js";
 import { t } from "../lib/i18n/i18n.js";
+import { notifyExposureChanged } from "../lib/live-preview/exposure-store.js";
 import { setQuestions } from "../lib/questions/question-store.js";
+import { reviewArrivals } from "../lib/questions/review-arrivals.js";
+import { mergeRebuiltTranscript } from "../lib/replay/merge-rebuilt-transcript.js";
 import { clearLoadingHistory, HYDRATE_CEILING_MS, rearmLoadingHistory } from "../lib/replay/loading-history.js";
 import type { ReplayPersister } from "../lib/replay/replay-persist.js";
+import { removeLookupOnly } from "../lib/session/lookup-merge.js";
 import { inferPlatform, pathKey, resolveSessionGroupPath } from "../lib/session/session-grouping.js";
 import { clearRecoveryOffer, setRecoveryOffer } from "../lib/state/recovery-offer-bus.js";
 import { pushSpawnErrorToast } from "../lib/state/spawn-error-toast-bus.js";
 import { clearTerminalLimitNotices, showTerminalLimitNotice } from "../lib/state/terminal-limit-notice-store.js";
+import {
+  dismissSudoCredentialRequest,
+  setSudoCredentialCache,
+  setSudoCredentialRequest,
+} from "../lib/state/sudo-credential-bus.js";
 import { isVisibleCwd } from "../lib/util/cwd-visibility.js";
 import type { OpenSpecGetInflight } from "./useOpenSpecReconcile.js";
 import type { PendingSpawnEntry } from "./useSessionActions.js";
+
+/** Fold carried plugin events into `state`, each through its own plugin's reducer. */
+function applyCarry(state: SessionState, frames: readonly PluginEventCarryMessage[]): SessionState {
+  let current = state;
+  for (const frame of frames) {
+    for (const { event } of frame.events) current = reduceCarriedEvent(current, frame.pluginId, event);
+  }
+  return current;
+}
 
 /**
  * Merge `carryInteractiveRequests` output into a rebuilt state: pending
@@ -76,16 +96,16 @@ export interface SpawnErrorDetail {
   pid?: number;
   /** Effective watchdog timeout in ms, for rendering "30s" in the timeout banner. */
   timeoutMs?: number;
+  /**
+   * The watchdog signalled the unregistered pi process. Left `undefined` (not
+   * coerced to `false`) when the server did not say. See change: fix-session-bridge-registration.
+   */
+  terminated?: boolean;
+  /** Pids the reclaim was signalled to; carried for evidence, only `pid` is rendered. */
+  terminatedPids?: number[];
 }
 
-import {
-  clearSessionEvents,
-  intentStore,
-  publishSessionData,
-  publishSessionEvent,
-  publishSessionEvents,
-} from "@blackbelt-technology/dashboard-plugin-runtime";
-import { applyPluginConfigUpdate, getPluginConfig } from "@blackbelt-technology/dashboard-plugin-runtime/context";
+import { applyPluginConfigUpdate, clearSessionEvents, intentStore, publishSessionData, publishSessionEvent, publishSessionEvents } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 
 /**
  * Group key a session's ended count belongs under (D4/D9): the same
@@ -107,9 +127,9 @@ export interface MessageHandlerSetters {
   setSessions: React.Dispatch<React.SetStateAction<Map<string, DashboardSession>>>;
   setSessionStates: React.Dispatch<React.SetStateAction<Map<string, SessionState>>>;
   setSessionCommands: React.Dispatch<React.SetStateAction<Map<string, CommandInfo[]>>>;
-  // Note: setSessionFlows removed. flows-plugin reads `flowsList` from
-  // the per-session-data store directly. See change:
-  // pluginize-flows-via-registry.
+  // Note: setSessionFlows removed. The flow list is plugin-owned (flows plugin
+  // catalog event). See change: pluginize-flows-via-registry;
+  // flows-dock-chip-and-panel-actions.
   setFileResults: React.Dispatch<React.SetStateAction<{ query: string; files: FileEntry[] } | null>>;
   /** Per-session set of rel-paths that changed on disk (editor-pane banner). See change: split-editor-workspace. */
   setChangedOnDisk: React.Dispatch<React.SetStateAction<Map<string, Map<string, number>>>>;
@@ -128,7 +148,6 @@ export interface MessageHandlerSetters {
    * See change: upgrade-model-selector-primitives.
    */
   setModelRefreshErrorsMap: React.Dispatch<React.SetStateAction<Map<string, ProviderRefreshError[]>>>;
-  setRolesMap: React.Dispatch<React.SetStateAction<Map<string, RoleInfo>>>;
   setSpawnResult: React.Dispatch<React.SetStateAction<{ success: boolean; message: string } | null>>;
   setSessionOrderMap: React.Dispatch<React.SetStateAction<Map<string, string[]>>>;
   setPinnedDirectories: React.Dispatch<React.SetStateAction<string[]>>;
@@ -207,6 +226,12 @@ export interface MessageHandlerSetters {
    */
   setArchivedCountMap?: React.Dispatch<React.SetStateAction<Map<string, number>>>;
   /**
+   * Platform the server folds archive keys with (`sessions_snapshot.pathKeyPlatform`),
+   * replaced unconditionally on every snapshot so a reconnect to an older
+   * server clears a stale value. See change: fix-archive-fold-key-and-filter-chips.
+   */
+  setPathKeyPlatform?: (platform: NodeJS.Platform | undefined) => void;
+  /**
    * Non-window ended sessions already paged per group key — the next
    * `sessions_page` offset. Reset by every snapshot.
    * See change: fix-connect-snapshot-frame-loss (D9).
@@ -232,6 +257,12 @@ export interface MessageHandlerSetters {
    * See change: fix-connect-snapshot-frame-loss (D7/D9).
    */
   setSnapshotGeneration?: React.Dispatch<React.SetStateAction<number>>;
+  /**
+   * Ids merged into `sessions` by a deep-link lookup that no page/snapshot has
+   * delivered yet. A page result removes the ids it carries; a snapshot clears
+   * the set (it REPLACES `sessions`). See change: add-session-ui-deep-links-for-agents.
+   */
+  setLookupOnlyIds?: React.Dispatch<React.SetStateAction<Set<string>>>;
 }
 
 export interface MessageHandlerDeps {
@@ -328,12 +359,12 @@ export function useMessageHandler(
 ): (msg: ServerToBrowserMessage) => void {
   const {
     setSessions, setSessionStates, setSessionCommands,
-    setFileResults, setChangedOnDisk, setOpenspecMap, setFolderGitMap, setOpenspecGroupsMap, setModelsMap, setModelRefreshErrorsMap, setRolesMap, setSpawnResult,
+    setFileResults, setChangedOnDisk, setOpenspecMap, setFolderGitMap, setOpenspecGroupsMap, setModelsMap, setModelRefreshErrorsMap, setSpawnResult,
     setSessionOrderMap, setPinnedDirectories, setCollapsedFolders, setExpandedFolders, setCardSections, setGroupByPrefs, setFavoriteModels, setWorkspaces, setTerminals,
     setDiscoveredServers, setSpawnErrors, setResumeErrors,
     setDisplayPrefs, setLoadingHistory, setReplayInFlight, setCanvasMap, setHistoryGaps, setHistorySpliceRev,
-    setEndedTotalsMap, setArchivedCountMap, setPagedCount, setSnapshotGeneration,
-    setPageReplyGen, setPageExhausted,
+    setEndedTotalsMap, setArchivedCountMap, setPathKeyPlatform, setPagedCount, setSnapshotGeneration,
+    setPageReplyGen, setPageExhausted, setLookupOnlyIds,
   } = setters;
   const { send, navigate, clearSpawningCwd, spawningCwdsRef, subscribedRef, pendingTerminalCwdRef, lastCreatedTerminalIdRef, maxSeqMapRef, selectedSessionIdRef, pendingSpawnsRef, onSpawnFailed, loadingHistoryTimersRef, replayInFlightTimersRef, replayPersister, showToast, sessionsRef, openspecGetInflightRef, endedTotalsMap, markHistoryLoadFailed, clearHistoryLoadFailed } = deps;
   // One-shot per session: suppress a repeat auto-name toast for the same
@@ -347,6 +378,12 @@ export function useMessageHandler(
    * See change: lazy-load-session-history.
    */
   const historyGapsRef = useRef<Map<string, HistoryGapState>>(new Map());
+  // Plugin gap carries of the CURRENT windowed subscribe, per session. A head-tail
+  // replay's first `event_replay` (firstSeq 1) resets the session state and would
+  // wipe plugin state the carry just wrote, so the carry is re-applied after that
+  // fold. Slice arms are idempotent, so the second application is harmless.
+  // See change: move-subagents-to-plugin (D2).
+  const carryStashRef = useRef<Map<string, PluginEventCarryMessage[]>>(new Map());
   const publishGap = useCallback((sessionId: string, gap: HistoryGapState | undefined) => {
     if (gap) historyGapsRef.current.set(sessionId, gap);
     else historyGapsRef.current.delete(sessionId);
@@ -634,6 +671,24 @@ export function useMessageHandler(
       }
 
       case "session_updated":
+        // Live unread edge / refresh on a LOADED session → pending "review
+        // arrival". Read the prior row BEFORE the updater and record OUTSIDE
+        // it (updaters must stay pure under StrictMode). Snapshots, paging and
+        // lookups never reach this branch. See change: add-review-rows-to-question-stack (D5).
+        {
+          const updates = msg.updates as Partial<DashboardSession>;
+          const prior = sessionsRef?.current.get(msg.sessionId);
+          if (prior) {
+            if (updates.unread === false) reviewArrivals.drop(msg.sessionId);
+            else if (typeof updates.unreadAt === "number" && Number.isFinite(updates.unreadAt)) {
+              // The unread edge (even with an equal ms stamp), or a refresh of an
+              // already-unread session; never a stale stamp on a read session.
+              const edge = updates.unread === true && !prior.unread;
+              const refresh = (updates.unread === true || prior.unread === true) && updates.unreadAt !== prior.unreadAt;
+              if (edge || refresh) reviewArrivals.record(msg.sessionId, updates.unreadAt);
+            }
+          }
+        }
         setSessions((prev) => {
           const next = new Map(prev);
           const existing = next.get(msg.sessionId);
@@ -716,6 +771,7 @@ export function useMessageHandler(
         break;
 
       case "session_removed":
+        reviewArrivals.drop(msg.sessionId);
         setSessions((prev) => {
           const next = new Map(prev);
           const existing = next.get(msg.sessionId);
@@ -773,6 +829,7 @@ export function useMessageHandler(
         break;
 
       case "session_archived":
+        reviewArrivals.drop(msg.sessionId);
         // archive-sessions-lazy-load: DELETE the id (distinct from
         // `session_removed`, which keeps the row as ended — the archived
         // session left the live set entirely and lives in the folder fold).
@@ -819,6 +876,7 @@ export function useMessageHandler(
         break;
 
       case "session_state_reset":
+        carryStashRef.current.delete(msg.sessionId);
         setSessionStates((prev) => {
           const next = new Map(prev);
           // Carry `pendingPrompt` across reset: it's optimistic UI state
@@ -839,7 +897,26 @@ export function useMessageHandler(
             next.get(msg.sessionId),
           );
           if (carry) fresh.pendingPrompt = carry;
-          next.set(msg.sessionId, fresh);
+          // A view that shows a transcript keeps showing it until the replay
+          // that follows ends (`isLast`); the rebuild accumulates hidden. An
+          // empty view is replaced as before.
+          // See change: fix-reload-during-run (D6, task 5.2).
+          const shown = next.get(msg.sessionId);
+          // The gap bookkeeping is dropped below, so its divider row goes too.
+          // Interactive rows follow the carry rule (answered ones go), so the
+          // shown view takes the carried set from `fresh`.
+          const shownRows =
+            shown?.messages.filter((m) => m.id !== HISTORY_GAP_ROW_ID && m.role !== "interactiveUi") ?? [];
+          if (shown && shownRows.length > 0) {
+            next.set(msg.sessionId, {
+              ...shown,
+              messages: [...shownRows, ...fresh.messages],
+              interactiveRequests: fresh.interactiveRequests,
+              rebuild: fresh,
+            });
+          } else {
+            next.set(msg.sessionId, fresh);
+          }
           return next;
         });
         maxSeqMapRef.current.set(msg.sessionId, 0);
@@ -884,6 +961,40 @@ export function useMessageHandler(
         scheduleLiveFlush();
         break;
       }
+
+      // Side thread (`/btw`): the bridge's snapshot replaces the slice; a delta
+      // appends to the in-flight partial when it matches (turn id, newer seq).
+      // Never touches `messages`. See change: add-btw-side-thread.
+      case "btw_state":
+        if (!msg.state || typeof msg.state !== "object") break;
+        setSessionStates((prev) => {
+          const next = new Map(prev);
+          next.set(msg.sessionId, applyBtwSnapshot(prev.get(msg.sessionId) ?? createInitialState(), msg.state));
+          return next;
+        });
+        break;
+
+      // Latest context breakdown per session; replaced wholesale. Dropped by
+      // `session_state_reset` (fresh state). See change: add-context-breakdown-view.
+      case "context_breakdown":
+        setSessionStates((prev) => {
+          const next = new Map(prev);
+          next.set(msg.sessionId, { ...(prev.get(msg.sessionId) ?? createInitialState()), contextBreakdown: msg });
+          return next;
+        });
+        break;
+
+      case "btw_delta":
+        setSessionStates((prev) => {
+          const current = prev.get(msg.sessionId);
+          if (!current) return prev;
+          const folded = applyBtwDelta(current, msg);
+          if (folded === current) return prev;
+          const next = new Map(prev);
+          next.set(msg.sessionId, folded);
+          return next;
+        });
+        break;
 
       // Bridge ack for an idle-scoped optimistic send. fresh:true promotes the
       // pendingPrompt bubble to "sent"; fresh:false drops it (the send raced
@@ -950,13 +1061,6 @@ export function useMessageHandler(
         publishSessionData(msg.sessionId, "commandsList", msg.commands);
         break;
 
-      case "flows_list":
-        // Mirrored to the plugin-runtime per-session-data store so
-        // flows-plugin's SessionFlowActionsClaim and FlowsCommandRoutes
-        // can read the flows list. The shell does not retain it.
-        publishSessionData(msg.sessionId, "flowsList", msg.flows);
-        break;
-
       case "files_list":
         setFileResults({ query: msg.query, files: msg.files });
         break;
@@ -1010,6 +1114,14 @@ export function useMessageHandler(
         break;
       }
 
+      case "preview_exposure_changed": {
+        // The dashboard became reachable beyond this machine: open live viewers
+        // re-read the policy and re-mint without scripts. See change:
+        // improve-canvas-html-and-url-ux (D5).
+        notifyExposureChanged(msg.epoch);
+        break;
+      }
+
       case "models_list": {
         const models = filterVisibleModels(msg.models);
         // Models are GLOBAL in pi-coding-agent (single ModelRegistry per pi
@@ -1046,47 +1158,6 @@ export function useMessageHandler(
           const next = new Map(prev);
           next.set(msg.sessionId, errs);
           return next;
-        });
-        const prevCfg = getPluginConfig("roles") as Record<string, unknown>;
-        applyPluginConfigUpdate({
-          type: "plugin_config_update",
-          id: "roles",
-          config: { ...prevCfg, models },
-        });
-        break;
-      }
-
-      case "roles_list": {
-        // Roles are GLOBAL in pi-flows (single `~/.pi/agent/providers.json`).
-        // The `sessionId` on this WS message only identifies the session that
-        // *initiated* the change — the data itself has no session dimension.
-        // We mirror the global storage by routing the payload through the
-        // built-ins plugin's config (`usePluginConfig<BuiltinsConfig>` in
-        // BuiltInRolesSettings reads it). This piggybacks on the existing
-        // plugin-config plumbing used by every other plugin’s settings UI.
-        //
-        // See change: fix-pi-flows-end-to-end (Group 5 — global roles+models).
-        const roleInfo = {
-          roles: msg.roles,
-          presets: msg.presets,
-          activePreset: msg.activePreset,
-          // Carry the built-in role-name set into the roles plugin config so
-          // BuiltInRolesSettings renders the Built-in/Custom split and the
-          // "＋ Add custom role" control. Dropping it here (the original defect)
-          // forced the flat back-compat layout.
-          // See change: fix-builtin-role-names-relay.
-          builtinRoleNames: msg.builtinRoleNames,
-        };
-        setRolesMap((prev) => {
-          const next = new Map(prev);
-          next.set(msg.sessionId, roleInfo);
-          return next;
-        });
-        const prevCfg = getPluginConfig("roles") as Record<string, unknown>;
-        applyPluginConfigUpdate({
-          type: "plugin_config_update",
-          id: "roles",
-          config: { ...prevCfg, ...roleInfo },
         });
         break;
       }
@@ -1142,7 +1213,11 @@ export function useMessageHandler(
 
       /**
        * Splice a backfilled segment into the gap. Touches `messages[]` and
-       * NOTHING ELSE (D10): it does not move `maxSeqMapRef` (backfilled seqs
+       * NOTHING ELSE (D10) — with ONE exception: each spliced call the server
+       * reports open (`openToolCallIds`) that `current.toolCalls` lacks gains a
+       * complete running entry, so its real end, the `session_ended` heal, the
+       * stale reconcile and the superseded heal can all close it
+       * (fix-backfill-elides-live-tools D2). It does not move `maxSeqMapRef` (backfilled seqs
        * are below the live high-water mark by construction), does not
        * `publishSessionEvents` (a live-event fan-out — replaying history into
        * it would double-count plugin state), and does not write to
@@ -1200,15 +1275,26 @@ export function useMessageHandler(
              */
             // Re-seat ts-placed notifies so a backfilled row older than a
             // notify ends above it. See change: collapse-and-order-notify-rows (D5).
+            // Calls the server reports still open at serve time stay running
+            // instead of eliding. See change: fix-backfill-elides-live-tools (D2).
+            const openIds = new Set(msg.openToolCallIds ?? []);
+            const spliced = finalizeBackfillSegment(seg.messages, openIds);
             const messages = reseatTimedNotifies([
               ...current.messages.slice(0, at + 1),
               // Correctness floor before merge: no orphaned spinner, no
               // permanently-streaming bubble (D5).
-              ...finalizeBackfillSegment(seg.messages),
+              ...spliced,
               ...current.messages.slice(at + 1),
             ]);
+            let toolCalls = current.toolCalls;
+            const segmentStart = msg.events[0]?.event.timestamp;
+            for (const row of spliced) {
+              if (row.role !== "toolResult" || row.toolStatus !== "running" || !row.toolCallId) continue;
+              if (!openIds.has(row.toolCallId)) continue;
+              toolCalls = seedRunningToolCall(toolCalls, row, current.assistantInferenceSeq, segmentStart);
+            }
             const next = new Map(prev);
-            next.set(msg.sessionId, { ...current, messages });
+            next.set(msg.sessionId, { ...current, messages, toolCalls });
             return next;
           });
         }
@@ -1304,8 +1390,32 @@ export function useMessageHandler(
         break;
       }
 
+      /**
+       * Gap events one plugin carries across a windowed replay. Applied ONLY
+       * through that plugin's slice reducer and finalizer: no chat row, no
+       * `maxSeq`, no gap bookkeeping, no persister write, no `publishSessionEvents`.
+       * See change: move-subagents-to-plugin (D2).
+       */
+      case "plugin_event_carry": {
+        const list = carryStashRef.current.get(msg.sessionId) ?? [];
+        list.push(msg);
+        carryStashRef.current.set(msg.sessionId, list);
+        setSessionStates((prev) => {
+          const current = prev.get(msg.sessionId);
+          if (!current) return prev;
+          const reduced = applyCarry(current, [msg]);
+          if (reduced === current) return prev;
+          const next = new Map(prev);
+          next.set(msg.sessionId, reduced);
+          return next;
+        });
+        break;
+      }
+
       case "event_replay": {
         const firstSeq = msg.events.length > 0 ? msg.events[0].seq : null;
+        const stashedCarry = carryStashRef.current.get(msg.sessionId);
+        if (stashedCarry && msg.events.length > 0) carryStashRef.current.delete(msg.sessionId);
         // Reset on every full replay sweep: firstSeq===1 (cold start) OR
         // firstSeq <= maxSeq for this session (server is re-replaying events
         // the client has already accounted for, e.g. paginated reconnect
@@ -1315,11 +1425,17 @@ export function useMessageHandler(
         const shouldReset = firstSeq != null && (firstSeq === 1 || firstSeq <= maxSeq);
         setSessionStates((prev) => {
           const next = new Map(prev);
+          // While a reset's rebuild is pending, the batch folds into the hidden
+          // `rebuild` state; the shown transcript is untouched until `isLast`.
+          // See change: fix-reload-during-run (D6, task 5.2).
+          const shownState = next.get(msg.sessionId);
+          const hold = shownState?.rebuild;
+          const prevState = hold ?? shownState;
           // Same rationale as session_state_reset: preserve optimistic
           // pendingPrompt across the full-replay reset branch.
           // See change: preserve-pending-prompt-across-replay.
-          const carry = shouldReset ? carryPendingPrompt(next.get(msg.sessionId)?.pendingPrompt) : undefined;
-          let current = shouldReset ? createInitialState() : (next.get(msg.sessionId) ?? createInitialState());
+          const carry = shouldReset ? carryPendingPrompt(prevState?.pendingPrompt) : undefined;
+          let current = shouldReset ? createInitialState() : (prevState ?? createInitialState());
           if (carry) current.pendingPrompt = carry;
           // Place the gap divider at the head→tail boundary: immediately before
           // the first event whose seq belongs to the tail segment. Placement
@@ -1337,14 +1453,24 @@ export function useMessageHandler(
           // across the full-sweep reset — merged AFTER the fold, at the tail, so
           // the fold's toolCallId scans never see the carried rows (design D8
           // of fix-pending-prompt-lost-on-replay).
-          if (shouldReset) current = withCarriedInteractiveRequests(current, next.get(msg.sessionId));
+          // A reset wiped the plugin state the windowed carry wrote: re-apply it.
+          if (shouldReset && stashedCarry) current = applyCarry(current, stashedCarry);
+          if (shouldReset) current = withCarriedInteractiveRequests(current, prevState);
           // Re-tail the pending rows after EVERY batch, not only the reset one:
           // a multi-batch full replay appends later transcript rows AFTER the
           // carried dialog, burying it mid-transcript (virtualized off-screen)
           // while its entry keeps the desync detector suppressed. See change:
           // fix-pending-prompt-lost-on-replay (design D8).
           current = retailPendingInteractiveRows(current);
-          next.set(msg.sessionId, current);
+          if (hold && shownState) {
+            const { rebuild: _hidden, ...shown } = shownState;
+            next.set(
+              msg.sessionId,
+              msg.isLast === true ? mergeRebuiltTranscript(shown, current) : { ...shownState, rebuild: current },
+            );
+          } else {
+            next.set(msg.sessionId, current);
+          }
           return next;
         });
         // Mirror the replayed batch into the plugin-runtime per-session event
@@ -1449,6 +1575,19 @@ export function useMessageHandler(
         break;
       }
 
+      case "sudo_credential_request": {
+        // Never log the payload: it carries command text. See change: add-sudo-credential-prompt.
+        const { type: _t, ...request } = msg;
+        setSudoCredentialRequest(request);
+        break;
+      }
+      case "sudo_credential_dismiss":
+        dismissSudoCredentialRequest(msg.sessionId, msg.callId);
+        break;
+      case "sudo_credential_cache":
+        setSudoCredentialCache(msg.sessionId, msg.expiresAt);
+        break;
+
       case "recovery_offer":
         // Cold-start interrupted-session offer. Sticky top-right notification
         // (no auto-timeout). `graceUntil` gates Reopen actionability while
@@ -1531,6 +1670,9 @@ export function useMessageHandler(
             next.delete(msg.cwd);
             return next;
           });
+          // A dropped model / role / thinking choice: the spawn still ran, so a
+          // non-blocking warning only. See change: add-spawn-model-choice (D2).
+          if (msg.choiceWarning) showToast?.(msg.choiceWarning, "warning");
         }
         break;
 
@@ -1613,6 +1755,8 @@ export function useMessageHandler(
             pid: msg.pid,
             stderr: msg.stderrTail,
             timeoutMs: msg.timeoutMs,
+            terminated: msg.terminated,
+            terminatedPids: msg.terminatedPids,
           });
           return next;
         });
@@ -1678,6 +1822,7 @@ export function useMessageHandler(
           for (const s of msg.sessions) next.set(s.id, s);
           return next;
         });
+        setLookupOnlyIds?.((prev) => removeLookupOnly(prev, msg.sessions.map((s) => s.id)));
         setSessionOrderMap((prev) => {
           const next = new Map(prev);
           const current = prev.get(msg.cwd) ?? [];
@@ -1749,6 +1894,10 @@ export function useMessageHandler(
         // “Show N ended” divider after a reconnect.
         // See change: fix-stale-sessions-on-reconnect.
         setSessions(new Map(msg.sessions.map((s) => [s.id, s])));
+        // A (re)connect is a LOAD: pending live arrivals must not ring against it.
+        // See change: add-review-rows-to-question-stack.
+        reviewArrivals.reset();
+        setLookupOnlyIds?.((prev) => (prev.size === 0 ? prev : new Set()));
         setSessionOrderMap(new Map(Object.entries(msg.orders)));
         // D4/D9: endedTotals replaced wholesale; pages are void after a
         // snapshot (the window resets); the generation bump re-runs OpenSpec
@@ -1759,6 +1908,9 @@ export function useMessageHandler(
         // the rest of the snapshot. `?? {}` tolerates a pre-change server
         // omitting the field at runtime.
         setArchivedCountMap?.(new Map(Object.entries(msg.archivedCountByCwd ?? {})));
+        // Unconditional (undefined included): an older server must clear a
+        // stale platform. See change: fix-archive-fold-key-and-filter-chips.
+        setPathKeyPlatform?.(msg.pathKeyPlatform);
         setPagedCount?.(new Map());
         // D3: a snapshot resets the paging offset, so the exhausted mark is
         // cleared UNCONDITIONALLY here (not on a value diff): a reconnect whose
@@ -1939,7 +2091,15 @@ export function useMessageHandler(
       // A cap refusal: notice in the slot that asked (tab bar vs chat). Sent only
       // to the requesting socket. See change: harden-server-capability-bounds.
       case "terminal_limit_reached":
+        if (pendingTerminalCwdRef.current === msg.cwd) pendingTerminalCwdRef.current = null;
         showTerminalLimitNotice({ scope: msg.scope, limit: msg.limit, cwd: msg.cwd, inline: msg.inline });
+        break;
+
+      // A cwd refusal (not admitted / undecidable / unknown session): no terminal state, a
+      // dismissible notice (newer replaces older). See change: harden-git-terminal-plugin-boundaries.
+      case "terminal_error":
+        if (pendingTerminalCwdRef.current === msg.cwd) pendingTerminalCwdRef.current = null;
+        showTerminalLimitNotice({ kind: "error", code: msg.code, message: msg.message, cwd: msg.cwd, inline: msg.inline });
         break;
 
       // A remote pin / add / move-folder outside the shared roots was dropped.
@@ -1975,6 +2135,10 @@ export function useMessageHandler(
 
       case "package_progress":
       case "package_operation_complete":
+      case "package_queue_state":
+      case "package_queue_drained":
+      case "package_reload_settled":
+      case "package_providers_changed":
         // Dispatch to component-level hooks via custom DOM event
         window.dispatchEvent(new CustomEvent("pi-package-event", { detail: msg }));
         break;
@@ -2011,6 +2175,15 @@ export function useMessageHandler(
         // refetch /api/health and propagate the new enabled set into the
         // slot registry. See change: add-plugin-activation-ui.
         window.dispatchEvent(new CustomEvent("plugin-config-update", { detail: msg }));
+        break;
+
+      case "plugins_changed":
+        // Full plugin status snapshot (discovery refresh, toggle, local detection).
+        // Re-emitted as a DOM event, like `plugin-config-update`, so the Plugins tab and
+        // `usePluginEnabledSet` stay independent of the WS plumbing. An older client
+        // that lacks this case ignores the type via the default branch.
+        // See change: decouple-plugins-from-core (tasks 5.8, 5.11, 5.18).
+        window.dispatchEvent(new CustomEvent("plugins-changed", { detail: msg }));
         break;
 
       // bootstrap_status_update + bootstrap_ticket_complete WS messages
@@ -2092,5 +2265,5 @@ export function useMessageHandler(
         break;
       }
     }
-  }, [send, clearSpawningCwd, navigate, setSessions, setSessionStates, setSessionCommands, setFileResults, setChangedOnDisk, setOpenspecMap, setModelsMap, setModelRefreshErrorsMap, setRolesMap, setSpawnResult, setSessionOrderMap, setPinnedDirectories, setCollapsedFolders, setExpandedFolders, setCardSections, setGroupByPrefs, setFavoriteModels, setWorkspaces, setTerminals, setDiscoveredServers, setLoadingHistory, setReplayInFlight, setCanvasMap, spawningCwdsRef, subscribedRef, pendingTerminalCwdRef, maxSeqMapRef, selectedSessionIdRef, loadingHistoryTimersRef, replayInFlightTimersRef, replayPersister, flushLiveEvents, scheduleLiveFlush, publishGap, setHistorySpliceRev, setEndedTotalsMap, setPagedCount, setSnapshotGeneration, setPageReplyGen, setPageExhausted, sessionsRef, openspecGetInflightRef, markHistoryLoadFailed, clearHistoryLoadFailed, onSpawnFailed]);
+  }, [send, clearSpawningCwd, navigate, setSessions, setSessionStates, setSessionCommands, setFileResults, setChangedOnDisk, setOpenspecMap, setModelsMap, setModelRefreshErrorsMap, setSpawnResult, setSessionOrderMap, setPinnedDirectories, setCollapsedFolders, setExpandedFolders, setCardSections, setGroupByPrefs, setFavoriteModels, setWorkspaces, setTerminals, setDiscoveredServers, setLoadingHistory, setReplayInFlight, setCanvasMap, spawningCwdsRef, subscribedRef, pendingTerminalCwdRef, maxSeqMapRef, selectedSessionIdRef, loadingHistoryTimersRef, replayInFlightTimersRef, replayPersister, flushLiveEvents, scheduleLiveFlush, publishGap, setHistorySpliceRev, setEndedTotalsMap, setPagedCount, setSnapshotGeneration, setPageReplyGen, setPageExhausted, sessionsRef, openspecGetInflightRef, markHistoryLoadFailed, clearHistoryLoadFailed, onSpawnFailed]);
 }

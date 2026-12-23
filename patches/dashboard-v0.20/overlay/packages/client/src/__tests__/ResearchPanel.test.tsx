@@ -45,6 +45,15 @@ const STATE = JSON.stringify({
       status: "supported",
       acceptance: { verdict: "accepted" },
       publication: { authorized: true },
+      effectiveState: {
+        schema: "pi-research-loop.claim-effective-projection.v1",
+        projectedBy: "research-host",
+        internallyAccepted: true,
+        publicationAuthorized: true,
+        acceptanceStatus: "accepted",
+        publicationStatus: "authorized",
+        evidenceStatus: "verified",
+      },
     },
   ],
   budget: { maxAttempts: 60 },
@@ -154,8 +163,10 @@ describe("research panel in the folder split", () => {
     }
     expect(screen.getByTestId("schematic-notice").textContent).toContain("正式科研记录与执行观测分别同步");
     expect(screen.getByText("研究工作台保留全部内容")).toBeTruthy();
-    expect(screen.getByText("内部验收：accepted")).toBeTruthy();
+    expect(screen.getByText("内部验收：内部验收有效")).toBeTruthy();
     expect(screen.getByText("发表授权：已授权（非实际发表）")).toBeTruthy();
+    expect(screen.getByText(/1 \/ 1 条主张当前内部验收有效/)).toBeTruthy();
+    expect(screen.getByText("1 条有效内部验收")).toBeTruthy();
     expect(screen.getByTestId("research-tab-overview").textContent).toBe("研究总览");
     expect(screen.getByTestId("research-overview-and-budget")).toBeTruthy();
   });

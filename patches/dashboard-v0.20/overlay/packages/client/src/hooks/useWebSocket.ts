@@ -1,8 +1,11 @@
-import { setSender as setPluginActionSender } from "@blackbelt-technology/dashboard-plugin-runtime";
+import {
+  setSender as setPluginActionSender,
+} from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { clearAccessToken } from "@blackbelt-technology/pi-dashboard-client-utils/identity/token-store";
 import type { BrowserToServerMessage, ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getApiBase } from "../lib/api/api-context.js";
+import { isLoopbackHost } from "../lib/gateway/gateway-connection.js";
 import { appendWsTicket, getApiBearer, isDevicePaired, mintWsTicket } from "../lib/pairing/device-auth.js";
 
 export type ConnectionStatus = "connected" | "connecting" | "offline" | "auth_required";
@@ -52,6 +55,18 @@ export type SendVerdict =
   | { status: "handed" }
   | { status: "queued"; /** Correlates the queued message with its outbox entry. */ entryId: number }
   | { status: "rejected"; reason: "no_socket" | "send_failed" };
+
+/**
+ * Rejection for a send that must NOT enter the outbox: no socket at all, or a
+ * secret-bearing / answer-once `sudo_credential_*` frame — a replay after
+ * reconnect could deliver a stale password or answer a different prompt, so the
+ * caller must see the rejection and retry explicitly.
+ * See change: add-sudo-credential-prompt.
+ */
+function refuseUnqueueable(socket: WebSocket | null, msg: BrowserToServerMessage): SendVerdict | null {
+  if (!socket || msg.type.startsWith("sudo_credential_")) return { status: "rejected", reason: "no_socket" };
+  return null;
+}
 
 interface OutboxEntry {
   /** Process-unique id; the caller keys late drop reports on it, NOT on text. */
@@ -181,9 +196,18 @@ export function useWebSocket(url: string, onIdentityExpired?: () => void | Promi
 
       ws.onopen = () => {
         setStatus("connected");
+        // The package-queue mirror re-reads the server queue on every (re)connect.
+        window.dispatchEvent(new Event("pi-ws-open"));
         backoffRef.current = 1000;
         failCountRef.current = 0;
         probeFailRef.current = 0;
+        // This tab renders the negotiated preview tiers (same token set a mint sends): the server counts it as a
+        // tier-5 viewer only with this announcement. See change: serve-live-previews-on-capability-origin (D9).
+        try {
+          ws.send(JSON.stringify({ type: "live_preview_accept", accept: ["origin", "preview"] }));
+        } catch {
+          // a socket that closed during open: the reconnect re-announces
+        }
         flushOutbox(ws);
       };
 
@@ -274,9 +298,13 @@ export function useWebSocket(url: string, onIdentityExpired?: () => void | Promi
   // ride the socket (F6). Mint a FRESH single-use ticket per (re)connect and
   // present only that. Browsers with neither (cookie/loopback auth) skip
   // ticketing — unchanged path.
+  // A non-loopback page with neither may still hold a device cookie planted out of
+  // band (Electron server window): probe a cookie ticket so the socket is admitted.
   const connect = useCallback(() => {
-    if (getApiBearer() || isDevicePaired()) {
-      mintWsTicket("browser")
+    const credentialed = Boolean(getApiBearer()) || isDevicePaired();
+    const probeCookie = !credentialed && !isLoopbackHost(window.location.hostname);
+    if (credentialed || probeCookie) {
+      mintWsTicket("browser", { probeCookie })
         .then((ticket) => openSocket(ticket ? appendWsTicket(url, ticket) : url))
         .catch(() => openSocket(url));
     } else {

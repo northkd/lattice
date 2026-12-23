@@ -16,7 +16,11 @@
  * See change: split-editor-workspace.
  */
 
-import { findEditorPaneTabClaim, useSlotClaimsVersion, useSlotRegistryOrNull } from "@blackbelt-technology/dashboard-plugin-runtime";
+import {
+  findEditorPaneTabClaim,
+  useSlotClaimsVersion,
+  useSlotRegistryOrNull,
+} from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { fileKind } from "@blackbelt-technology/pi-dashboard-shared/file-kind.js";
 import type { TerminalSession } from "@blackbelt-technology/pi-dashboard-shared/terminal-types.js";
 import type { FileEntry } from "@blackbelt-technology/pi-dashboard-shared/types.js";
@@ -26,12 +30,14 @@ import type { FileDigest } from "../../lib/file-digest.js";
 import {
   type EditorPaneAction,
   type EditorPaneState,
+  type UrlOpener,
   useEditorPaneState,
 } from "../../lib/layout/editor-pane-state.js";
 import { type SplitMode, type SplitOrientation, type SplitState, useSplitState } from "../../lib/layout/split-state.js";
 import { type TerminalPaneTabs, useTerminalPaneTabs } from "../../lib/layout/use-terminal-pane-tabs.js";
+import type { Opener } from "../../lib/live-preview/preview-policy.js";
 import { saveTreeVisible } from "../../lib/util/tree-visible.js";
-import { isPseudoTabViewer } from "../editor-pane/viewer-kinds.js";
+import { isPseudoTabViewer, isSourceTabPath, SOURCE_TAB_PREFIX } from "../editor-pane/viewer-kinds.js";
 import { type TrackedFileWrite, TrackedFileWriteProvider } from "./tracked-file-write.js";
 import { useChangeVerification } from "./use-change-verification.js";
 
@@ -68,6 +74,9 @@ export interface SplitWorkspaceContextValue {
   cwd: string;
   onSelectSession?: (sessionId: string) => void;
   sessionCosts: Readonly<Record<string, number>>;
+  /** True when `cwd` is empty because the viewed session could not be resolved
+   *  (archived summary fetch failed), not because it is still loading. */
+  cwdUnavailable: boolean;
   split: SplitState;
   updateSplit: (patch: Partial<SplitState>) => void;
   /** Set the content-area layout mode (header segmented switch). */
@@ -86,18 +95,37 @@ export interface SplitWorkspaceContextValue {
    * active-tab change, no pending scroll, marked unread. `autoOpened` marks an
    * agent (canvas auto-open) as the opener — provenance, independent of both:
    * a viewer it mounts opts out of the access-grant dialog (see change:
-   * surface-denial-remedy-in-previews, D4).
+   * surface-denial-remedy-in-previews, D4). `htmlMode: "static"` (an HTML file) seeds the viewer's
+   * Scripts ⇄ Static toggle at Static (see change: rich-chat-links, D10).
    */
   openInSplit: (
     relPath: string,
     line?: number,
     restrictCsp?: boolean,
-    opts?: { background?: boolean; autoOpened?: boolean },
+    opts?: { background?: boolean; autoOpened?: boolean; htmlMode?: "static" },
   ) => void;
-  /** Open a loopback dev-server URL in the `live-server` split viewer (auto-launched). */
-  openLiveTarget: (url: string, opts?: { background?: boolean }) => void;
-  /** Open a generic URL/youtube target in the `url` split viewer (auto-canvas S35). */
-  openUrlTarget: (url: string, opts?: { background?: boolean }) => void;
+  /**
+   * Open a loopback dev-server URL in the `live-server` split viewer (auto-launched).
+   * `opener` is provenance: `operator` (default: a click) vs `agent` (the confirm-chip
+   * tap, which consents to connecting only → restricted egress). `bump` marks a
+   * re-declare of an already-open target (see `openStaticTarget`).
+   */
+  openLiveTarget: (url: string, opts?: { background?: boolean; opener?: Opener; bump?: boolean }) => void;
+  /**
+   * Open a local HTML file as a served page in the `live-server` viewer under a
+   * `static:<absolute file path>` tab (one tab per file; the static target is a
+   * shared backing resource). `opener` decides the egress policy: `agent` →
+   * restricted + autoOpened, `operator` (default) → open. `bump` = the canvas
+   * re-declared an already-open tab: inactive → `reloadNonce`, active →
+   * `updatedByAgent`. See change: improve-canvas-html-and-url-ux (D8).
+   */
+  openStaticTarget: (cwd: string, path: string, opts?: { background?: boolean; opener?: Opener; bump?: boolean }) => void;
+  /**
+   * Open a generic URL/youtube target in the `url` split viewer (auto-canvas S35). One tab per URL. `opener`
+   * (in-memory tab state): `operator-click` (a plain click on a web link, `useWebLinkOpen`) upgrades + bumps an
+   * existing tab; `agent` never downgrades it. See change: rich-chat-links (D7/D11).
+   */
+  openUrlTarget: (url: string, opts?: { background?: boolean; opener?: UrlOpener }) => void;
   /**
    * Open (or focus) a plugin-owned `<pathPrefix>:<rest>` tab. Returns `false`
    * (and opens nothing) when no enabled `editor-pane-tab` claim owns the
@@ -112,6 +140,11 @@ export interface SplitWorkspaceContextValue {
   /** Open the existing file pane without closing research or terminal tabs. */
   openFiles?: () => void;
   filesRevealSignal?: number;
+  /**
+   * Open a file's source, read-only, as a `source:<abs>` tab in the `monaco` viewer (coexists with the file's
+   * rendered tab; one tab per file). See change: rich-chat-links (D10).
+   */
+  openSourceTab: (path: string) => void;
   /** Open the split and reveal the Changes section in the pane rail. */
   openChanges: () => void;
   /** Bumps whenever `openChanges()` fires so the rail section expands + scrolls into view. */
@@ -124,6 +157,13 @@ export interface SplitWorkspaceContextValue {
   fileResults: { query: string; files: FileEntry[] } | null;
   /** Fire a bridge filename walk for the editor search panel (Filenames mode). */
   onFilenameSearch: (query: string, regex: boolean) => void;
+  /**
+   * True only when the provider was given `onFilenameSearch` (session panes).
+   * Folder panes leave it false: the pane then has no rail Search view, no
+   * "Open file…" item, and Cmd-P / Cmd-Shift-F are not intercepted.
+   * See change: scope-anchor-editor-pane-controls (D4).
+   */
+  hasFileSearch: boolean;
   /**
    * Rel-paths whose bytes really differ from the tab baseline (drives the
    * changed-on-disk banner). With change detection on this is the VERIFIED set;
@@ -192,6 +232,8 @@ interface ProviderProps {
   cwd: string;
   onSelectSession?: (sessionId: string) => void;
   sessionCosts?: Readonly<Record<string, number>>;
+  /** Empty `cwd` is permanent (session row failed to resolve). See change: fix-archived-session-view-header-and-stale-artifact-tab (D4). */
+  cwdUnavailable?: boolean;
   /** Responsive orientation (`h` desktop / `v` stacked); mirrored into persisted state. */
   orientation: SplitOrientation;
   /** Bridge filename-walk result (from `App`); optional so tests can omit it. */
@@ -243,6 +285,7 @@ export function SplitWorkspaceProvider({
   cwd,
   onSelectSession,
   sessionCosts: providedSessionCosts,
+  cwdUnavailable = false,
   orientation,
   fileResults = null,
   onFilenameSearch,
@@ -327,7 +370,7 @@ export function SplitWorkspaceProvider({
   }, [split.mode, updateSplit]);
 
   const openInSplit = useCallback(
-    (relPath: string, line?: number, restrictCsp?: boolean, opts?: { background?: boolean; autoOpened?: boolean }) => {
+    (relPath: string, line?: number, restrictCsp?: boolean, opts?: { background?: boolean; autoOpened?: boolean; htmlMode?: "static" }) => {
       if (!relPath) return;
       const viewer = fileKind(absOf(cwd, relPath)).viewer;
       // Background only applies when the editor is already shown; from `closed`
@@ -340,6 +383,7 @@ export function SplitWorkspaceProvider({
         restrictCsp,
         activate: !background,
         autoOpened: opts?.autoOpened === true,
+        htmlMode: opts?.htmlMode,
       });
       ensureRevealed();
       // A background tab is not activated; a stashed scroll would jump when the
@@ -350,25 +394,51 @@ export function SplitWorkspaceProvider({
   );
 
   const openLiveTarget = useCallback(
-    (url: string, opts?: { background?: boolean }) => {
+    (url: string, opts?: { background?: boolean; opener?: Opener; bump?: boolean }) => {
       // NOT via openInSplit — that derives the viewer from fileKind and can
       // never yield `live-server`. The `openFile` reducer is idempotent by
       // path, so the same URL reuses its tab.
       const background = opts?.background === true && split.mode !== "closed";
-      dispatch({ type: "openFile", path: `live:${url}`, viewer: "live-server", activate: !background });
+      dispatch({
+        type: "openFile",
+        path: `live:${url}`,
+        viewer: "live-server",
+        activate: !background,
+        autoOpened: opts?.opener === "agent",
+        bump: opts?.bump,
+      });
+      ensureRevealed();
+    },
+    [dispatch, ensureRevealed, split.mode],
+  );
+
+  const openStaticTarget = useCallback(
+    (targetCwd: string, path: string, opts?: { background?: boolean; opener?: Opener; bump?: boolean }) => {
+      if (!path) return;
+      // One tab per file, keyed by its absolute path (also for files outside the cwd).
+      const abs = /^(\/|[A-Za-z]:[\\/])/.test(path) ? path : absOf(targetCwd, path);
+      const background = opts?.background === true && split.mode !== "closed";
+      dispatch({
+        type: "openFile",
+        path: `static:${abs}`,
+        viewer: "live-server",
+        activate: !background,
+        autoOpened: opts?.opener === "agent",
+        bump: opts?.bump,
+      });
       ensureRevealed();
     },
     [dispatch, ensureRevealed, split.mode],
   );
 
   const openUrlTarget = useCallback(
-    (url: string, opts?: { background?: boolean }) => {
+    (url: string, opts?: { background?: boolean; opener?: UrlOpener }) => {
       // Generic url/youtube canvas target — opened under a virtual `url:<url>`
       // path so the `url` split viewer (dispatchPreview → PreviewBody) renders
       // it. Idempotent by path. See change: auto-canvas (S35).
       if (!url) return;
       const background = opts?.background === true && split.mode !== "closed";
-      dispatch({ type: "openFile", path: `url:${url}`, viewer: "url", activate: !background });
+      dispatch({ type: "openFile", path: `url:${url}`, viewer: "url", activate: !background, opener: opts?.opener });
       ensureRevealed();
     },
     [dispatch, ensureRevealed, split.mode],
@@ -420,6 +490,17 @@ export function SplitWorkspaceProvider({
     setFilesRevealSignal(n => n + 1);
     ensureRevealed();
   }, [cwd, scope, sessionId, paneState.openFiles, dispatch, ensureRevealed]);
+  // Source tabs open under a virtual `source:<abs>` path (the `diff:` pattern): one per file, beside the file's
+  // own rendered tab, never colliding with it. See change: rich-chat-links (D10).
+  const openSourceTab = useCallback(
+    (path: string) => {
+      if (!path) return;
+      const abs = /^(\/|[A-Za-z]:[\\/])/.test(path) ? path : absOf(cwd, path);
+      dispatch({ type: "openFile", path: `${SOURCE_TAB_PREFIX}${abs}`, viewer: "monaco" });
+      ensureRevealed();
+    },
+    [cwd, dispatch, ensureRevealed],
+  );
 
   const [changesRevealSignal, setChangesRevealSignal] = useState(0);
   const openChanges = useCallback(() => {
@@ -439,7 +520,8 @@ export function SplitWorkspaceProvider({
   const consumePendingScroll = useCallback(() => setPendingScroll(null), []);
 
   const noopFilenameSearch = useCallback((_q: string, _r: boolean) => {}, []);
-  const filenameSearch = onFilenameSearch ?? noopFilenameSearch;
+  // No request with an empty cwd (D4): the filename walk needs a real folder.
+  const filenameSearch = cwd && onFilenameSearch ? onFilenameSearch : noopFilenameSearch;
   const noopClear = useCallback((_path: string, _gen?: number) => {}, []);
   const clearCandidate = onClearChanged ?? noopClear;
 
@@ -454,7 +536,7 @@ export function SplitWorkspaceProvider({
   // Only real files are watched: pseudo-tab and plugin paths are virtual and
   // never reach the server watcher. See change: add-browser-editor-pane-tab (D3).
   const openPathsKey = paneState.openFiles
-    .filter((f) => !isPseudoTabViewer(f.viewer))
+    .filter((f) => !isPseudoTabViewer(f.viewer) && !isSourceTabPath(f.path))
     .map((f) => f.path)
     .join("\u0000");
   const openPaths = useMemo(() => openPathsKey.split("\u0000").filter(Boolean), [openPathsKey]);
@@ -539,6 +621,7 @@ export function SplitWorkspaceProvider({
       cwd,
       onSelectSession: selectSession,
       sessionCosts,
+      cwdUnavailable,
       split,
       updateSplit,
       setMode,
@@ -547,6 +630,7 @@ export function SplitWorkspaceProvider({
       ensureRevealed,
       openInSplit,
       openLiveTarget,
+      openStaticTarget,
       openUrlTarget,
       openPluginTab,
       openDiffTab,
@@ -554,12 +638,14 @@ export function SplitWorkspaceProvider({
       researchSurface,
       openFiles,
       filesRevealSignal,
+      openSourceTab,
       openChanges,
       changesRevealSignal,
       pendingScroll,
       consumePendingScroll,
       fileResults,
       onFilenameSearch: filenameSearch,
+      hasFileSearch: onFilenameSearch !== undefined,
       changedFiles,
       clearChanged,
       changeDetection,
@@ -572,7 +658,7 @@ export function SplitWorkspaceProvider({
       terminal,
       terminalActivated,
     }),
-    [sessionId, cwd, selectSession, sessionCosts, split, updateSplit, setMode, paneState, dispatch, ensureRevealed, openInSplit, openLiveTarget, openUrlTarget, openPluginTab, openDiffTab, openResearch, researchSurface, openFiles, filesRevealSignal, openChanges, changesRevealSignal, pendingScroll, consumePendingScroll, fileResults, filenameSearch, changedFiles, clearChanged, changeDetection, captureBaseline, trackedFileWrite, setBaseline, resyncWatch, researchChangeSignal, connectionGeneration, terminal, terminalActivated],
+    [sessionId, cwd, cwdUnavailable, selectSession, sessionCosts, split, updateSplit, setMode, paneState, dispatch, ensureRevealed, openInSplit, openLiveTarget, openStaticTarget, openUrlTarget, openPluginTab, openDiffTab, openResearch, researchSurface, openFiles, filesRevealSignal, openSourceTab, openChanges, changesRevealSignal, pendingScroll, consumePendingScroll, fileResults, filenameSearch, onFilenameSearch, changedFiles, clearChanged, changeDetection, captureBaseline, trackedFileWrite, setBaseline, resyncWatch, researchChangeSignal, connectionGeneration, terminal, terminalActivated],
   );
 
   return (

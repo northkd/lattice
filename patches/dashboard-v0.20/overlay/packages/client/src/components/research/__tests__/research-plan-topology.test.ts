@@ -126,7 +126,9 @@ describe("research-plan-topology", () => {
     expect(main.y - (hub.y + hub.height)).toBeGreaterThanOrEqual(60);
     expect(main.x + main.width).toBeLessThan(first.x);
     expect(first.item).toMatchObject({ stepIndex: 1, stepLabel: "步骤 1", stageLabel: "实验与验证" });
-    expect(verify.item.stepIndex).toBeGreaterThan(first.item.stepIndex);
+    expect(first.item.stepIndex).not.toBeNull();
+    expect(verify.item.stepIndex).not.toBeNull();
+    expect(verify.item.stepIndex!).toBeGreaterThan(first.item.stepIndex!);
     expect(scene.edges).toContainEqual({ id: "dep:wave:a->verify", fromId: first.id, toId: verify.id });
     expect(graph.routerInfo).toMatchObject({ providerChannel: "sqface", fallbackUsed: true,
       fallbackChain: ["OC", "Sqface", "官方"], latestDecision: { decisionId: "r1" } });

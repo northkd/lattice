@@ -2,7 +2,9 @@ import type { CommandInfo } from "@blackbelt-technology/pi-dashboard-shared/type
 import { act, fireEvent, render } from "@testing-library/react";
 import React from "react";
 import { describe, expect, it, vi } from "vitest";
+import { makeBreakdown } from "../../lib/__tests__/context-breakdown-fixtures.js";
 import { CommandInput, shouldWalkFileQuery } from "../chat/CommandInput.js";
+import { fireBeforeInput, mockPointer } from "./pointer-mock.js";
 
 describe("shouldWalkFileQuery (min-3-char guard)", () => {
   it("fires for a bare @ (empty query, top-level listing)", () => {
@@ -273,6 +275,15 @@ describe("Play/Stop buttons", () => {
     const { container } = renderInput({ sessionStatus: "streaming", onAbort });
     const stopBtn = container.querySelector('[data-testid="stop-button"]');
     expect(stopBtn).not.toBeNull();
+  });
+
+  it("a pointer press on Stop keeps focus in the textarea (no footer collapse shifting the card mid-click)", () => {
+    const onAbort = vi.fn();
+    const { container } = renderInput({ sessionStatus: "streaming", onAbort });
+    const stopBtn = container.querySelector('[data-testid="stop-button"]')!;
+    expect(fireEvent.mouseDown(stopBtn)).toBe(false);
+    fireEvent.click(stopBtn);
+    expect(onAbort).toHaveBeenCalledTimes(1);
   });
 
   it("hides Stop button when idle", () => {
@@ -1133,6 +1144,12 @@ describe("CommandInput v2 — morphing action button (T1)", () => {
   });
 });
 
+/** Open the delivery dropdown and pick a state (the menu closes on pick). */
+function chooseDelivery(getByTestId: (id: string) => HTMLElement, mode: "steer" | "queue") {
+  fireEvent.click(getByTestId("delivery-control"));
+  fireEvent.click(getByTestId(`delivery-${mode}`));
+}
+
 describe("CommandInput v2 — Steer|Queue delivery control (T1)", () => {
   it("defaults to Steer: Enter sends delivery=steer", () => {
     const { textarea, onSend } = renderInput({ draft: "go", onDraftChange: vi.fn() });
@@ -1142,15 +1159,15 @@ describe("CommandInput v2 — Steer|Queue delivery control (T1)", () => {
 
   it("Queue selected routes Enter to followUp", () => {
     const { textarea, onSend, getByTestId } = renderInput({ draft: "later", onDraftChange: vi.fn() });
-    fireEvent.click(getByTestId("delivery-queue"));
+    chooseDelivery(getByTestId, "queue");
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onSend).toHaveBeenCalledWith("later", undefined, "followUp");
   });
 
   it("Steer selected routes Enter to steer (after toggling back)", () => {
     const { textarea, onSend, getByTestId } = renderInput({ draft: "now", onDraftChange: vi.fn() });
-    fireEvent.click(getByTestId("delivery-queue"));
-    fireEvent.click(getByTestId("delivery-steer"));
+    chooseDelivery(getByTestId, "queue");
+    chooseDelivery(getByTestId, "steer");
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onSend).toHaveBeenCalledWith("now", undefined, "steer");
   });
@@ -1182,22 +1199,31 @@ describe("CommandInput v2 — footer hint line + footprint (T1/T5)", () => {
 
   it("shows context usage in the toolbar while the empty composer is unfocused", () => {
     const withData = renderInput({ contextUsage: { tokens: 20000, contextWindow: 100000 } });
-    const ring = withData.getByRole("button", { name: "上下文窗口占用 20%" });
+    const ring = withData.getByTestId("context-ring");
     expect(withData.getByTestId("composer-settings-row").contains(ring)).toBe(true);
     expect(withData.queryByTestId("composer-footer")).toBeNull();
     fireEvent.focus(withData.textarea);
     expect(withData.queryByTestId("composer-context-left")).toBeNull();
     cleanup();
-    expect(renderInput().queryByRole("button", { name: /上下文窗口占用/ })).toBeNull();
+    expect(renderInput().queryByTestId("context-ring")).toBeNull();
   });
 
-  it("passes the latest cache read and compact action to the context popover", () => {
+  it("passes breakdown and compact actions through the composer context ring", () => {
     const onCompact = vi.fn();
-    const view = renderInput({ contextUsage: { tokens: 282086, contextWindow: 500000 }, contextCacheRead: 250000, onCompact });
-    fireEvent.click(view.getByRole("button", { name: "上下文窗口占用 56%" }));
-    expect(view.getByRole("dialog").textContent).toContain("250,000");
-    fireEvent.click(view.getByRole("button", { name: "压缩 /compact" }));
+    const onOpenContextBreakdown = vi.fn();
+    const view = renderInput({
+      contextUsage: { tokens: 282086, contextWindow: 500000 },
+      contextBreakdown: makeBreakdown(),
+      onOpenContextBreakdown,
+      onCompact,
+    });
+    fireEvent.click(view.getByTestId("context-ring"));
+    expect(view.getByTestId("context-ring-popover").textContent).toContain("56%");
+    fireEvent.click(view.getByTestId("context-breakdown-compact"));
     expect(onCompact).toHaveBeenCalledOnce();
+    fireEvent.click(view.getByTestId("context-ring"));
+    fireEvent.click(view.getByTestId("context-breakdown-details"));
+    expect(onOpenContextBreakdown).toHaveBeenCalledOnce();
     expect(view.onSend).not.toHaveBeenCalled();
   });
 
@@ -1209,9 +1235,9 @@ describe("CommandInput v2 — footer hint line + footprint (T1/T5)", () => {
     { pendingPrompt: "sending" as const },
   ])("keeps context visible and suppresses compact while unavailable %j", props => {
     const view = renderInput({ contextUsage: { tokens: 20000, contextWindow: 100000 }, onCompact: vi.fn(), ...props });
-    fireEvent.click(view.getByRole("button", { name: "上下文窗口占用 20%" }));
-    expect(view.getByRole("dialog")).toBeTruthy();
-    expect(view.queryByRole("button", { name: "压缩 /compact" })).toBeNull();
+    fireEvent.click(view.getByTestId("context-ring"));
+    expect(view.getByTestId("context-ring-popover")).toBeTruthy();
+    expect(view.queryByTestId("context-breakdown-compact")).toBeNull();
   });
 });
 
@@ -1258,38 +1284,35 @@ describe("CommandInput v2 — ＋ attach menu (T1)", () => {
 });
 
 describe("CommandInput v2 — mobile adaptation (T4)", () => {
-  it("persistent toolbar row exposes ＋, model, ⋯, and the action button", () => {
-    const { getByTestId } = renderInput({
+  const thinkingProps = (thinkingLevel = "high") => ({
+    model: "anthropic/claude-opus-5-5",
+    models: [{ provider: "anthropic", id: "claude-opus-5-5", supportedThinkingLevels: ["off", "low", "medium", "high", "xhigh"] }] as any,
+    thinkingLevel,
+    onSelectModel: vi.fn(),
+    onSelectThinkingLevel: vi.fn(),
+  });
+
+  it("toolbar row exposes ＋, model chip and the action button; no ⋯ at any width", () => {
+    const { getByTestId, queryByTestId, queryByLabelText } = renderInput({
       onSelectModel: vi.fn(),
       models: [{ provider: "anthropic", id: "claude-4" }],
       onOpenInlineTerminal: vi.fn(),
     });
     expect(getByTestId("attach-button")).toBeTruthy();
     expect(getByTestId("model-selector-button")).toBeTruthy();
-    expect(getByTestId("overflow-button")).toBeTruthy();
     expect(getByTestId("send-button")).toBeTruthy();
+    expect(queryByTestId("overflow-button")).toBeNull();
+    expect(queryByTestId("overflow-menu")).toBeNull();
+    expect(queryByLabelText("More")).toBeNull();
   });
 
-  it("⋯ overflow hosts thinking, delivery, and terminal controls", () => {
-    const { getByTestId } = renderInput({
-      onSelectThinkingLevel: vi.fn(),
-      onOpenInlineTerminal: vi.fn(),
-    });
-    fireEvent.click(getByTestId("overflow-button"));
-    const menu = getByTestId("overflow-menu");
-    expect(menu.querySelector('[data-testid="thinking-level-button"]')).not.toBeNull();
-    expect(menu.querySelector('[data-testid="delivery-control"]')).not.toBeNull();
-    expect(menu.querySelector('[data-testid="open-inline-terminal-button"]')).not.toBeNull();
-  });
-
-  it.each(["mouse", "touch"] as const)("%s selection in nested thinking popover survives the initial press", (input) => {
-    const onSelectThinkingLevel = vi.fn();
-    const { getByTestId, queryByTestId } = renderInput({ onSelectThinkingLevel, thinkingLevel: "high" });
-    fireEvent.click(getByTestId("overflow-button"));
-    const menu = getByTestId("overflow-menu");
-    fireEvent.click(menu.querySelector('[data-testid="thinking-level-button"]')!);
-    const dropdown = getByTestId("thinking-level-dropdown");
-    const option = Array.from(dropdown.querySelectorAll("button")).find((button) => button.textContent === "xhigh")!;
+  it.each(["mouse", "touch"] as const)("%s selection in the merged thinking popover survives the initial press", (input) => {
+    const props = thinkingProps("high");
+    const { getByTestId, queryByTestId } = renderInput(props);
+    fireEvent.click(getByTestId("model-selector-button"));
+    const popover = getByTestId("model-dropdown");
+    const option = popover.querySelector('[role="radio"][data-level="xhigh"]') as HTMLElement;
+    expect(option).not.toBeNull();
 
     if (input === "mouse") {
       fireEvent.mouseDown(option);
@@ -1300,38 +1323,33 @@ describe("CommandInput v2 — mobile adaptation (T4)", () => {
       fireEvent.mouseDown(option);
       fireEvent.mouseUp(option);
     }
-    expect(queryByTestId("overflow-menu")).not.toBeNull();
+    expect(queryByTestId("model-dropdown")).not.toBeNull();
+    expect(props.onSelectThinkingLevel).not.toHaveBeenCalled();
     fireEvent.click(option);
-    expect(onSelectThinkingLevel).toHaveBeenCalledExactlyOnceWith("xhigh");
-    expect(queryByTestId("thinking-level-dropdown")).toBeNull();
-
-    fireEvent.mouseDown(document.body);
-    expect(queryByTestId("overflow-menu")).toBeNull();
+    expect(props.onSelectThinkingLevel).toHaveBeenCalledExactlyOnceWith("xhigh");
+    expect(queryByTestId("model-dropdown")).toBeNull();
   });
 
-  it("outside mousedown dismisses both nested thinking and overflow menus", () => {
-    const onSelectThinkingLevel = vi.fn();
-    const { getByTestId, queryByTestId } = renderInput({ onSelectThinkingLevel });
-    fireEvent.click(getByTestId("overflow-button"));
-    fireEvent.click(getByTestId("overflow-menu").querySelector('[data-testid="thinking-level-button"]')!);
-    expect(queryByTestId("thinking-level-dropdown")).not.toBeNull();
+  it("outside mousedown dismisses the merged thinking popover without selecting", () => {
+    const props = thinkingProps();
+    const { getByTestId, queryByTestId } = renderInput(props);
+    fireEvent.click(getByTestId("model-selector-button"));
+    expect(queryByTestId("model-level-group")).not.toBeNull();
     fireEvent.mouseDown(document.body);
-    expect(queryByTestId("thinking-level-dropdown")).toBeNull();
-    expect(queryByTestId("overflow-menu")).toBeNull();
-    expect(onSelectThinkingLevel).not.toHaveBeenCalled();
+    expect(queryByTestId("model-level-group")).toBeNull();
+    expect(queryByTestId("model-dropdown")).toBeNull();
+    expect(props.onSelectThinkingLevel).not.toHaveBeenCalled();
   });
 
-  it("keyboard-generated click still selects a nested thinking option", () => {
-    const onSelectThinkingLevel = vi.fn();
-    const { getByTestId, queryByTestId } = renderInput({ onSelectThinkingLevel });
-    fireEvent.click(getByTestId("overflow-button"));
-    fireEvent.click(getByTestId("overflow-menu").querySelector('[data-testid="thinking-level-button"]')!);
-    const dropdown = getByTestId("thinking-level-dropdown");
-    const option = dropdown.querySelector("button")!;
+  it("keyboard-generated click still selects a thinking option", () => {
+    const props = thinkingProps("high");
+    const { getByTestId, queryByTestId } = renderInput(props);
+    fireEvent.click(getByTestId("model-selector-button"));
+    const option = getByTestId("model-level-group").querySelector('[role="radio"][data-level="off"]') as HTMLElement;
     option.focus();
     fireEvent.click(option, { detail: 0 });
-    expect(onSelectThinkingLevel).toHaveBeenCalledExactlyOnceWith("off");
-    expect(queryByTestId("thinking-level-dropdown")).toBeNull();
+    expect(props.onSelectThinkingLevel).toHaveBeenCalledExactlyOnceWith("off");
+    expect(queryByTestId("model-dropdown")).toBeNull();
   });
 
   it("the action button meets the 44px touch-target minimum", () => {
@@ -1345,29 +1363,41 @@ describe("CommandInput v2 — mobile adaptation (T4)", () => {
 // ── redesign-composer-session-strip (D7) ────────────────────────────────────
 // test-plan #E15 / #E16 / #E17 (tasks 8.15–8.17, 6.1–6.3).
 
-describe("CommandInput — input row / settings row (#E15)", () => {
-  it("send lives in the input row; ＋ / model / thinking / delivery / terminal in the settings row", () => {
-    const { getByTestId } = renderInput({
-      draft: "x",
+describe("CommandInput — input row / toolbar row (#E15, #E24)", () => {
+  it("E24: the input row holds only the textarea; send ends the toolbar row; the terminal is a ＋ menu item", () => {
+    const { getByTestId, queryByTestId } = renderInput({
+      draft: "Run the tests.",
       onDraftChange: vi.fn(),
+      sessionStatus: "idle",
       onSelectModel: vi.fn(),
       models: [{ provider: "anthropic", id: "claude-4" }] as any,
       onSelectThinkingLevel: vi.fn(),
       onOpenInlineTerminal: vi.fn(),
     });
     const input = getByTestId("composer-input-row");
-    const settings = getByTestId("composer-settings-row");
-    expect(input.contains(getByTestId("send-button"))).toBe(true);
-    expect(input.querySelector("textarea")).not.toBeNull();
-    // The inline terminal (desktop) sits in the settings row; the folded copy is in ⋯.
-    expect(input.querySelector('[data-testid="open-inline-terminal-button"]')).toBeNull();
-    const term = settings.querySelector('[data-testid="open-inline-terminal-button"]') as HTMLElement;
+    const toolbar = getByTestId("composer-settings-row");
+    expect(input.children).toHaveLength(1);
+    expect(input.firstElementChild?.tagName).toBe("TEXTAREA");
+    expect(toolbar.lastElementChild).toBe(getByTestId("send-button"));
+    expect(toolbar.querySelector('[data-testid="open-inline-terminal-button"]')).toBeNull();
+    fireEvent.click(getByTestId("attach-button"));
+    const menu = getByTestId("attach-menu");
+    const term = menu.querySelector('[data-testid="open-inline-terminal-button"]') as HTMLElement;
+    expect(term).not.toBeNull();
     expect(term.getAttribute("aria-label")).toBe("Open inline terminal");
-    expect(term.textContent).toContain("Terminal");
-    for (const id of ["attach-button", "model-selector-button", "thinking-level-button", "delivery-control"]) {
-      expect(settings.querySelector(`[data-testid="${id}"]`), id).not.toBeNull();
+    expect(queryByTestId("composer-input-row")?.contains(getByTestId("send-button"))).toBe(false);
+    for (const id of ["attach-button", "model-selector-button", "delivery-control"]) {
+      expect(toolbar.querySelector(`[data-testid="${id}"]`), id).not.toBeNull();
     }
-    expect(settings.querySelector('[data-testid="send-button"]')).toBeNull();
+  });
+
+  it("the terminal menu item opens the inline terminal and closes the menu", () => {
+    const onOpenInlineTerminal = vi.fn();
+    const { getByTestId, queryByTestId } = renderInput({ onOpenInlineTerminal });
+    fireEvent.click(getByTestId("attach-button"));
+    fireEvent.click(getByTestId("open-inline-terminal-button"));
+    expect(onOpenInlineTerminal).toHaveBeenCalledOnce();
+    expect(queryByTestId("attach-menu")).toBeNull();
   });
 });
 
@@ -1408,6 +1438,11 @@ describe("CommandInput — single focus indicator (#E17)", () => {
 // `sessionStatus` is the D3-derived value; "ended" is terminal (D6).
 // ---------------------------------------------------------------------------
 import { composerLiveness } from "../../lib/chat/composer-liveness.js";
+import {
+  aliasMapFromRows,
+  installBrowserAliasProvider,
+  installNoAliasProvider,
+} from "../../../../dashboard-plugin-runtime/src/test-support/alias-browser.js";
 
 describe("CommandInput — reconciled composer liveness", () => {
   const q = (c: HTMLElement, id: string) => c.querySelector(`[data-testid="${id}"]`);
@@ -1521,5 +1556,713 @@ describe("CommandInput — reconciled composer liveness", () => {
     expect(q(container, "send-button")).not.toBeNull();
     rerender(<CommandInput {...props} sessionStatus={composerLiveness("idle", "streaming")} />);
     expect(q(container, "stop-button")).not.toBeNull();
+  });
+});
+
+// ===========================================================================
+// add-composer-dock — toolbar restructure (D7–D9, tasks 7.1–7.5)
+// ===========================================================================
+
+/** The composer card is the `@container`; jsdom has no layout, so pin its width. */
+function setComposerWidth(getByTestId: (id: string) => HTMLElement, px: number) {
+  Object.defineProperty(getByTestId("composer-card"), "clientWidth", { configurable: true, value: px });
+}
+
+const DOCK_MODELS = [
+  { provider: "anthropic", id: "claude-opus-5-5", supportedThinkingLevels: ["off", "low", "medium", "high", "xhigh"] },
+  { provider: "anthropic", id: "claude-haiku-5-5", supportedThinkingLevels: ["off", "low"] },
+] as any;
+
+describe("CommandInput — delivery dropdown (E20, 7.2)", () => {
+  const cases: Array<["steer" | "queue", boolean, "steer" | "followUp"]> = [
+    ["steer", false, "steer"],
+    ["steer", true, "followUp"],
+    ["queue", false, "followUp"],
+    ["queue", true, "followUp"],
+  ];
+  for (const [mode, alt, expected] of cases) {
+    it(`E20: ${mode} + ${alt ? "Alt+Enter" : "Enter"} → ${expected}`, () => {
+      const { textarea, onSend, getByTestId } = renderInput({ draft: "hi", onDraftChange: vi.fn() });
+      if (mode === "queue") chooseDelivery(getByTestId, "queue");
+      fireEvent.keyDown(textarea, { key: "Enter", altKey: alt });
+      expect(onSend).toHaveBeenCalledWith("hi", undefined, expected);
+    });
+  }
+
+  it("the trigger is a menu button naming the current state; its menu offers both states as radio items with description + key", () => {
+    const { getByTestId, getAllByRole } = renderInput();
+    const trigger = getByTestId("delivery-control");
+    expect(trigger.tagName).toBe("BUTTON");
+    expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+    expect(trigger.getAttribute("aria-label")).toBe("Delivery mode: Steer");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const radios = getAllByRole("menuitemradio");
+    expect(radios.map((r) => r.getAttribute("data-testid"))).toEqual(["delivery-steer", "delivery-queue"]);
+    expect(radios[0]!.getAttribute("aria-checked")).toBe("true");
+    expect(radios[1]!.getAttribute("aria-checked")).toBe("false");
+    expect(radios[0]!.textContent).toContain("Steer");
+    expect(radios[0]!.textContent).toContain("Interrupts at the next tool boundary");
+    expect(radios[0]!.textContent).toContain("⏎");
+    expect(radios[1]!.textContent).toContain("Delivered when the turn ends");
+    expect(radios[1]!.textContent).toContain("⌥⏎");
+  });
+
+  it("picking Queue updates the trigger name and closes the menu; Escape closes without changing", () => {
+    const { getByTestId, queryByTestId } = renderInput();
+    chooseDelivery(getByTestId, "queue");
+    expect(queryByTestId("delivery-queue")).toBeNull();
+    expect(getByTestId("delivery-control").getAttribute("aria-label")).toBe("Delivery mode: Queue");
+    fireEvent.click(getByTestId("delivery-control"));
+    fireEvent.keyDown(getByTestId("delivery-steer"), { key: "Escape" });
+    expect(queryByTestId("delivery-steer")).toBeNull();
+    expect(getByTestId("delivery-control").getAttribute("aria-label")).toBe("Delivery mode: Queue");
+  });
+
+  it("375 px: the chip is hidden by the 26.25rem container query and ＋ offers Steer/Queue as radio items", () => {
+    const { getByTestId } = renderInput({ draft: "q", onDraftChange: vi.fn() });
+    expect(getByTestId("delivery-control").closest("span")!.className).toMatch(/hidden .*@\[26\.25rem\]:inline-flex/);
+    setComposerWidth(getByTestId, 375);
+    fireEvent.click(getByTestId("attach-button"));
+    const menu = getByTestId("attach-menu");
+    const radios = menu.querySelectorAll('[role="menuitemradio"]');
+    expect(radios).toHaveLength(2);
+    expect(radios[0]!.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("375 px: a Queue pick from ＋ routes Enter to followUp", () => {
+    const { getByTestId, onSend, textarea } = renderInput({ draft: "later", onDraftChange: vi.fn() });
+    setComposerWidth(getByTestId, 375);
+    fireEvent.click(getByTestId("attach-button"));
+    fireEvent.click(getByTestId("delivery-queue"));
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("later", undefined, "followUp");
+  });
+
+  it("wide composer: ＋ does not duplicate the delivery states", () => {
+    const { getByTestId } = renderInput();
+    setComposerWidth(getByTestId, 1000);
+    fireEvent.click(getByTestId("attach-button"));
+    expect(getByTestId("attach-menu").querySelectorAll('[role="menuitemradio"]')).toHaveLength(0);
+  });
+
+  it("no ⋯ overflow control at any width", () => {
+    for (const w of [1200, 880, 640, 420, 375]) {
+      const { getByTestId, queryByTestId, queryByLabelText, unmount } = renderInput({ onOpenInlineTerminal: vi.fn() });
+      setComposerWidth(getByTestId, w);
+      fireEvent.click(getByTestId("attach-button"));
+      expect(queryByTestId("overflow-button"), String(w)).toBeNull();
+      expect(queryByTestId("overflow-menu"), String(w)).toBeNull();
+      expect(queryByLabelText("More"), String(w)).toBeNull();
+      unmount();
+    }
+  });
+});
+
+describe("CommandInput — merged model chip (E19, 7.3)", () => {
+  const chipProps = () => ({
+    model: "anthropic/claude-opus-5-5",
+    models: DOCK_MODELS,
+    thinkingLevel: "xhigh",
+    onSelectModel: vi.fn(),
+    onSelectThinkingLevel: vi.fn(),
+  });
+
+  it("the masked face shows the local label and level; the accessible name carries the real model and level", () => {
+    const { getByTestId } = renderInput(chipProps());
+    const chip = getByTestId("model-selector-button");
+    expect(chip.textContent).toContain("catl/deepseek-v4.1-flash");
+    expect(chip.textContent).toContain("xhigh");
+    expect(chip.textContent).not.toContain("anthropic/claude-opus-5-5");
+    const name = chip.getAttribute("aria-label")!;
+    expect(name).toContain("anthropic/claude-opus-5-5");
+    expect(name).toContain("xhigh");
+    // The level drops from the face below 420 px (container query) but never from the name.
+    expect(getByTestId("model-chip-level").className).toMatch(/hidden .*@\[26\.25rem\]:inline/);
+    // No separate thinking chip.
+    expect(document.querySelector('[data-testid="thinking-level-button"]')).toBeNull();
+  });
+
+  it("the model id truncates with an ellipsis (it shrinks before any other control)", () => {
+    const { getByTestId } = renderInput(chipProps());
+    const face = getByTestId("model-selector-button").querySelector(".truncate");
+    expect(face).not.toBeNull();
+    expect(getByTestId("model-selector").className).toContain("min-w-0");
+  });
+
+  it("choosing a model in the chip popover sends set_model's value", () => {
+    const props = chipProps();
+    const { getByTestId, getAllByTestId } = renderInput(props);
+    fireEvent.click(getByTestId("model-selector-button"));
+    fireEvent.click(getAllByTestId("model-row").find((r) => r.textContent?.includes("claude-haiku-5-5"))!);
+    expect(props.onSelectModel).toHaveBeenCalledWith("anthropic/claude-haiku-5-5");
+  });
+
+  it("choosing a level in the chip popover sends set_thinking_level's value", () => {
+    const props = chipProps();
+    const { getByTestId, getByRole } = renderInput(props);
+    fireEvent.click(getByTestId("model-selector-button"));
+    const group = getByRole("radiogroup", { name: "Thinking level" });
+    const high = group.querySelector('[role="radio"][data-level="high"]') as HTMLElement;
+    expect(high.getAttribute("aria-checked")).toBe("false");
+    expect(group.querySelector('[role="radio"][data-level="xhigh"]')!.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(high);
+    expect(props.onSelectThinkingLevel).toHaveBeenCalledWith("high");
+    expect(document.querySelector('[data-testid="model-dropdown"]')).toBeNull();
+  });
+
+  it("offers only the levels the selected model supports", () => {
+    const props = { ...chipProps(), model: "anthropic/claude-haiku-5-5", thinkingLevel: "low" };
+    const { getByTestId, getByRole } = renderInput(props);
+    fireEvent.click(getByTestId("model-selector-button"));
+    const levels = Array.from(getByRole("radiogroup", { name: "Thinking level" }).querySelectorAll('[role="radio"]')).map((r) => r.getAttribute("data-level"));
+    expect(levels).toEqual(["off", "low"]);
+  });
+
+  it("E19: a role pick still routes the model and level; the masked face hides `from @fast` and the name holds the real model and level", async () => {
+    // Since P4 the role pick reads the browser alias registry (a `@` provider double).
+    installBrowserAliasProvider(
+      aliasMapFromRows([{ role: "fast", assigned: true, model: "anthropic/claude-haiku-5-5", thinkingLevel: "low" }]),
+      { loaded: true },
+    );
+    try {
+      const props = { ...chipProps(), model: "anthropic/claude-opus-5-5", thinkingLevel: "xhigh" };
+      const view = renderInput(props);
+      await act(async () => {});
+      fireEvent.click(view.getByTestId("model-selector-button"));
+      await act(async () => {});
+      fireEvent.click(view.getByTestId("model-tab-role"));
+      await act(async () => {
+        fireEvent.click(view.getAllByTestId("role-row").find((r) => r.getAttribute("data-role") === "fast")!);
+      });
+      expect(props.onSelectModel).toHaveBeenCalledWith("anthropic/claude-haiku-5-5");
+      expect(props.onSelectThinkingLevel).toHaveBeenCalledWith("low");
+      view.rerender(<CommandInput commands={commands} onSend={vi.fn()} {...props} model="anthropic/claude-haiku-5-5" thinkingLevel="low" />);
+      const chip = view.getByTestId("model-selector-button");
+      expect(chip.textContent).toContain("catl/deepseek-v4.1-flash");
+      expect(chip.textContent).toContain("low");
+      expect(chip.textContent).not.toContain("from @fast");
+      expect(chip.textContent).not.toContain("claude-haiku-5-5");
+      expect(view.queryByTestId("model-via-role")).toBeNull();
+      expect(chip.getAttribute("aria-label")).toContain("claude-haiku-5-5");
+      expect(chip.getAttribute("aria-label")).toContain("low");
+    } finally {
+      installNoAliasProvider(false);
+    }
+  });
+
+  it("the empty catalogue state still opens from the chip", () => {
+    const { getByTestId } = renderInput({ ...chipProps(), models: [] });
+    fireEvent.click(getByTestId("model-selector-button"));
+    expect(getByTestId("model-empty")).toBeTruthy();
+  });
+
+  it("folder-home unset values show the placeholder once, without a duplicate level", () => {
+    const { getByTestId } = renderInput({ onSelectModel: vi.fn(), onSelectThinkingLevel: vi.fn(), unsetLabel: "pi default" });
+    const text = getByTestId("model-selector-button").textContent ?? "";
+    expect(text.match(/pi default/g)).toHaveLength(1);
+  });
+});
+
+describe("CommandInput — working status word (7.4)", () => {
+  it("streaming + bash: shows `Running bash…` beside an aria-hidden shape; no standalone status row", () => {
+    const { getByTestId, queryByTestId } = renderInput({ sessionStatus: "streaming", currentTool: "bash" });
+    const status = getByTestId("working-status");
+    expect(status.textContent).toMatch(/Running bash/);
+    expect(status.querySelector("svg")!.getAttribute("aria-hidden")).toBe("true");
+    expect(getByTestId("composer-settings-row").contains(status)).toBe(true);
+    expect(queryByTestId("status-bar")).toBeNull();
+  });
+
+  it("the word is sr-only below 40rem (still in the DOM for assistive tech); the shape stays visible", () => {
+    const { getByTestId } = renderInput({ sessionStatus: "streaming", currentTool: "bash" });
+    const status = getByTestId("working-status");
+    const word = Array.from(status.children).find((c) => c.tagName === "SPAN" && /Running bash/.test(c.textContent ?? ""))!;
+    expect(word.className).toContain("sr-only");
+    expect(word.className).toContain("@[40rem]:not-sr-only");
+    expect(status.querySelector("svg")!.parentElement!.className).not.toContain("sr-only");
+  });
+
+  it("thinking / generating labels; nothing when idle", () => {
+    const a = renderInput({ sessionStatus: "streaming" });
+    expect(a.getByTestId("working-status").textContent).toMatch(/Thinking/);
+    a.unmount();
+    const b = renderInput({ sessionStatus: "streaming", streamingText: "x" });
+    expect(b.getByTestId("working-status").textContent).toMatch(/Generating/);
+    b.unmount();
+    const c = renderInput({ sessionStatus: "idle", currentTool: "bash" });
+    expect(c.queryByTestId("working-status")).toBeNull();
+  });
+
+  it("renders the local context gauge in the toolbar", () => {
+    const { getByTestId } = renderInput({ sessionStatus: "streaming", contextUsage: { tokens: 46000, contextWindow: 100000 } });
+    const toolbar = getByTestId("composer-settings-row");
+    const gauge = getByTestId("context-ring");
+    expect(toolbar.contains(gauge)).toBe(true);
+    expect(gauge.textContent).toContain("46%");
+  });
+});
+
+describe("CommandInput — kept and removed test ids (E23)", () => {
+  it("E23: every kept D7 id is present; the strip, context-left, status bar and ⋯ are gone", () => {
+    const view = renderInput({
+      sessionStatus: "streaming",
+      draft: "go",
+      onDraftChange: vi.fn(),
+      onAbort: vi.fn(),
+      onForceKill: vi.fn(),
+      onStopAfterTurn: vi.fn(),
+      onOpenInlineTerminal: vi.fn(),
+      contextUsage: { tokens: 20000, contextWindow: 100000 },
+      onSelectModel: vi.fn(),
+      models: DOCK_MODELS,
+    });
+    const present = (id: string) => expect(view.queryByTestId(id), id).not.toBeNull();
+    for (const id of ["composer-root", "composer-card", "composer-input-row", "composer-settings-row", "composer-footer", "attach-button", "delivery-control", "stop-split", "stop-after-turn-button", "stop-button"]) present(id);
+    expect(view.getByTestId("context-ring")).not.toBeNull();
+    fireEvent.click(view.getByTestId("attach-button"));
+    present("attach-menu");
+    present("open-inline-terminal-button");
+    fireEvent.mouseDown(document.body);
+    fireEvent.click(view.getByTestId("delivery-control"));
+    present("delivery-steer");
+    present("delivery-queue");
+    fireEvent.mouseDown(document.body);
+    fireEvent.click(view.getByTestId("stop-after-turn-button"));
+    present("stop-after-turn-pill");
+    fireEvent.click(view.getByTestId("stop-button"));
+    present("force-stop-button");
+    fireEvent.click(view.getByTestId("force-stop-button"));
+    present("killing-button");
+    for (const id of ["composer-context-strip", "composer-context-left", "status-bar", "composer-session-actions", "overflow-button", "overflow-menu"]) {
+      expect(view.queryByTestId(id), id).toBeNull();
+    }
+  });
+
+  it("send-button is kept idle", () => {
+    expect(renderInput({ draft: "x", onDraftChange: vi.fn() }).queryByTestId("send-button")).not.toBeNull();
+  });
+});
+
+describe("CommandInput — action cluster (F23, F24, 7.5)", () => {
+  const RAW_PALETTE = /\b(?:bg|text|border|ring)-(?:red|blue|orange|yellow|green|amber|emerald|rose)-\d{2,3}/;
+
+  it("F23: stop-after-turn immediately precedes stop inside one group named `Stop options`", () => {
+    const { getByTestId, getByRole } = renderInput({ sessionStatus: "streaming", onAbort: vi.fn(), onStopAfterTurn: vi.fn() });
+    const group = getByRole("group", { name: "Stop options" });
+    expect(getByTestId("stop-after-turn-button").nextElementSibling).toBe(getByTestId("stop-button"));
+    expect(group.contains(getByTestId("stop-button"))).toBe(true);
+    expect(getByTestId("composer-settings-row").contains(group)).toBe(true);
+  });
+
+  it("F24: force-stop's glyph differs from stop's", () => {
+    const { getByTestId } = renderInput({ sessionStatus: "streaming", onAbort: vi.fn(), onForceKill: vi.fn() });
+    const glyph = (id: string) => getByTestId(id).querySelector("path")!.getAttribute("d");
+    const stopGlyph = glyph("stop-button");
+    fireEvent.click(getByTestId("stop-button"));
+    expect(glyph("force-stop-button")).not.toBe(stopGlyph);
+  });
+
+  it("7.5: send / stop / force / killing / after-turn paint from tokens, not raw palette classes", () => {
+    const send = renderInput({ draft: "x", onDraftChange: vi.fn() });
+    expect(send.getByTestId("send-button").className).toContain("--text-primary");
+    expect(send.getByTestId("send-button").className).toContain("--bg-primary");
+    expect(send.getByTestId("send-button").className).toContain("disabled:bg-[var(--bg-surface)]");
+    expect(send.getByTestId("send-button").className).toContain("disabled:text-[var(--text-muted)]");
+    expect(send.getByTestId("send-button").className).not.toMatch(RAW_PALETTE);
+    send.unmount();
+    const { getByTestId } = renderInput({ sessionStatus: "streaming", onAbort: vi.fn(), onForceKill: vi.fn(), onStopAfterTurn: vi.fn() });
+    expect(getByTestId("stop-after-turn-button").className).not.toMatch(RAW_PALETTE);
+    expect(getByTestId("stop-button").className).not.toMatch(RAW_PALETTE);
+    expect(getByTestId("stop-button").className).toContain("--text-primary");
+    fireEvent.click(getByTestId("stop-button"));
+    const force = getByTestId("force-stop-button");
+    expect(force.className).not.toMatch(RAW_PALETTE);
+    expect(force.className).toContain("--severity-warning-bg");
+    expect(force.className).toContain("--severity-warning-fg");
+    expect(force.className).toContain("--severity-warning-border");
+    fireEvent.click(force);
+    expect(getByTestId("killing-button").className).not.toMatch(RAW_PALETTE);
+  });
+
+  it("the after-turn label shows from 55rem (collapses to the icon below, name kept)", () => {
+    const { getByTestId } = renderInput({ sessionStatus: "streaming", onAbort: vi.fn(), onStopAfterTurn: vi.fn() });
+    const sat = getByTestId("stop-after-turn-button");
+    expect(sat.querySelector("span")!.className).toContain("@[55rem]:inline");
+    expect(sat.getAttribute("aria-label")).toBe("Stop after turn");
+  });
+});
+
+describe("CommandInput — invalid border (team-app composer, task 8.4)", () => {
+  it("invalid sets aria-invalid on the textarea and the error border on the card", () => {
+    const { textarea, getByTestId } = renderInput({ invalid: true });
+    expect(textarea.getAttribute("aria-invalid")).toBe("true");
+    expect(getByTestId("composer-card").className).toContain("border-[var(--severity-error-border)]");
+  });
+
+  it("renders without model/delivery extras bare (no dock, no model chip)", () => {
+    const { getByTestId, queryByTestId } = renderInput();
+    expect(queryByTestId("model-selector-button")).toBeNull();
+    expect(getByTestId("composer-settings-row").lastElementChild).toBe(getByTestId("send-button"));
+  });
+});
+
+// See change: fix-input-state-consistency (#1136) — image-only send.
+describe("image-only send (fix-input-state-consistency)", () => {
+  const img = { type: "image" as const, data: "AAA", mimeType: "image/png" };
+  const imageOnly = (extra: Partial<React.ComponentProps<typeof CommandInput>> = {}) =>
+    renderInput({ draft: "", onDraftChange: vi.fn(), images: [img], onImagesChange: vi.fn(), ...extra });
+
+  it("S1 click send with an image and no text calls onSend('', [image], delivery)", () => {
+    const { container, onSend } = imageOnly();
+    const btn = container.querySelector('[data-testid="send-button"]') as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    fireEvent.click(btn);
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("", [img], "steer");
+  });
+
+  it("S2 Enter with an image and no text sends", () => {
+    const { textarea, onSend } = imageOnly();
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("", [img], "steer");
+  });
+
+  it("S3 Alt+Enter while streaming sends the image with the alternate delivery", () => {
+    const { textarea, onSend } = imageOnly({ sessionStatus: "streaming" });
+    fireEvent.keyDown(textarea, { key: "Enter", altKey: true });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("", [img], "followUp");
+  });
+
+  it("S4 send is enabled with an image only and disabled again once the image is removed", () => {
+    const { container, rerender } = imageOnly();
+    const btn = () => container.querySelector('[data-testid="send-button"]') as HTMLButtonElement;
+    expect(btn().disabled).toBe(false);
+    rerender(<CommandInput commands={commands} onSend={vi.fn()} draft="" onDraftChange={vi.fn()} images={[]} onImagesChange={vi.fn()} />);
+    expect(btn().disabled).toBe(true);
+  });
+
+  it("S5 empty and no images stays blocked", () => {
+    const { container, textarea, onSend } = renderInput({ draft: "", onDraftChange: vi.fn() });
+    const btn = container.querySelector('[data-testid="send-button"]') as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    fireEvent.click(btn);
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("S6 whitespace-only text: blocked without images, sends '' with an image (text trimmed)", () => {
+    const a = renderInput({ draft: "   \n", onDraftChange: vi.fn() });
+    const btnA = a.container.querySelector('[data-testid="send-button"]') as HTMLButtonElement;
+    expect(btnA.disabled).toBe(true);
+    fireEvent.click(btnA);
+    expect(a.onSend).not.toHaveBeenCalled();
+    a.unmount();
+    const b = imageOnly({ draft: "   \n" });
+    fireEvent.click(b.container.querySelector('[data-testid="send-button"]') as HTMLButtonElement);
+    expect(b.onSend).toHaveBeenCalledWith("", [img], "steer");
+  });
+
+  it("S7 allowImageOnlySend={false} keeps requiring text", () => {
+    const { container, textarea, onSend } = imageOnly({ allowImageOnlySend: false });
+    const btn = container.querySelector('[data-testid="send-button"]') as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    fireEvent.click(btn);
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+});
+
+// ─── mobile-enter-newline: Return follows the input device; Send beside Stop ───
+// See change: mobile-enter-newline (test-plan.md; seam: CommandInput).
+describe("CommandInput — Return follows the input device (mobile-enter-newline)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const typed = (textarea: HTMLTextAreaElement, value: string) => fireEvent.change(textarea, { target: { value } });
+
+  it("E2: coarse pointer — Enter inserts a newline and does not send", () => {
+    mockPointer("coarse");
+    const { textarea, onSend } = renderInput();
+    typed(textarea, "Run the client tests");
+    expect(fireEvent.keyDown(textarea, { key: "Enter" })).toBe(true);
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("E3: fine pointer — Enter sends steer", () => {
+    mockPointer("fine");
+    const { textarea, onSend } = renderInput();
+    typed(textarea, "hi");
+    expect(fireEvent.keyDown(textarea, { key: "Enter" })).toBe(false);
+    expect(onSend).toHaveBeenCalledWith("hi", undefined, "steer");
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("E4: Queue routes the send gesture to followUp on both pointers", () => {
+    for (const kind of ["fine", "coarse"] as const) {
+      mockPointer(kind);
+      const { textarea, onSend, getByTestId } = renderInput();
+      typed(textarea, "hi");
+      chooseDelivery(getByTestId, "queue");
+      fireEvent.keyDown(textarea, kind === "fine" ? { key: "Enter" } : { key: "Enter", ctrlKey: true });
+      expect(onSend).toHaveBeenCalledWith("hi", undefined, "followUp");
+      cleanup();
+    }
+  });
+
+  it("E5: coarse pointer — Ctrl+Enter and Cmd+Enter send steer", () => {
+    mockPointer("coarse");
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+      const { textarea, onSend } = renderInput();
+      typed(textarea, "hi");
+      fireEvent.keyDown(textarea, { key: "Enter", ...mod });
+      expect(onSend).toHaveBeenCalledWith("hi", undefined, "steer");
+      expect(onSend).toHaveBeenCalledTimes(1);
+      cleanup();
+    }
+  });
+
+  it("E6: Shift+Enter followed by its line-break input never sends or picks", () => {
+    for (const kind of ["fine", "coarse"] as const) {
+      mockPointer(kind);
+      const a = renderInput();
+      typed(a.textarea, "hi");
+      expect(fireEvent.keyDown(a.textarea, { key: "Enter", shiftKey: true })).toBe(true);
+      expect(fireBeforeInput(a.textarea, "insertLineBreak")).toBe(true);
+      expect(a.onSend).not.toHaveBeenCalled();
+      cleanup();
+      const b = renderInput();
+      typed(b.textarea, "/rel");
+      expect(getDropdownItems()).toContain("/reload");
+      fireEvent.keyDown(b.textarea, { key: "Enter", shiftKey: true });
+      expect(fireBeforeInput(b.textarea, "insertLineBreak")).toBe(true);
+      expect(b.textarea.value).toBe("/rel");
+      expect(b.onSend).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
+
+  it("E7: coarse pointer — Enter picks the highlighted command", () => {
+    mockPointer("coarse");
+    const { textarea, onSend } = renderInput();
+    typed(textarea, "/rel");
+    expect(fireEvent.keyDown(textarea, { key: "Enter" })).toBe(false);
+    expect(textarea.value).toBe("/reload ");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("E8: coarse pointer — Ctrl+Enter with the list open picks, not sends", () => {
+    mockPointer("coarse");
+    const { textarea, onSend } = renderInput();
+    typed(textarea, "/rel");
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    expect(textarea.value).toBe("/reload ");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("E10: footer hint and enterKeyHint follow the pointer", () => {
+    mockPointer("coarse");
+    const touch = renderInput();
+    fireEvent.focus(touch.textarea);
+    const tf = touch.container.querySelector('[data-testid="composer-footer"]')!.textContent ?? "";
+    expect(tf).toContain("newline");
+    expect(tf).toContain("send");
+    expect(tf).not.toContain("⇧⏎");
+    expect(touch.container.querySelector('[data-testid="composer-footer-send-glyph"]')).not.toBeNull();
+    expect(touch.textarea.getAttribute("enterkeyhint")).toBe("enter");
+    cleanup();
+    mockPointer("fine");
+    const desk = renderInput();
+    fireEvent.focus(desk.textarea);
+    const df = desk.container.querySelector('[data-testid="composer-footer"]')!.textContent ?? "";
+    expect(df).toContain("⏎ send");
+    expect(df).toContain("⇧⏎ newline");
+    expect(desk.textarea.getAttribute("enterkeyhint")).toBe("send");
+  });
+
+  it("F1: coarse — a 229 Return arriving as a line-break input picks the item", () => {
+    mockPointer("coarse");
+    for (const [inputType, data] of [["insertLineBreak", null], ["insertParagraph", null], ["insertText", "\n"]] as const) {
+      const { textarea, onSend } = renderInput();
+      typed(textarea, "/rel");
+      fireEvent.keyDown(textarea, { key: "Unidentified", keyCode: 229 });
+      expect(fireBeforeInput(textarea, inputType, { data })).toBe(false);
+      expect(textarea.value).toBe("/reload ");
+      expect(onSend).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
+
+  it("F2: fine — a 229 Return arriving as a line-break input sends", () => {
+    mockPointer("fine");
+    const { textarea, onSend } = renderInput();
+    typed(textarea, "hi");
+    fireEvent.keyDown(textarea, { key: "Unidentified", keyCode: 229 });
+    expect(fireBeforeInput(textarea, "insertLineBreak")).toBe(false);
+    expect(onSend).toHaveBeenCalledWith("hi", undefined, "steer");
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("F2b: a Shift-held 229 line-break input stays a newline (no send, no pick)", () => {
+    mockPointer("fine");
+    const { textarea, onSend } = renderInput();
+    typed(textarea, "hi");
+    fireEvent.keyDown(textarea, { key: "Unidentified", keyCode: 229, shiftKey: true });
+    expect(fireBeforeInput(textarea, "insertLineBreak")).toBe(true);
+    typed(textarea, "/rel");
+    fireEvent.keyDown(textarea, { key: "Unidentified", keyCode: 229, shiftKey: true });
+    expect(fireBeforeInput(textarea, "insertLineBreak")).toBe(true);
+    expect(textarea.value).toBe("/rel");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("F3: a composing Return never sends or picks, on either pointer", () => {
+    for (const kind of ["fine", "coarse"] as const) {
+      mockPointer(kind);
+      const { textarea, onSend } = renderInput();
+      typed(textarea, "ni");
+      expect(fireEvent.keyDown(textarea, { key: "Enter", isComposing: true })).toBe(true);
+      expect(fireEvent.keyDown(textarea, { key: "Enter", keyCode: 229 })).toBe(true);
+      expect(fireBeforeInput(textarea, "insertLineBreak", { isComposing: true })).toBe(true);
+      expect(onSend).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
+
+  it("F4: an identified Enter is handled once, a stray line-break input is ignored", () => {
+    mockPointer("fine");
+    const { textarea, onSend } = renderInput();
+    typed(textarea, "hi");
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    fireBeforeInput(textarea, "insertLineBreak");
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("F5: a keydown-less line break (dictation) never sends, but picks with the list open", () => {
+    mockPointer("fine");
+    const a = renderInput();
+    typed(a.textarea, "hi");
+    fireEvent.input(a.textarea);
+    expect(fireBeforeInput(a.textarea, "insertText", { data: "\n" })).toBe(true);
+    expect(a.onSend).not.toHaveBeenCalled();
+    cleanup();
+    const b = renderInput();
+    typed(b.textarea, "/rel");
+    fireEvent.input(b.textarea);
+    expect(fireBeforeInput(b.textarea, "insertText", { data: "\n" })).toBe(false);
+    expect(b.textarea.value).toBe("/reload ");
+  });
+
+  it("X1: without matchMedia the composer behaves as desktop (Enter sends)", () => {
+    vi.stubGlobal("matchMedia", undefined);
+    const { textarea, onSend } = renderInput();
+    typed(textarea, "hi");
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("hi", undefined, "steer");
+  });
+});
+
+describe("CommandInput — Send beside Stop while working (mobile-enter-newline)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const img = [{ type: "image" as const, data: "AAA", mimeType: "image/png" }];
+  const midSend = (c: HTMLElement) => c.querySelector('[data-testid="send-while-working"]');
+
+  it("E12: renders after Stop only with a sendable draft, on both pointers", () => {
+    for (const kind of ["fine", "coarse"] as const) {
+      mockPointer(kind);
+      const empty = renderInput({ sessionStatus: "streaming", onAbort: vi.fn() });
+      expect(midSend(empty.container)).toBeNull();
+      fireEvent.change(empty.textarea, { target: { value: "hi" } });
+      const btn = midSend(empty.container);
+      expect(btn).not.toBeNull();
+      expect(btn!.previousElementSibling?.getAttribute("data-testid") === "stop-split" || btn!.previousElementSibling?.getAttribute("data-testid") === "stop-button").toBe(true);
+      expect(empty.container.querySelector('[data-testid="send-button"]')).toBeNull();
+      cleanup();
+      const imageOnly = renderInput({ sessionStatus: "streaming", onAbort: vi.fn(), images: img, onImagesChange: vi.fn() });
+      expect(midSend(imageOnly.container)).not.toBeNull();
+      cleanup();
+      const imageBlocked = renderInput({ sessionStatus: "streaming", onAbort: vi.fn(), images: img, onImagesChange: vi.fn(), allowImageOnlySend: false });
+      expect(midSend(imageBlocked.container)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("E12b: sits right after the stop button inside the Stop options layout", () => {
+    const { container, textarea } = renderInput({ sessionStatus: "streaming", onAbort: vi.fn(), onStopAfterTurn: vi.fn() });
+    fireEvent.change(textarea, { target: { value: "hi" } });
+    expect(midSend(container)!.previousElementSibling?.getAttribute("data-testid")).toBe("stop-split");
+  });
+
+  it("E13: click sends per the Steer/Queue control, clears the draft, keeps Stop", () => {
+    for (const kind of ["fine", "coarse"] as const) {
+      mockPointer(kind);
+      const onAbort = vi.fn();
+      const { container, textarea, onSend, getByTestId } = renderInput({ sessionStatus: "streaming", onAbort });
+      fireEvent.change(textarea, { target: { value: "Also add the AGENTS.md row" } });
+      fireEvent.click(midSend(container)!);
+      expect(onSend).toHaveBeenLastCalledWith("Also add the AGENTS.md row", undefined, "steer");
+      expect(textarea.value).toBe("");
+      expect(container.querySelector('[data-testid="stop-button"]')).not.toBeNull();
+      expect(onAbort).not.toHaveBeenCalled();
+      fireEvent.change(textarea, { target: { value: "later" } });
+      chooseDelivery(getByTestId, "queue");
+      fireEvent.click(midSend(container)!);
+      expect(onSend).toHaveBeenLastCalledWith("later", undefined, "followUp");
+      cleanup();
+    }
+  });
+
+  it("E13b: fine pointer — Return still steers while the button is visible", () => {
+    mockPointer("fine");
+    const { container, textarea, onSend } = renderInput({ sessionStatus: "streaming", onAbort: vi.fn() });
+    fireEvent.change(textarea, { target: { value: "Then run quality:changed" } });
+    expect(midSend(container)).not.toBeNull();
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("Then run quality:changed", undefined, "steer");
+  });
+
+  it("E13c: the button has a distinct accessible name per delivery", () => {
+    const { container, textarea, getByTestId } = renderInput({ sessionStatus: "streaming", onAbort: vi.fn() });
+    fireEvent.change(textarea, { target: { value: "hi" } });
+    expect(midSend(container)!.getAttribute("aria-label")).toBe("Send (steer)");
+    chooseDelivery(getByTestId, "queue");
+    expect(midSend(container)!.getAttribute("aria-label")).toBe("Send (queue)");
+  });
+
+  it("E14: disappears once Stop is clicked, with or without force-kill", () => {
+    for (const onForceKill of [vi.fn(), undefined]) {
+      const { container, textarea } = renderInput({ sessionStatus: "streaming", onAbort: vi.fn(), onForceKill });
+      fireEvent.change(textarea, { target: { value: "hi" } });
+      expect(midSend(container)).not.toBeNull();
+      fireEvent.click(container.querySelector('[data-testid="stop-button"]')!);
+      expect(midSend(container)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("E14b: a Stop on one session does not hide the Send on the next working session, with or without force-kill", () => {
+    for (const onForceKill of [undefined, vi.fn()]) {
+      const onAbort = vi.fn();
+      const { container, textarea, rerender, onSend } = renderInput({ sessionId: "A", sessionStatus: "streaming", onAbort, onForceKill });
+      fireEvent.change(textarea, { target: { value: "hi" } });
+      fireEvent.click(container.querySelector('[data-testid="stop-button"]')!);
+      expect(midSend(container)).toBeNull();
+      rerender(<CommandInput commands={commands} onSend={onSend} sessionId="B" sessionStatus="streaming" onAbort={onAbort} onForceKill={onForceKill} />);
+      fireEvent.change(textarea, { target: { value: "for B" } });
+      expect(midSend(container)).not.toBeNull();
+      cleanup();
+    }
+  });
+
+  it("E15: no second Send when Stop cannot render or while idle-pending", () => {
+    const noStop = renderInput({ sessionStatus: "streaming" });
+    fireEvent.change(noStop.textarea, { target: { value: "hi" } });
+    expect(noStop.container.querySelectorAll('[data-testid="send-button"]').length).toBe(1);
+    expect(midSend(noStop.container)).toBeNull();
+    cleanup();
+    const pending = renderInput({ sessionStatus: "idle", pendingPrompt: "sending", onCancelPending: vi.fn(), draft: "hi", onDraftChange: vi.fn() });
+    expect(midSend(pending.container)).toBeNull();
   });
 });

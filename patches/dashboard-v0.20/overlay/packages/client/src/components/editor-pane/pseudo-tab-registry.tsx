@@ -18,18 +18,24 @@
  * import. No local `Suspense` — `EditorPane.tsx` already wraps the pseudo-tab
  * body in one with a "Loading viewer…" fallback.
  *
+ * A `source:<abs>` tab (read-only source of a real file, rich-chat-links D10) is deliberately NOT a registry
+ * kind: it is a `monaco` tab under a virtual path, resolved by `EditorPane` via the `viewer-kinds` helpers.
+ *
  * See change: cleanup-import-cycles (D3).
  */
 
-import { type ComponentType, lazy } from "react";
+import type { ComponentType } from "react";
+import { lazyWithRetry } from "../primitives/LazyBoundary.js";
 import type { ViewerProps } from "./types.js";
-import LiveServerViewer from "./LiveServerViewer.js";
 import UrlViewer from "./UrlViewer.js";
 import type { RegistryPseudoTabViewer } from "./viewer-kinds.js";
 
-const DiffViewer = lazy(() => import("./DiffViewer.js"));
+const DiffViewer = lazyWithRetry(() => import("./DiffViewer.js"));
+// The live preview viewer (capability lifecycle, address bar, egress banner, picker) is off the cold landing.
+// See change: improve-canvas-html-and-url-ux.
+const LiveServerViewer = lazyWithRetry(() => import("./LiveServerViewer.js"));
 // Research workbench tab. Lazy so the research reader is not in the cold graph.
-const ResearchTabViewer = lazy(() => import("../research/ResearchTabViewer.js").then((m) => ({ default: m.ResearchTabViewer })));
+const ResearchTabViewer = lazyWithRetry(() => import("../research/ResearchTabViewer.js").then((m) => ({ default: m.ResearchTabViewer })));
 
 /**
  * `terminal` viewer placeholder. A `term:<id>` tab's real xterm mount lives in

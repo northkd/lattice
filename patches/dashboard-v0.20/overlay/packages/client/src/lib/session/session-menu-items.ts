@@ -87,6 +87,7 @@ export type SessionDialogKind =
   | "attach"
   | "bulk-archive"
   | "merge"
+  | "open-pr"
   | "close-worktree"
   | "commit"
   | "switch-branch";
@@ -153,7 +154,6 @@ export interface SessionMenuActions {
   openPr: () => void;
   openUrl: (url: string) => void;
   openCardSections: () => void;
-  openCardDefaults: () => void;
 }
 
 export interface SessionMenuCtx {
@@ -595,7 +595,6 @@ export function deriveSessionMenu(session: DashboardSession, ctx: SessionMenuCtx
 
   const viewItems: SessionMenuItem[] = [
     { id: "card-sections", label: tr("sessionMenu.cardSections", "Card sections…"), icon: mdiCardsOutline, onSelect: actions.openCardSections },
-    { id: "card-defaults", label: tr("sessionMenu.cardDefaults", "Card section defaults…"), icon: mdiTune, onSelect: actions.openCardDefaults },
   ];
   if (actions.details) {
     viewItems.unshift({ id: "details", label: tr("sessionList.sessionDetails", "Details"), icon: mdiTextBoxOutline, onSelect: actions.details });

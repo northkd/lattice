@@ -1,11 +1,13 @@
-import { SidebarFolderSectionSlot, useFolderMenuRefreshRunner } from "@blackbelt-technology/dashboard-plugin-runtime";
+import {
+  SidebarFolderSectionSlot,
+} from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { Confirm } from "@blackbelt-technology/pi-dashboard-client-utils/Confirm";
 import { FolderBillingCost } from "@blackbelt-technology/pi-dashboard-speed-plugin";
 import type { ArchivedSessionSummary } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
-import { cardSectionFolderKey, isPluginSectionVisible, resolveCardSectionVisible, resolveFolderListMode } from "@blackbelt-technology/pi-dashboard-shared/card-sections.js";
+import { cardSectionFolderKey, isPluginSectionVisible, pluginSectionId, resolveCardSectionVisible, resolveFolderListMode } from "@blackbelt-technology/pi-dashboard-shared/card-sections.js";
 import type { GroupByMode, GroupByPrefs, LaneId, StatusLaneId } from "@blackbelt-technology/pi-dashboard-shared/session-group-by.js";
 import type { CommandInfo, DashboardSession, ImageContent, OpenSpecData, OpenSpecGroup } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import { DndContext, type DragEndEvent, type DragOverEvent, type DragStartEvent, MeasuringStrategy, PointerSensor, TouchSensor, useSensor, useSensors } from "@dnd-kit/core";
+import { DndContext, type DragEndEvent, type DragOverEvent, type DragStartEvent, MeasuringStrategy, PointerSensor, TouchSensor, useDndContext, useSensor, useSensors } from "@dnd-kit/core";
 import { arrayMove, SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { mdiArchiveOutline, mdiBroom, mdiChevronDown, mdiChevronRight, mdiClipboardCheckOutline, mdiClipboardTextOutline, mdiClose, mdiCog, mdiConsoleLine, mdiCurrencyCny, mdiFileDocumentOutline, mdiFlaskOutline, mdiFolderOutline, mdiFolderOpenOutline, mdiPin, mdiPlus, mdiPuzzleOutline, mdiRefresh, mdiSourceBranch, mdiSourceBranchPlus, mdiTextBoxCheckOutline, mdiViewGridPlus } from "@mdi/js";
 import { Icon } from "@mdi/react";
@@ -28,6 +30,7 @@ import { t as i18nT, useI18n } from "../../lib/i18n/i18n.js";
 import { compatibleClosestCenter, resolveFolderMove, resolveWorkspaceFolderReorder, resolveWorkspaceReorder, SPRING_LOAD_DWELL_MS } from "../../lib/layout/sidebar-dnd.js";
 import { buildFolderHomeUrl } from "../../lib/nav/route-builders.js";
 import { removeOpenSpecOptOut } from "../../lib/openspec/openspec-config-api.js";
+import { heldEndedByGroup } from "../../lib/session/held-ended.js";
 // TerminalCard removed — terminals now in TerminalsView
 import {
   getTagAreaOpen,
@@ -43,6 +46,7 @@ import {
   inferPlatform,
   pathKey,
   resolveSessionGroupPath,
+  sessionsInGroup,
   sortSessionsByOrder,
 } from "../../lib/session/session-grouping.js";
 import {
@@ -59,19 +63,20 @@ import {
   type StatusLaneFlags,
 } from "../../lib/session/session-lanes.js";
 import { selectedCardScrollFingerprint } from "../../lib/session/session-list-scroll.js";
-import { useCardSectionPrefs } from "../../lib/state/CardSectionsContext.js";
+import { useCardSectionPrefs, useFocusState } from "../../lib/state/CardSectionsContext.js";
 import { isContextMenuKey, rowMenuPoint, type SessionMenuScope, SessionMenuScopeContext, type SessionMenuState, useSessionMenuScope, useSidebarLongPress } from "../../lib/state/SessionMenuScopeContext.js";
 import { encodeFolderPath } from "../../lib/util/folder-encoding.js";
 import { AgentSelect } from "../AgentSelect.js";
 import { useYoloAppBar, YoloBarLink } from "../access-grant/YoloIndicators.js";
-import { TunnelButton } from "../connectivity/TunnelButton.js";
 import { FolderActionBanner } from "../folder/FolderActionBanner.js";
 import { FolderActionsMenu, type FolderMenuItem, type FolderMenuRadioGroup } from "../folder/FolderActionsMenu.js";
 import { FolderStatusCapsule, WidgetBarProbe } from "../folder/FolderStatusCapsule.js";
 import { isProjectSetupOutdated, projectSetupLabel } from "../folder/folder-menu-labels.js";
+import { RemoveFromSidebarConfirm } from "../folder/RemoveFromSidebarConfirm.js";
 import { SignedInUserBar } from "../identity/UserBar.js";
 import { FolderOpenSpecSection } from "../openspec/FolderOpenSpecSection.js";
 import { InstallButton } from "../packages/InstallButton.js";
+import { HEADER_ICON_SIZE } from "../primitives/header-icon-button.js";
 import { LatticeLogo } from "../primitives/PiLogo.js";
 import { Toast, useToast } from "../primitives/Toast.js";
 import { QuestionStack } from "../questions/QuestionStack.js";
@@ -114,6 +119,9 @@ const mdiDiscordPath =
   "M20.317 4.369A19.79 19.79 0 0 0 15.446 3c-.21.375-.455.88-.624 1.28a18.27 18.27 0 0 0-5.644 0A12.6 12.6 0 0 0 8.548 3a19.74 19.74 0 0 0-4.874 1.372C.605 8.98-.232 13.475.186 17.905a19.9 19.9 0 0 0 6.026 3.05c.485-.66.917-1.362 1.29-2.1a12.9 12.9 0 0 1-2.03-.978c.17-.125.337-.256.498-.39a14.2 14.2 0 0 0 12.06 0c.163.135.33.266.5.39-.647.383-1.33.71-2.033.98a15.8 15.8 0 0 0 1.29 2.099 19.86 19.86 0 0 0 6.03-3.05c.49-5.138-.838-9.593-3.5-13.537ZM8.02 15.21c-1.182 0-2.152-1.086-2.152-2.42 0-1.332.95-2.42 2.152-2.42 1.21 0 2.18 1.096 2.16 2.42 0 1.334-.95 2.42-2.16 2.42Zm7.96 0c-1.183 0-2.152-1.086-2.152-2.42 0-1.332.95-2.42 2.152-2.42 1.21 0 2.18 1.096 2.16 2.42 0 1.334-.95 2.42-2.16 2.42Z";
 
 
+/** Outline marker for a plugin's folder pill cell. See change: settings-fixes-r2 (D6). */
+const pillCardPart = (pluginId: string): string | undefined => pluginSectionId("pill", pluginId) ?? undefined;
+
 export interface ContextUsageInfo {
   tokens: number | null;
   contextWindow: number;
@@ -142,6 +150,9 @@ interface Props {
   onSeekToCard?: (sessionId: string) => void;
   contextUsageMap?: Map<string, ContextUsageInfo>;
   openspecMap?: Map<string, OpenSpecData>;
+  /** Settings preview only: a fixed init status for every folder, in place of the probe's answer
+   *  (so the Setup banner has example data). See change: settings-hotfix (4.4). */
+  previewInitStatus?: WorktreeInitStatus;
   /** Fleet-level ABSENT-offer switch from dashboard config
    *  (`openspec.offerInitialization`, default `true`). Suppresses the folder
    *  section's Initialize offer everywhere; BROKEN/STALE/READY keep rendering.
@@ -171,7 +182,7 @@ interface Props {
    *  the control's label and route have said "Directory Settings" since change
    *  `directory-settings-page-and-scoped-md-editing`; only the prop name lagged.
    *  See change: add-folder-actions-menu (D12). */
-  onOpenDirectorySettings?: (cwd: string) => void;
+  onOpenDirectorySettings?: (cwd: string, page?: string, focus?: string) => void;
   onDetachProposal?: (sessionId: string) => void;
   /** Accept/dismiss a suggested proposal replacement.
    *  See change: replace-proposal-dialog-with-race-handling. */
@@ -199,6 +210,8 @@ interface Props {
    * See change: archive-sessions-lazy-load.
    */
   archivedCountMap?: Map<string, number>;
+  /** Platform used to canonicalize the archive bucket key (server platform). */
+  archiveKeyPlatform?: NodeJS.Platform;
   onSpawnSession?: (cwd: string, attachProposal?: string, opts?: { gitWorktreeBase?: string; placeholderCwd?: string; initialPrompt?: string; agent?: string }) => void;
   onRequestNewSession?: (...args: Parameters<ReturnType<typeof useSessionActions>["handleSpawnSession"]>) => Promise<string | undefined>;
   connectionGeneration?: number;
@@ -332,6 +345,8 @@ interface Props {
    * Non-window ended sessions already paged per group key — the next
    * `sessions_page` offset. See change: fix-connect-snapshot-frame-loss (D9).
    */
+  /** Ids merged by a deep-link lookup; excluded from the held-ended count until a page/snapshot delivers them. See change: add-session-ui-deep-links-for-agents. */
+  lookupOnlyIds?: ReadonlySet<string>;
   pagedCount?: Map<string, number>;
   /**
    * Per-group page-reply generation, bumped on every `sessions_page_result`.
@@ -385,7 +400,7 @@ export function folderIsGitRepo(
   return resolveWorktreeAvailability({ cwd: group.cwd ?? "", sessions: group.sessions, folderGitMap }).available;
 }
 
-export function SessionList({ sessions, selectedId, onSelect: onSelectProp, revealRequest, onSeekToCard, contextUsageMap, openspecMap, openspecOfferInitialization, openspecEnabled, folderGitMap, openspecGroupsMap, sessionOrderMap, onReorderSessions, onSendPrompt, onOpenSpecRefresh, onAttachProposal, onDetachProposal, onReplaceProposal, onBulkArchive, onReadArtifact, onOpenDirectorySettings, onRename, onShutdown, onStopSession, onStopSessionAfterTurn, onForceKillSession, onSetSessionTags, onResume, onResumeKeepPosition, onArchiveSession, onUnarchiveSession, archivedCountMap, onSpawnSession, onRequestNewSession, connectionGeneration = 0, spawningCwds, addSpawningCwd, clearSpawningCwd, spawnResult, onSpawnResultSeen, pinnedDirectories, onPinDirectory, onOpenPinDialog, onUnpinDirectory, onReorderPinnedDirs, onReorderWorkspaces, onReorderWorkspaceFolders, onMoveFolderToWorkspace, workspaces, collapsedGroups, onSetFolderCollapsed, expandedGroups, onSetFolderExpanded, folderListMode: configuredFolderListMode, folderAttentionPeek = true, groupByPrefs, onSetFolderGroupBy, onSetLaneCollapsed, onCreateWorkspace, onRenameWorkspace, onDeleteWorkspace, onSetWorkspaceCollapsed, onAddFolderToWorkspace, onRemoveFolderFromWorkspace, onKillTerminal, onRenameTerminal, onCollapseSidebar, commandsMap, onKillProcess, onSetProcessDrawer, onRemoveTagGlobally, inflightBashMap, historyPhaseMap, onAbortTool, onOpenSpecs, onOpenArchive, onOpenBoard, onOpenResearch, headerExtra, errorSessionIds, retrySessionIds, retryAttemptMap, noticeSessionIds, spawnErrors, onDismissSpawnError, resumeErrors, onDismissResumeError, gitWorktreeEnabled: gitWorktreeEnabledProp, endedTotalsMap, pagedCount, pageReplyGen, pageExhausted, connected, onSessionsPage }: Props) {
+export function SessionList({ sessions, selectedId, onSelect: onSelectProp, revealRequest, onSeekToCard, contextUsageMap, openspecMap, previewInitStatus, openspecOfferInitialization, openspecEnabled, folderGitMap, openspecGroupsMap, sessionOrderMap, onReorderSessions, onSendPrompt, onOpenSpecRefresh, onAttachProposal, onDetachProposal, onReplaceProposal, onBulkArchive, onReadArtifact, onOpenDirectorySettings, onRename, onShutdown, onStopSession, onStopSessionAfterTurn, onForceKillSession, onSetSessionTags, onResume, onResumeKeepPosition, onArchiveSession, onUnarchiveSession, archivedCountMap, archiveKeyPlatform, onSpawnSession, onRequestNewSession, connectionGeneration = 0, spawningCwds, addSpawningCwd, clearSpawningCwd, spawnResult, onSpawnResultSeen, pinnedDirectories, onPinDirectory, onOpenPinDialog, onUnpinDirectory, onReorderPinnedDirs, onReorderWorkspaces, onReorderWorkspaceFolders, onMoveFolderToWorkspace, workspaces, collapsedGroups, onSetFolderCollapsed, expandedGroups, onSetFolderExpanded, folderListMode: configuredFolderListMode, folderAttentionPeek = true, groupByPrefs, onSetFolderGroupBy, onSetLaneCollapsed, onCreateWorkspace, onRenameWorkspace, onDeleteWorkspace, onSetWorkspaceCollapsed, onAddFolderToWorkspace, onRemoveFolderFromWorkspace, onKillTerminal, onRenameTerminal, onCollapseSidebar, commandsMap, onKillProcess, onSetProcessDrawer, onRemoveTagGlobally, inflightBashMap, historyPhaseMap, onAbortTool, onOpenSpecs, onOpenArchive, onOpenBoard, onOpenResearch, headerExtra, errorSessionIds, retrySessionIds, retryAttemptMap, noticeSessionIds, spawnErrors, onDismissSpawnError, resumeErrors, onDismissResumeError, gitWorktreeEnabled: gitWorktreeEnabledProp, endedTotalsMap, pagedCount, lookupOnlyIds, pageReplyGen, pageExhausted, connected, onSessionsPage }: Props) {
   const { t } = useI18n();
   // UI preference flag, default-on. Gates folder `+Worktree` and per-change
   // `⥂2+` buttons. See change: openspec-worktree-spawn-button.
@@ -429,7 +444,8 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
       // User clicked / programmatic switch — do not hijack scroll position.
       return;
     }
-    if (!selectedId) return;
+    // The Settings live preview (only caller passing previewInitStatus) must never scroll its host page.
+    if (!selectedId || previewInitStatus) return;
     const escaped = cssEscape(selectedId);
     const el = listRef.current?.querySelector(`[data-session-id="${escaped}"]`);
     if (el && typeof (el as HTMLElement).scrollIntoView === "function") {
@@ -467,6 +483,23 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
   const [worktreeDialogCwd, setWorktreeDialogCwd] = useState<string | null>(null);
   // Manage-worktrees surface (change: manage-worktrees-filter-cleanup).
   const [manageWorktreesCwd, setManageWorktreesCwd] = useState<string | null>(null);
+  // "Remove from sidebar" confirm (live sessions present). Held here, not in the
+  // menu, so it outlives the menu closing / the folder leaving the list; the
+  // pin + workspace context is captured at open for the same reason.
+  // See change: sidebar-folder-ux.
+  const [removeFromSidebar, setRemoveFromSidebar] = useState<{ cwd: string; workspaceId?: string; pinned: boolean } | null>(null);
+  const refocusTriggerCwd = useRef<string | null>(null);
+  // Return focus to the folder's menu trigger once the confirm has unmounted
+  // (the menu item that opened it is gone, so the focus trap has nowhere to
+  // restore to). A trigger that no longer exists is simply skipped.
+  useEffect(() => {
+    if (removeFromSidebar !== null || refocusTriggerCwd.current === null) return;
+    const id = `folder-actions-menu-${refocusTriggerCwd.current}`;
+    refocusTriggerCwd.current = null;
+    Array.from(document.querySelectorAll<HTMLElement>("[data-testid]"))
+      .find((el) => el.getAttribute("data-testid") === id)
+      ?.focus();
+  }, [removeFromSidebar]);
   // Per-change worktree spawn state. When set, render the dialog prefilled
   // with `os/<changeName>` + `attachProposal=<changeName>`. Reuses the
   // existing `WorktreeSpawnDialog` component to avoid duplicate state.
@@ -491,6 +524,13 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
   // are filled. See change: pin-and-search-sessions (design D1 revised).
   const [workspaceFilter, setWorkspaceFilter] = useState("");
   const [sessionSearch, setSessionSearch] = useState("");
+  // One scoped search box: which of the two queries the input edits. Not persisted.
+  // See change: declutter-sidebar-header (D5).
+  const [searchScope, setSearchScope] = useState<"sessions" | "folders">("sessions");
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [funnelAnchor, setFunnelAnchor] = useState<HTMLButtonElement | null>(null);
+  const funnelBtnRef = useRef<HTMLButtonElement>(null);
+  const funnelPanelRef = useRef<HTMLDivElement>(null);
   // Tag + phase filter axes. Kept as TWO SEPARATE sets so a user tag named
   // `apply` and an openspecPhase of `apply` never collide. OR-within each
   // axis; AND-across axes and with folder/search. See change: add-session-tags.
@@ -503,7 +543,6 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
   const [endedExpanded, setEndedExpanded] = useState<Set<string>>(new Set());
   // Fan-out over the refreshers each folder's slot sections registered; the
   // single MAINTENANCE refresh item calls it. See change: move-slot-actions-to-menu.
-  const runFolderRefreshers = useFolderMenuRefreshRunner();
   const toggleEndedExpanded = useCallback((cwd: string) => {
     setEndedExpanded((prev) => {
       const next = new Set(prev);
@@ -546,16 +585,24 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
   useEffect(() => {
     const prev = prevArchivedCountsRef.current;
     prevArchivedCountsRef.current = archivedCountMap;
+    // Keys refetched by the invalidation pass: `loadFirst` marks them loading
+    // only on the next render, so the expanded pass below must skip them or it
+    // issues a duplicate request. See change: fix-archive-fold-key-and-filter-chips.
+    const refetched = new Set<string>();
     if (prev !== undefined && archivedCountMap && prev !== archivedCountMap) {
       for (const [cwd, count] of archivedCountMap) {
         if (count !== (prev.get(cwd) ?? 0)) {
           invalidateArchived(cwd);
-          if (archiveExpanded.has(cwd)) loadArchivedFirst(cwd);
+          if (archiveExpanded.has(cwd)) {
+            loadArchivedFirst(cwd);
+            refetched.add(cwd);
+          }
         }
       }
     }
     if (archiveExpanded.size === 0) return;
     for (const cwd of archiveExpanded) {
+      if (refetched.has(cwd)) continue;
       if ((archivedCountMap?.get(cwd) ?? 0) > 0) loadArchivedFirst(cwd);
     }
   }, [archiveExpanded, archivedCountMap, loadArchivedFirst, invalidateArchived]);
@@ -567,36 +614,14 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
     const timer = setTimeout(() => loadArchivedFirst(archiveSearchKey), 300);
     return () => clearTimeout(timer);
   }, [archiveSearchKey, loadArchivedFirst]);
-  // Search results grouped by each item's `groupPath` (server resolved the
-  // pin > worktree-main > cwd precedence). None → no section rendered.
-  const archivedMatchesByGroup = useMemo(() => {
-    if (archiveSearchKey === null) return null;
-    const page = getArchivedPage(archiveSearchKey);
-    if (!page.loaded || page.items.length === 0) return null;
-    const m = new Map<string, ArchivedSessionSummary[]>();
-    for (const item of page.items) {
-      const arr = m.get(item.groupPath);
-      if (arr) arr.push(item);
-      else m.set(item.groupPath, [item]);
-    }
-    return m;
-  }, [archiveSearchKey, getArchivedPage]);
 
   // ── Ended paging + stub groups (fix-connect-snapshot-frame-loss D9) ─────
   // Held ended count per GROUP key (the same key space `endedTotals` uses):
   // the “more” affordance compares it against the group's full ended count.
-  const heldEndedByCwd = useMemo(() => {
-    const m = new Map<string, number>();
-    const pinned = pinnedDirectories ?? [];
-    const platform = inferPlatform([...sessions.map((s) => s.cwd), ...pinned]);
-    const pinnedKeys = new Set(pinned.map((d) => pathKey(d, platform)));
-    for (const s of sessions) {
-      if (s.status !== "ended") continue;
-      const key = resolveSessionGroupPath(s, pinnedKeys, platform);
-      m.set(key, (m.get(key) ?? 0) + 1);
-    }
-    return m;
-  }, [sessions, pinnedDirectories]);
+  const heldEndedByCwd = useMemo(
+    () => heldEndedByGroup(sessions, pinnedDirectories, lookupOnlyIds),
+    [sessions, pinnedDirectories, lookupOnlyIds],
+  );
 
   // persist-folder-collapse-server-side: canonical collapse keys. The platform
   // is inferred from the SAME sample shape grouping uses (session cwds, worktree
@@ -615,8 +640,34 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
     () => new Set((pinnedDirectories ?? []).map((d) => pathKey(d, collapsePlatform))),
     [pinnedDirectories, collapsePlatform],
   );
+  // One archive key for every folder-archive lookup (count, page cache,
+  // expanded set, search grouping): the server's own `pathKey` with the
+  // server's platform, so case / trailing-separator / pin spellings all hit the
+  // server's bucket. See change: fix-archive-fold-key-and-filter-chips.
+  const archiveKey = useCallback(
+    (p: string) => pathKey(p, archiveKeyPlatform ?? collapsePlatform),
+    [archiveKeyPlatform, collapsePlatform],
+  );
+  // Search results grouped by each item's `groupPath` (server resolved the
+  // pin > worktree-main > cwd precedence), keyed by `archiveKey`. None → no
+  // section rendered.
+  const archivedMatchesByGroup = useMemo(() => {
+    if (archiveSearchKey === null) return null;
+    const page = getArchivedPage(archiveSearchKey);
+    if (!page.loaded || page.items.length === 0) return null;
+    const m = new Map<string, ArchivedSessionSummary[]>();
+    for (const item of page.items) {
+      const key = archiveKey(item.groupPath);
+      const arr = m.get(key);
+      if (arr) arr.push(item);
+      else m.set(key, [item]);
+    }
+    return m;
+  }, [archiveSearchKey, getArchivedPage, archiveKey]);
   // Directory-card block visibility (add-focus-mode-and-card-block-toggles D4).
   const cardSectionPrefs = useCardSectionPrefs();
+  // Focus mode suppresses the folder compact chip (#1134). See change: sidebar-folder-ux.
+  const { enabled: focusEnabled } = useFocusState();
   const folderBlockVisible = useCallback(
     (cwd: string, id: string) => resolveCardSectionVisible(cardSectionPrefs, cardSectionFolderKey(cwd), id),
     [cardSectionPrefs],
@@ -1317,7 +1368,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
    * is visible only when at least one session passes ALL of them (ended
    * included). See change: add-session-tags.
    */
-  function folderMatchesFilters(group: DirectoryGroup): boolean {
+  const folderMatchesFilters = useCallback((group: DirectoryGroup): boolean => {
     const wf = workspaceFilter.trim().toLowerCase();
     const sf = sessionSearch.trim().toLowerCase();
     const folderHit = wf.length === 0 || group.cwd.toLowerCase().includes(wf);
@@ -1327,7 +1378,39 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
     let pool = sf.length > 0 ? filterByQuery(group.sessions, sf) : group.sessions;
     if (anyTagFilterActive) pool = pool.filter(passesTagAxes);
     return pool.length > 0;
-  }
+  }, [workspaceFilter, sessionSearch, anyTagFilterActive, passesTagAxes]);
+
+  // Unpinned, non-workspace folders shown in the sidebar. Ended-only folders
+  // stay hidden by default, archived or not: a non-zero `endedTotals` entry
+  // (stub group) never reveals one on its own. Kept: an alive session
+  // (`g.sessions` is post-`filterSessions`, so a hidden one does not count),
+  // the selected session while no filter or Session search (archive search
+  // included) is active, the Folders/tag filters, and archive-search matches.
+  // Also feeds the empty-state gate. See change: fix-sidebar-folder-visibility.
+  const visibleUnpinned = useMemo(
+    () =>
+      visibleTopUnpinned.filter((g) => {
+        // Tag/phase active: folder visible iff ≥1 session passes ALL active
+        // narrowing axes (path + search + tag/phase), ENDED included — so an
+        // ended-only tag match still reveals the folder, and zero-match
+        // folders are hidden (no empty shell). See change: add-session-tags.
+        if (anyTagFilterActive) return folderMatchesFilters(g);
+        if (workspaceFilter.length > 0) {
+          // An archive match keeps a path-matching folder reachable even when
+          // no resident session matches the Session query.
+          const hasArchiveMatch = (archivedMatchesByGroup?.get(archiveKey(g.cwd))?.length ?? 0) > 0;
+          return folderMatchesFilters(g) || (hasArchiveMatch && g.cwd.toLowerCase().includes(workspaceFilter.trim().toLowerCase()));
+        }
+        return (
+          g.sessions.some((s) => s.status !== "ended") ||
+          (sessionSearch.length === 0 && g.sessions.some((s) => s.id === selectedId)) ||
+          // Archive-search matches keep an otherwise-ended folder
+          // visible so their `Archive matches` section is reachable.
+          (archivedMatchesByGroup?.get(archiveKey(g.cwd))?.length ?? 0) > 0
+        );
+      }),
+    [visibleTopUnpinned, anyTagFilterActive, workspaceFilter, sessionSearch, selectedId, archivedMatchesByGroup, archiveKey, folderMatchesFilters],
+  );
 
   /**
    * Force-expand folders when a filter is active so users can immediately
@@ -1503,6 +1586,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
     (sessionId: string) => {
       setSessionSearch("");
       setWorkspaceFilter("");
+      setSearchScope("sessions");
       clearTagFilters();
       onSelect(sessionId);
       onSeekToCard?.(sessionId);
@@ -1583,7 +1667,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             e.stopPropagation();
             setAddToWsMenuFor(menuOpen ? null : scopeKey);
           }}
-          className="focus-ring text-xs px-2 py-1 min-h-[44px] md:min-h-0 rounded border inline-flex items-center gap-0.5 text-blue-500 border-blue-500/40 bg-blue-500/5 hover:text-blue-400 hover:border-blue-500/70"
+          className="focus-ring text-xs px-2 py-1 min-h-[44px] md:min-h-0 rounded border inline-flex items-center gap-0.5 text-[var(--text-primary)] border-[var(--border-secondary)] hover:bg-[var(--bg-hover)]"
           title={label}
           aria-label={label}
           aria-haspopup="menu"
@@ -1638,38 +1722,6 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
    * See change: add-folder-actions-menu.
    */
   /**
-   * OpenSpec's `OPEN`-group items. Contributed HOST-side rather than through the
-   * plugin contribution registry because `onOpenArchive` / `onOpenSpecs` are
-   * already props on this component — routing them through a registry would be
-   * indirection for symmetry's sake. Labels are slot-qualified because a verb
-   * group no longer says which slot an item came from.
-   * See change: move-slot-actions-to-menu.
-   */
-  function openspecMenuItems(cwd: string): FolderMenuItem[] {
-    if (!openspecMap?.get(cwd)?.initialized) return [];
-    const items: FolderMenuItem[] = [];
-    if (onOpenArchive) {
-      items.push({
-        id: "openspec-archive",
-        group: "open",
-        label: t("openspec.folderMenuArchive", undefined, "OpenSpec archive"),
-        icon: mdiArchiveOutline,
-        onSelect: () => onOpenArchive(cwd),
-      });
-    }
-    if (onOpenSpecs) {
-      items.push({
-        id: "openspec-specs",
-        group: "open",
-        label: t("openspec.folderMenuSpecs", undefined, "OpenSpec specs"),
-        icon: mdiFileDocumentOutline,
-        onSelect: () => onOpenSpecs(cwd),
-      });
-    }
-    return items;
-  }
-
-  /**
    * The folder menu's "Group sessions by" radio set (session-list-group-by):
    * `Use default (<Mode>)` · None · Status · Location. Exactly one is checked —
    * `Use default` when the folder has no explicit mode. Hidden when the host
@@ -1713,6 +1765,69 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
         },
       ],
     };
+  }
+
+  /**
+   * OpenSpec's `OPEN`-group items. Contributed HOST-side rather than through the
+   * plugin contribution registry because `onOpenArchive` / `onOpenSpecs` are
+   * already props on this component — routing them through a registry would be
+   * indirection for symmetry's sake. Labels are slot-qualified because a verb
+   * group no longer says which slot an item came from.
+   * See change: move-slot-actions-to-menu.
+   */
+  function openspecMenuItems(cwd: string): FolderMenuItem[] {
+    if (!openspecMap?.get(cwd)?.initialized) return [];
+    const items: FolderMenuItem[] = [];
+    if (onOpenArchive) {
+      items.push({
+        id: "openspec-archive",
+        group: "open",
+        label: t("openspec.folderMenuArchive", undefined, "OpenSpec archive"),
+        icon: mdiArchiveOutline,
+        onSelect: () => onOpenArchive(cwd),
+      });
+    }
+    if (onOpenSpecs) {
+      items.push({
+        id: "openspec-specs",
+        group: "open",
+        label: t("openspec.folderMenuSpecs", undefined, "OpenSpec specs"),
+        icon: mdiFileDocumentOutline,
+        onSelect: () => onOpenSpecs(cwd),
+      });
+    }
+    return items;
+  }
+
+  /** Live (status ≠ ended) sessions in the folder card's group — unfiltered, hidden included. */
+  function liveSessionsInFolder(cwd: string): DashboardSession[] {
+    return sessionsInGroup(sessions, cwd, pinnedGroupKeys, collapsePlatform).filter((s) => s.status !== "ended");
+  }
+
+  /** The D1 removal messages: leave the workspace, then unpin — each as applicable, each isolated. */
+  function sendFolderRemoval(cwd: string, workspaceId: string | undefined, pinned: boolean) {
+    if (workspaceId) {
+      try { onRemoveFolderFromWorkspace?.(workspaceId, cwd); } catch { /* best-effort: unpin still runs */ }
+    }
+    if (pinned) {
+      try { onUnpinDirectory?.(cwd); } catch { /* best-effort, no client ack to retry on */ }
+    }
+  }
+
+  function closeRemoveFromSidebar() {
+    refocusTriggerCwd.current = removeFromSidebar?.cwd ?? null;
+    setRemoveFromSidebar(null);
+  }
+
+  function confirmRemoveFromSidebar() {
+    if (!removeFromSidebar) return;
+    const { cwd, workspaceId, pinned } = removeFromSidebar;
+    // Recomputed NOW (not at open): a session may have gone live or ended meanwhile.
+    for (const s of liveSessionsInFolder(cwd)) {
+      try { onShutdown?.(s.id); } catch { /* best-effort: keep ending the rest */ }
+    }
+    sendFolderRemoval(cwd, workspaceId, pinned);
+    closeRemoveFromSidebar();
   }
 
   function folderMenuItems({ group, isPinned, inWorkspace, workspaceId, headerAction, initStatus, spawn, spawnWorktree }: {
@@ -1888,7 +2003,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
     items.push({
       id: "directory-settings",
       group: "directory",
-      label: t("folders.directorySettings", undefined, "Directory Settings"),
+      label: t("folders.folderSettings", undefined, "Folder settings"),
       icon: mdiCog,
       onSelect: () => onOpenDirectorySettings?.(group.cwd),
     });
@@ -1926,20 +2041,6 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
 
     items.push(...openspecMenuItems(group.cwd));
 
-    // The ONE plain refresh: three per-slot refresh buttons collapsed into a
-    // fan-out over every refresher the folder's sections registered, PLUS the
-    // host-owned OpenSpec refresher. Defining it as "registered refreshers"
-    // alone would silently drop OpenSpec from the item that replaced its button.
-    items.push({
-      id: "refresh-folder",
-      group: "maintenance",
-      label: t("folders.refreshFolder", undefined, "Refresh folder"),
-      icon: mdiRefresh,
-      onSelect: () => {
-        runFolderRefreshers(group.cwd);
-        onOpenSpecRefresh?.(group.cwd);
-      },
-    });
     return items;
   }
 
@@ -1984,7 +2085,9 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
         <SortableSessionCard key={session.id} id={session.id}>
           <SessionCard
             session={session}
-            density={navigationPrefs.density}
+            // The Settings live preview draws the full upstream session card; only the
+            // local sidebar navigation passes a density (slim sidebar rows).
+            density={previewInitStatus ? undefined : navigationPrefs.density}
             connectionGeneration={connectionGeneration}
             selectedId={selectedId}
             onSelect={onSelect}
@@ -2105,7 +2208,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
 
     return (
       <div key={group.cwd} className="session-nav-folder">
-        <FolderInitScope cwd={group.cwd} sessions={group.sessions} isProjectRoot={isProjectRoot}>
+        <FolderInitScope cwd={group.cwd} sessions={group.sessions} isProjectRoot={isProjectRoot} fixedStatus={previewInitStatus}>
           {({ status: initStatus, refetch: refetchInit }) => (
             <>
               <FolderNavRow
@@ -2119,6 +2222,50 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                 radioGroup={groupByRadioGroup(group)}
                 items={folderMenuItems({ group, isPinned, inWorkspace, workspaceId, headerAction, initStatus, spawn, spawnWorktree })}
               />
+              {/* Settings live preview keeps the upstream folder-card sections inline
+                  (git / banner / openspec / plugin pills) instead of the local
+                  Project tools dialog, so the preview reflects every folder row.
+                  Never rendered in the live sidebar (only previewInitStatus is set). */}
+              {previewInitStatus !== undefined && (
+                <div data-testid={`folder-preview-sections-${group.cwd}`}>
+                  <div className="mt-1 min-w-0 flex items-center gap-2">
+                    <div data-card-part="folder-git" className="min-w-0 flex-1">
+                      {showFolderGit && (
+                        <GroupGitInfo
+                          sessions={group.sessions}
+                          cwd={group.cwd}
+                          folderBranch={folderGitMap?.has(group.cwd) ? folderGitMap.get(group.cwd) : undefined}
+                          onBranchClick={() => setBranchDialogCwd(group.cwd)}
+                        />
+                      )}
+                    </div>
+                  </div>
+                  {!isStub && (
+                    <FolderActionBanner
+                      cwd={group.cwd}
+                      status={initStatus}
+                      isProjectRoot={isProjectRoot}
+                      onInitializeProject={onSpawnSession ? (c) => onSpawnSession(c, undefined, { initialPrompt: PROJECT_INIT_PROMPT }) : undefined}
+                      onStatusChange={refetchInit}
+                      compact={!showFolderBanner}
+                    />
+                  )}
+                  <div className="grid grid-cols-1 gap-y-3 mt-3 not-has-[>:not(:empty)]:hidden">
+                    <SidebarFolderSectionSlot folder={{ cwd: group.cwd }} isPluginVisible={pillVisible} cardPart={pillCardPart} />
+                    {showFolderOpenspec && openspec && (
+                      <div data-card-part="folder-openspec" className="empty:hidden">
+                        <FolderOpenSpecSection
+                          data={openspec}
+                          cwd={group.cwd}
+                          onOpenBoard={onOpenBoard}
+                          offerInitialization={openspecOfferInitialization}
+                          onToast={(message, variant) => showToast(message, variant === "error" ? "error" : "info")}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
               <SidebarDetailsDialog
                 open={projectToolsCwd === group.cwd}
                 onClose={() => setProjectToolsCwd(null)}
@@ -2204,6 +2351,35 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
               onToggle={toggleEndedExpanded}
               onRequestPage={requestEndedPage}
             />
+            {(() => {
+              const matches = archivedMatchesByGroup?.get(group.cwd);
+              if (!matches || matches.length === 0) return null;
+              return (
+                <div className="mt-1 flex flex-col gap-1" data-testid={`archive-matches-${group.cwd}`}>
+                  <div className="text-[11px] uppercase tracking-wide text-[var(--text-tertiary)] px-2 py-0.5 select-none">
+                    {t("sessionList.archiveMatches", { count: matches.length }, `Archive matches (${matches.length})`)}
+                  </div>
+                  {matches.map((item) => (
+                    <ArchivedSessionRow
+                      key={`am-${item.id}`}
+                      item={item}
+                      sidebar
+                      selected={selectedId === item.id}
+                      connectionGeneration={connectionGeneration}
+                      onJoined={updateArchivedMembership}
+                      onRestore={(id) => {
+                        handleUnarchive(id);
+                        if (archiveSearchKey) retryArchived(archiveSearchKey);
+                      }}
+                      onDeleted={() => {
+                        if (archiveSearchKey) retryArchived(archiveSearchKey);
+                      }}
+                      onOpen={openArchivedSession}
+                    />
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         )}
         {!isCollapsed && !isStub && (
@@ -2422,10 +2598,11 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
               `Load M more` (M = min(page size, remaining)); inline retry on
               error. Hidden when the folder count is 0/absent (#F5). */}
           {(() => {
-            const archiveCount = archivedCountMap?.get(group.cwd) ?? 0;
+            const aKey = archiveKey(group.cwd);
+            const archiveCount = archivedCountMap?.get(aKey) ?? 0;
             if (archiveCount <= 0) return null;
-            const expanded = archiveExpanded.has(group.cwd);
-            const page = getArchivedPage(group.cwd);
+            const expanded = archiveExpanded.has(aKey);
+            const page = getArchivedPage(aKey);
             const shown = page.items.length;
             const remaining = Math.max(archiveCount - shown, 0);
             const moreCount = Math.min(ARCHIVE_PAGE_SIZE, remaining);
@@ -2435,7 +2612,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    toggleArchiveExpanded(group.cwd);
+                    toggleArchiveExpanded(aKey);
                   }}
                   className="session-nav-fold focus-ring"
                   data-testid={`folder-archive-toggle-${group.cwd}`}
@@ -2463,7 +2640,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                       <div className="flex items-center gap-2 px-2 py-1">
                         <span className="text-[10px] text-red-400 truncate">{page.error}</span>
                         <button
-                          onClick={(e) => { e.stopPropagation(); retryArchived(group.cwd); }}
+                          onClick={(e) => { e.stopPropagation(); retryArchived(aKey); }}
                           className="text-[10px] text-blue-400 hover:text-blue-300 underline flex-shrink-0"
                           data-testid={`folder-archive-retry-${group.cwd}`}
                         >
@@ -2481,15 +2658,15 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                         onJoined={updateArchivedMembership}
                         onRestore={(id) => {
                           handleUnarchive(id);
-                          retryArchived(group.cwd);
+                          retryArchived(aKey);
                         }}
-                        onDeleted={() => retryArchived(group.cwd)}
+                        onDeleted={() => retryArchived(aKey)}
                         onOpen={openArchivedSession}
                       />
                     ))}
                     {showMore && !page.loading && !page.error && (
                       <button
-                        onClick={(e) => { e.stopPropagation(); loadArchivedMore(group.cwd); }}
+                        onClick={(e) => { e.stopPropagation(); loadArchivedMore(aKey); }}
                         className="w-full text-[10px] text-blue-400 hover:text-blue-300 py-0.5 px-2 select-none text-left"
                         data-testid={`folder-archive-more-${group.cwd}`}
                       >
@@ -2516,6 +2693,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
           {...yoloAppBar}
           className={`relative flex items-center justify-between px-3 py-1 ${yoloAppBar.className ?? ""}`}
           data-testid="header-app-bar"
+          data-tour="A-header-bar"
         >
           {/* Focus-revealed link to Access while YOLO is live; out of flow. See change: fix-yolo-indicator-overflow. */}
           <YoloBarLink />
@@ -2533,7 +2711,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
               aria-label={t("sessionList.settings", undefined, "Settings")}
               data-testid="settings-btn"
             >
-              <Icon path={mdiCog} size={0.6} />
+              <Icon path={mdiCog} size={HEADER_ICON_SIZE} />
             </button>
           </div>
         </div>
@@ -2544,6 +2722,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
         </div>
         <div className="session-nav-filters px-3 pb-1.5" data-testid="header-filter-bar">
           <input
+            ref={searchInputRef}
             type="search"
             value={workspaceFilter}
             onChange={(e) => setWorkspaceFilter(e.target.value)}
@@ -2683,8 +2862,23 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
         <WidgetBarProbe key={x.id} sessionId={x.id} onResult={onWidgetBarResult} />
       ))}
       <div aria-live="polite" className="sr-only" data-testid="lane-live-region">{laneAnnouncement}</div>
-      {filteredSessions.length === 0 && pinnedGroups.length === 0 && (workspaces?.length ?? 0) === 0 && !stubGroupCwds ? (
-        <div className="p-4 text-sm text-[var(--text-tertiary)]">{t("sessionList.noActiveSessions", undefined, "No active sessions")}</div>
+      {visibleUnpinned.length === 0 && pinnedGroups.length === 0 && (workspaces?.length ?? 0) === 0 ? (
+        // Keep the dashboard add actions reachable when every folder is
+        // hidden, and name a filter-emptied list as such rather than as
+        // "No active sessions". See change: fix-sidebar-folder-visibility.
+        <div className="flex flex-col gap-2 p-2 pr-4">
+          {onOpenPinDialog && (
+            <DashboardSpawnButtons
+              onAddFolder={() => onOpenPinDialog?.()}
+              onNewWorkspace={onCreateWorkspace ? () => setNewWsOpen({ pendingFolder: null }) : undefined}
+            />
+          )}
+          <div className="p-2 text-sm text-[var(--text-tertiary)]">
+            {workspaceFilter.length > 0 || sessionSearch.length > 0 || anyTagFilterActive
+              ? t("sessionList.noMatchingFolders", undefined, "No matching folders")
+              : t("sessionList.noActiveSessions", undefined, "No active sessions")}
+          </div>
+        </div>
       ) : (
         // `measuring.droppable.strategy = Always`: spring-load mounts folder
         // droppables MID-DRAG, and the default `Optimized` strategy does not
@@ -2763,37 +2957,17 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
               ))}
             </SortableContext>
           )}
-          {/* Eject affordance for the EMPTY pinned tier — mounted OUTSIDE the
-              gate above, which renders nothing exactly when it is needed.
-              Sole eject target in this case, so it never coexists with the
-              pinned groups. See design D4. */}
-          {visibleTopPinned.length === 0 && activeDragType === "workspace-folder" && (
-            <li><PinnedTierDropZone /></li>
-          )}
+          {/* Eject affordance for every workspace-folder drag, whether or not
+              pinned groups are visible (dropping on a pinned group ejects
+              too — same outcome, so the targets never conflict). Gate reads
+              dnd-kit's own `active`, not the mirrored `activeDragType`.
+              See change: fix-sidebar-folder-visibility (D2, D4). */}
+          <WorkspaceFolderEjectZone />
           {/* Gap between pinned and unpinned is handled by flex gap */}
-          {/* Unpinned directory groups: rendered when the user is
-              actively filtering folders, OR when the folder contains
-              at least one alive session (active / idle / streaming).
-              Folders with only ended sessions stay hidden by default to
-              keep the sidebar focused on workspaces the user is
-              currently working in.
-              See change: pin-and-search-sessions. */}
-          {visibleTopUnpinned
-            .filter((g) => {
-              // Tag/phase active: folder visible iff ≥1 session passes ALL active
-              // narrowing axes (path + search + tag/phase), ENDED included — so an
-              // ended-only tag match still reveals the folder, and zero-match
-              // folders are hidden (no empty shell). See change: add-session-tags.
-              if (anyTagFilterActive) return folderMatchesFilters(g);
-              return workspaceFilter.length > 0
-                ? folderMatchesFilters(g)
-                : g.sessions.some((s) => s.status !== "ended") ||
-                  (endedTotalsMap?.get(g.cwd) ?? 0) > 0 ||
-                  // Archive-search matches keep an otherwise-ended folder
-                  // visible so their `Archive matches` section is reachable.
-                  (archivedMatchesByGroup?.get(g.cwd)?.length ?? 0) > 0;
-            })
-            .map((group) => renderGroupWithWorkspaceMenu(group, false))}
+          {/* Unpinned directory groups: see `visibleUnpinned` for the
+              visibility rule. See changes: pin-and-search-sessions,
+              fix-sidebar-folder-visibility. */}
+          {visibleUnpinned.map((group) => renderGroupWithWorkspaceMenu(group, false))}
         </ul>
         </DndContext>
       )}
@@ -2839,6 +3013,14 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
           allSessions={sessions}
           onShutdownSession={(id) => onShutdown?.(id)}
           onClose={() => setManageWorktreesCwd(null)}
+        />
+      )}
+      {removeFromSidebar && (
+        <RemoveFromSidebarConfirm
+          cwd={removeFromSidebar.cwd}
+          sessions={liveSessionsInFolder(removeFromSidebar.cwd)}
+          onConfirm={confirmRemoveFromSidebar}
+          onClose={closeRemoveFromSidebar}
         />
       )}
       {cleanupCwd && (() => {
@@ -2954,10 +3136,9 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
           </div>
         </div>
           <div className="flex flex-wrap items-center gap-3 pt-2">
-            <ThemePicker />
-            <ThemeToggle />
+            <ThemePicker compact />
+            <ThemeToggle compact />
             <InstallButton canInstall={installPrompt.canInstall} isInstalled={installPrompt.isInstalled} prompt={installPrompt.prompt} />
-            <TunnelButton showToast={showToast} />
             <FocusToggle />
             <a
               href={DISCORD_INVITE_URL}
@@ -2993,15 +3174,17 @@ function FolderInitScope({
   cwd,
   sessions,
   isProjectRoot,
+  fixedStatus,
   children,
 }: {
   cwd: string;
   sessions: ReadonlyArray<{ id: string; status: string }>;
   isProjectRoot: boolean;
+  fixedStatus?: WorktreeInitStatus;
   children: (s: { status: WorktreeInitStatus | null; refetch: () => void }) => React.ReactNode;
 }) {
   const { status, refetch } = useInitStatus(cwd, { sessions, isProjectRoot });
-  return <>{children({ status, refetch })}</>;
+  return <>{children({ status: fixedStatus ?? status, refetch })}</>;
 }
 
 /**
@@ -3038,7 +3221,7 @@ function EndedExpanderRow({
   const { t } = useI18n();
   const showMore = expanded && labelCount > heldEnded && !exhausted;
   return (
-    <div>
+    <div data-card-part="folder-ended">
       <button
         onClick={(e) => {
           e.stopPropagation();
@@ -3145,6 +3328,7 @@ function FolderNavRow({ cwd, name, collapsed, runningCount, onToggle, onSpawn, s
           <button
             type="button"
             className="session-nav-folder-add focus-ring"
+            data-card-part="folder-create"
             onClick={onSpawn}
             disabled={spawning}
             aria-label={i18nT("sessionMenu.newSession", undefined, "New session")}
@@ -3167,4 +3351,19 @@ function FolderNavRow({ cwd, name, collapsed, runningCount, onToggle, onSpawn, s
       />
     </>
   );
+}
+
+/**
+ * Eject affordance for a `workspace-folder` drag: an off-screen target row at
+ * the end of the pinned tier. Dropping here removes the folder from its
+ * workspace (`resolveFolderMove` maps workspace-folder → pinned-group drop to
+ * an eject). Rendered only while such a drag is active, so the idle
+ * sidebar gains no node or flex gap. Reads dnd-kit's `active` (reset when the
+ * provider remounts) rather than mirrored drag state.
+ * See change: fix-sidebar-folder-visibility (D2, D4).
+ */
+function WorkspaceFolderEjectZone() {
+  const { active } = useDndContext();
+  if (active?.data.current?.type !== "workspace-folder") return null;
+  return <li><PinnedTierDropZone /></li>;
 }

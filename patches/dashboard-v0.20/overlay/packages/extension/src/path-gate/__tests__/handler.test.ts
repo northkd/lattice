@@ -3,102 +3,10 @@ import os from "node:os";
 import nodePath from "node:path";
 import { parseAgentPathGate, resolveAgentPathGate } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import { describe, expect, it, vi } from "vitest";
-import { createPathGateHandler, type GatePrompter, type PathGateDeps } from "../handler.js";
-import { defaultResolveEnv, type ResolveEnv } from "../resolve.js";
-import { Suppression } from "../suppression.js";
+import type { GatePrompter } from "../handler.js";
+import { defaultResolveEnv } from "../resolve.js";
 import { createYoloLink } from "../yolo-link.js";
-
-const env: ResolveEnv = {
-  path: nodePath.posix,
-  platform: "linux",
-  homeDir: "/h",
-  realpathSync: (p) => {
-    if (["/", "/w", "/w/repo", "/w/other", "/w/other/docs", "/h", "/h/.ssh", "/etc"].includes(p)) return p;
-    throw new Error("ENOENT");
-  },
-  exists: () => false,
-  isDirectory: () => false,
-};
-
-type Answer = string | undefined | "hang";
-
-function harness(opts: {
-  answers?: Answer[];
-  confirms?: Array<boolean | "hang">;
-  cfg?: { enabled: boolean; timeoutSeconds: number };
-  storeMatch?: boolean;
-  grant?: PathGateDeps["requestGrant"];
-  hasUI?: boolean;
-  cwd?: () => string;
-  env?: ResolveEnv;
-  roots?: string[];
-} = {}) {
-  let t = 0;
-  const timers: Array<{ at: number; fn: () => void; done: boolean }> = [];
-  const advance = (ms: number) => {
-    t += ms;
-    for (const x of timers) if (!x.done && x.at <= t) { x.done = true; x.fn(); }
-  };
-  const answers = [...(opts.answers ?? [])];
-  const confirms = [...(opts.confirms ?? [])];
-  const cancelled: string[] = [];
-  const pendingResolvers = new Map<string, (v: undefined | boolean) => void>();
-  const selects: Array<{ id: string; title?: string; options: string[]; metadata: Record<string, unknown> }> = [];
-  const confirmCalls: Array<{ id: string; metadata: Record<string, unknown> }> = [];
-  const prompter: GatePrompter = {
-    select: (a) => {
-      selects.push(a);
-      const next = answers.shift();
-      if (next === "hang") return new Promise((res) => pendingResolvers.set(a.id, res as never));
-      return Promise.resolve(next);
-    },
-    confirm: (a) => {
-      confirmCalls.push(a);
-      const next = confirms.shift();
-      if (next === "hang") return new Promise((res) => pendingResolvers.set(a.id, res as never));
-      return Promise.resolve(next === true);
-    },
-    cancel: (id) => {
-      cancelled.push(id);
-      pendingResolvers.get(id)?.(undefined);
-    },
-  };
-  const logs: string[] = [];
-  const notifications: string[] = [];
-  const grantCalls: unknown[] = [];
-  const counters = { inRoot: 0, asked: 0, blocked: 0 };
-  let n = 0;
-  const deps: PathGateDeps = {
-    getConfig: () => opts.cfg ?? { enabled: true, timeoutSeconds: 120 },
-    getRoots: async (grants) => ({ workspace: opts.roots ?? ["/w/repo"], readOnly: [], readWrite: [], grants }),
-    getGrants: () => [],
-    getSensitiveDirs: () => ["/h/.ssh", "/h/.pi"],
-    isUngrantable: (s) => s === "/h" || s.startsWith("/h/.ssh"),
-    prompter,
-    grantStoreMatch: () => opts.storeMatch ?? true,
-    requestGrant: opts.grant ?? (async (r) => { grantCalls.push(r); return { ok: true }; }),
-    notify: (m) => notifications.push(m),
-    log: (l) => logs.push(l),
-    counters,
-    sessionId: () => "S1",
-    env: opts.env ?? env,
-    now: () => t,
-    setTimer: (fn, ms) => { const x = { at: t + ms, fn, done: false }; timers.push(x); return x; },
-    clearTimer: (h) => { (h as { done: boolean }).done = true; },
-    newId: () => `p${++n}`,
-    suppression: new Suppression(() => t),
-  };
-  const handler = createPathGateHandler(deps);
-  const ctx = {
-    hasUI: opts.hasUI ?? true,
-    get cwd() { return opts.cwd ? opts.cwd() : "/w/repo"; },
-  };
-  const call = (toolName: string, path: string, extra: Record<string, unknown> = {}) =>
-    handler({ toolName, toolCallId: "tc1", input: { path, ...extra } }, ctx as never);
-  return { call, advance, selects, confirmCalls, cancelled, logs, notifications, grantCalls, counters, deps, tick: () => t };
-}
-
-const tick = () => new Promise((r) => setTimeout(r, 0));
+import { denied, dyn, harness, tick } from "./helpers/handler-harness.js";
 
 describe("path-gate handler — symlink loop (X10, change: add-path-containment-guard-extension)", () => {
   it("X10 a symlink loop blocks as error with exactly one error log line", async () => {
@@ -338,32 +246,20 @@ describe("path-gate handler", () => {
     expect(parseAgentPathGate({ enabled: "yes", timeoutSeconds: -5 })).toEqual({ enabled: true, timeoutSeconds: 120 });
   });
 
-  it("P2 disabled gate: p95 < 0.05 ms and no fs access", async () => {
+  // P2 — the timed p95 copy lives in handler.budget.test.ts.
+  it("P2 disabled gate: no fs access", async () => {
     const h = harness({ cfg: { enabled: false, timeoutSeconds: 120 } });
     const getRoots = vi.spyOn(h.deps, "getRoots");
-    const samples: number[] = [];
-    for (let i = 0; i < 10_000; i++) {
-      const s = performance.now();
-      await h.call("read", "/w/other/a.txt");
-      samples.push(performance.now() - s);
-    }
-    samples.sort((a, b) => a - b);
-    expect(samples[Math.floor(samples.length * 0.95)]).toBeLessThan(0.05);
+    await h.call("read", "/w/other/a.txt");
     expect(getRoots).not.toHaveBeenCalled();
   });
 
-  it("P1 in-root p95 < 1 ms and P3 never touches the server", async () => {
+  // P1/P3 — the timed p95 copy lives in handler.budget.test.ts.
+  it("P1 in-root read is allowed and P3 never touches the server", async () => {
     const h = harness();
     const grant = vi.fn(() => new Promise<never>(() => {}));
     (h.deps as { requestGrant: unknown }).requestGrant = grant;
-    const samples: number[] = [];
-    for (let i = 0; i < 10_000; i++) {
-      const s = performance.now();
-      expect(await h.call("read", "src/a.ts")).toBeUndefined();
-      samples.push(performance.now() - s);
-    }
-    samples.sort((a, b) => a - b);
-    expect(samples[Math.floor(samples.length * 0.95)]).toBeLessThan(1);
+    expect(await h.call("read", "src/a.ts")).toBeUndefined();
     expect(grant).not.toHaveBeenCalled();
   });
 });
@@ -399,7 +295,10 @@ describe("path-gate × YOLO (change: yolo-covers-agent-path-gate)", () => {
     const h = yolo({ answers: ["Deny", "Deny"] }, "decline");
     await h.call("read", "/w/other/a.txt"); // denied → suppressed
     await h.call("read", "/w/other/b.txt");
-    expect(h.asks).toHaveLength(1);
+    // YOLO is now asked BEFORE the recent-denial short-circuit (#1115): the retry asks once
+    // more, the decline leaves the suppression in force (no second prompt).
+    expect(h.asks).toHaveLength(2);
+    expect(h.selects).toHaveLength(1);
   });
 
   it("#E31 auto-allow proceeds without a prompt, logs and counts", async () => {
@@ -584,21 +483,267 @@ describe("path-gate × YOLO (change: yolo-covers-agent-path-gate)", () => {
     }
   });
 
-  it("#P1 in-root reads add no send and stay fast", async () => {
+  // #P1 — the timed p95 copy lives in handler.budget.test.ts.
+  it("#P1 in-root reads add no send", async () => {
     const sent: unknown[] = [];
     const h = harness();
     const link = createYoloLink({ send: (m) => (sent.push(m), true), sessionId: () => "S1" });
     link.handleIdentity({ features: ["path-yolo"] });
     h.deps.yoloSupported = () => link.supported();
     h.deps.yoloDecide = (r) => link.ask(r);
-    const times: number[] = [];
-    for (let i = 0; i < 2000; i++) {
-      const t0 = performance.now();
-      await h.call("read", "src/a.ts");
-      times.push(performance.now() - t0);
-    }
-    times.sort((a, b) => a - b);
-    expect(times[Math.floor(times.length * 0.95)]).toBeLessThan(1);
+    await h.call("read", "src/a.ts");
     expect(sent).toHaveLength(0);
+  });
+});
+
+describe("path-gate × YOLO precedes recent-denial (#1115, change: harden-path-and-process-guards)", () => {
+  const ALWAYS = "Always allow /w/other/docs…";
+  const timedOut = async (h: ReturnType<typeof dyn>, path = "/w/other/a.txt") => {
+    const p = h.call("read", path);
+    await tick();
+    h.advance(120_000);
+    return p;
+  };
+  const sup = (h: ReturnType<typeof dyn>) => (h.deps.suppression as unknown as { denied: Map<string, number> }).denied;
+
+  it("#S12 a timeout is overridden by a live YOLO session within the window", async () => {
+    const h = dyn({ answers: ["hang"] });
+    expect((await timedOut(h))!.reason).toContain("timeout");
+    h.advance(30_000);
+    h.state.verdict = "auto-allow";
+    expect(await h.call("write", "/w/other/b.txt")).toBeUndefined();
+    expect(h.logs.some((l) => l.startsWith("[path-gate] yolo-allowed"))).toBe(true);
+    expect(h.selects).toHaveLength(1);
+    expect(h.asks).toHaveLength(2);
+  });
+
+  it("#S13 an explicit Deny the server remembered stays refused", async () => {
+    const h = dyn({ answers: ["Deny"] });
+    await denied(h);
+    expect(h.reports).toHaveLength(1);
+    h.advance(30_000);
+    h.state.verdict = "refused";
+    const r = await h.call("write", "/w/other/b.txt");
+    expect(r!.reason).toContain("yolo-refused");
+    expect(r!.reason).not.toContain("recently-denied");
+    expect(r!.reason).toContain("Settings ▸ Access");
+    expect(h.selects).toHaveLength(1);
+  });
+
+  it.each([
+    ["Deny", ["Deny"]],
+    ["timeout", ["hang"]],
+  ])("#S14 a sensitive target keeps suppression and never asks YOLO (%s)", async (kind, answers) => {
+    const h = dyn({ answers });
+    h.state.verdict = "auto-allow";
+    if (kind === "timeout") await timedOut(h, "/h/.ssh/x");
+    else await denied(h, "/h/.ssh/x");
+    h.advance(30_000);
+    const r = await h.call("read", "/h/.ssh/y");
+    expect(r!.reason).toContain("recently-denied");
+    expect(h.asks).toHaveLength(0);
+  });
+
+  it.each([
+    ["Deny", ["Deny"]],
+    ["timeout", ["hang"]],
+  ])("#S15 an ungrantable subject keeps suppression and never asks YOLO (%s)", async (kind, answers) => {
+    const h = dyn({ answers });
+    h.state.verdict = "auto-allow";
+    if (kind === "timeout") await timedOut(h, "/h/notes.txt");
+    else await denied(h, "/h/notes.txt");
+    h.advance(30_000);
+    const r = await h.call("read", "/h/other.txt");
+    expect(r!.reason).toContain("recently-denied");
+    expect(h.asks).toHaveLength(0);
+  });
+
+  it.each([["decline"], ["throw"]] as const)("#S16/#X8 a YOLO %s leaves suppression in force without a prompt", async (verdict) => {
+    const h = dyn({ answers: ["Deny"] });
+    await denied(h);
+    h.advance(30_000);
+    h.state.verdict = verdict;
+    const r = await h.call("read", "/w/other/b.txt");
+    expect(r!.reason).toContain("recently-denied");
+    expect(r!.reason).not.toContain("path-gate: error");
+    expect(h.selects).toHaveLength(1);
+    expect(h.asks).toHaveLength(2);
+  });
+
+  it("#X8 a throwing YOLO with no suppression falls through to the ordinary prompt", async () => {
+    const h = dyn({ answers: ["Allow once"] });
+    h.state.verdict = "throw";
+    expect(await denied(h)).toBeUndefined();
+    expect(h.selects).toHaveLength(1);
+  });
+
+  it("#S17 a headless YOLO query runs before no-ui: auto-allow proceeds; a declining YOLO blocks as no-ui", async () => {
+    const h = dyn({ hasUI: false });
+    h.state.verdict = "auto-allow";
+    expect(await denied(h)).toBeUndefined();
+    expect(h.asks).toHaveLength(1);
+
+    const declined = dyn({ hasUI: false });
+    declined.state.verdict = "decline";
+    const r = await denied(declined);
+    expect(r!.reason).toContain("no-ui");
+    expect(declined.asks).toHaveLength(1);
+    expect(declined.selects).toHaveLength(0);
+  });
+
+  it.each([["unsupported"], ["store mismatch"], ["no decide fn"]])("#S18 no YOLO link (%s) keeps recently-denied, no ask", async (kind) => {
+    const h = dyn({ answers: ["Deny"], storeMatch: kind !== "store mismatch" });
+    if (kind === "unsupported") h.state.supported = false;
+    if (kind === "no decide fn") h.deps.yoloDecide = undefined;
+    await denied(h);
+    h.advance(30_000);
+    const r = await h.call("read", "/w/other/b.txt");
+    expect(r!.reason).toContain("recently-denied");
+    expect(h.asks).toHaveLength(0);
+    expect(h.selects).toHaveLength(1);
+  });
+
+  it("#S19 window boundary: no YOLO → 120 s semantics unchanged; live YOLO overrides at every point", async () => {
+    const none = dyn({ answers: ["Deny", "Allow once"] });
+    none.state.supported = false;
+    await denied(none);
+    none.advance(119_999);
+    expect((await none.call("read", "/w/other/b.txt"))!.reason).toContain("recently-denied");
+    none.advance(2);
+    expect(await none.call("read", "/w/other/b.txt")).toBeUndefined();
+    expect(none.selects).toHaveLength(2);
+
+    const live = dyn({ answers: ["Deny"] });
+    await denied(live); // decline → Deny → suppressed
+    const keys = [...sup(live).entries()];
+    live.state.verdict = "auto-allow";
+    for (const ms of [119_999, 1, 1]) {
+      live.advance(ms);
+      expect(await live.call("read", "/w/other/b.txt")).toBeUndefined();
+    }
+    expect([...sup(live).entries()].length).toBe(keys.length); // map not mutated by YOLO allows
+    expect(live.selects).toHaveLength(1);
+  });
+
+  it("#S20 a declined always-allow confirmation leaves no refusal; a live YOLO session then allows", async () => {
+    const h = dyn({ answers: [ALWAYS], confirms: [false] });
+    const r = await h.call("read", "/w/other/docs/a.md");
+    expect(r!.reason).toContain("denied");
+    expect(h.reports).toHaveLength(0);
+    h.advance(30_000);
+    h.state.verdict = "auto-allow";
+    expect(await h.call("read", "/w/other/docs/b.md")).toBeUndefined();
+    expect(h.logs.some((l) => l.startsWith("[path-gate] yolo-allowed"))).toBe(true);
+  });
+
+  it("#S21 a Deny while the link is down is not reported; recently-denied until the link returns", async () => {
+    const h = dyn({ answers: ["Deny"] });
+    h.state.supported = false;
+    await denied(h);
+    expect(h.reports).toHaveLength(0);
+    h.advance(10_000);
+    expect((await h.call("read", "/w/other/b.txt"))!.reason).toContain("recently-denied");
+    expect(h.asks).toHaveLength(0);
+    h.state.supported = true;
+    h.state.verdict = "auto-allow";
+    h.advance(10_000);
+    expect(await h.call("read", "/w/other/b.txt")).toBeUndefined();
+  });
+
+  it("#S22 an unrecognised answer is not reported; an explicit Deny is, exactly once", async () => {
+    const unknown = dyn({ answers: ["bogus"] });
+    expect((await denied(unknown))!.reason).toContain("denied");
+    expect(unknown.reports).toHaveLength(0);
+    unknown.advance(30_000);
+    unknown.state.verdict = "auto-allow";
+    expect(await unknown.call("read", "/w/other/b.txt")).toBeUndefined();
+
+    const explicit = dyn({ answers: ["Deny"] });
+    await denied(explicit);
+    expect(explicit.reports).toEqual([{ promptId: explicit.selects[0].id, path: "/w/other/a.txt", subject: "/w/other" }]);
+  });
+
+  it("#S24 non-YOLO session: a queued sibling is refused by the in-mutex re-check, no second prompt", async () => {
+    const h = harness({ answers: ["hang"] });
+    const first = h.call("read", "/w/other/a.txt");
+    await tick();
+    const second = h.call("read", "/w/other/b.txt");
+    await tick();
+    h.advance(120_000);
+    expect((await first)!.reason).toContain("timeout");
+    expect((await second)!.reason).toContain("recently-denied");
+    expect(h.selects).toHaveLength(1);
+  });
+
+  it("#X9 a throwing reportRefusal still blocks the Deny; a later live YOLO allows", async () => {
+    const h = dyn({ answers: ["Deny"] });
+    h.deps.reportRefusal = () => {
+      throw new Error("lost");
+    };
+    expect((await denied(h))!.reason).toContain("denied");
+    h.advance(30_000);
+    h.state.verdict = "auto-allow";
+    expect(await h.call("read", "/w/other/b.txt")).toBeUndefined();
+  });
+
+  it("#X11 an internal error before the reordered YOLO block fails closed", async () => {
+    const h = dyn();
+    h.state.verdict = "auto-allow";
+    h.deps.getRoots = async () => {
+      throw new Error("roots exploded");
+    };
+    const r = await denied(h);
+    expect(r!.reason).toContain("error");
+    expect(h.asks).toHaveLength(0);
+  });
+
+  it("#X12 a stale YOLO session (decline) never yields an allow; the window then lapses to a prompt", async () => {
+    const h = dyn({ answers: ["Deny", "Allow once"] });
+    await denied(h);
+    h.advance(30_000);
+    h.state.verdict = "decline"; // server-side YOLO session already ended
+    expect((await h.call("read", "/w/other/b.txt"))!.reason).toContain("recently-denied");
+    h.advance(120_000);
+    expect(await h.call("read", "/w/other/b.txt")).toBeUndefined();
+    expect(h.selects).toHaveLength(2);
+  });
+
+  // #P1/#P3 — the timed p95 copy lives in handler.budget.test.ts.
+  it("#P1/#P3 suppressed retries: YOLO supported and not; non-YOLO makes no server round-trip", async () => {
+    const retry = async (h: ReturnType<typeof dyn>) => {
+      await h.call("read", "/w/other/b.txt");
+    };
+    const yoloH = dyn({ answers: ["Deny"] });
+    await denied(yoloH);
+    await retry(yoloH);
+    const plain = dyn({ answers: ["Deny"] });
+    plain.state.supported = false;
+    await denied(plain);
+    await retry(plain);
+    expect(plain.asks).toHaveLength(0);
+  });
+
+  it("#P2 a silent server costs exactly the 1500 ms budget, then recently-denied (never a prompt)", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      const link = createYoloLink({ send: () => true, sessionId: () => "S1", newId: () => "r1" });
+      link.handleIdentity({ features: ["path-yolo"] });
+      h.deps.yoloSupported = () => link.supported();
+      h.deps.yoloDecide = (r) => link.ask(r);
+      (h.deps.suppression as unknown as { deny(k: string): void }).deny("S1\u0000/w/other");
+      let settled: { reason: string } | undefined;
+      const p = h.call("read", "/w/other/a.txt").then((r) => {
+        settled = r as never;
+      });
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await p;
+      expect(settled!.reason).toContain("recently-denied");
+      expect(h.selects).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

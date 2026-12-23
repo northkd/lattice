@@ -101,31 +101,34 @@ export function handleServerMessage(m: ServerToExtensionMessage, ctx: ServerRequ
     case "list_sessions":
     case "stop_after_turn":
     case "git_info_refresh":
-    case "flow_control":
     case "heartbeat_ack":
     case "path_grant_result":
+    case "preview_path_result":
+    case "canvas_server_declare_result":
     case "path_yolo_result":
     case "dashboard_identity":
-    case "request_flows_refresh":
     case "credentials_updated":
     case "mcp_token_minted":
     case "plugin_reply":
-    case "flow_management":
-    case "architect_prompt_response":
-    case "role_set":
-    case "role_preset_load":
-    case "role_preset_save":
-    case "role_preset_delete":
-    case "role_remove":
-    case "request_roles":
     case "ui_management":
     case "kill_process":
     case "server_restarting":
     case "attach_proposal_changed":
     case "plugin_emit_event":
+    case "plugin_ownership":
     case "preferences_update":
-    case "subagent_resync_request":
     case "vault_snapshot":
+    // ACP sessions run no bash/askpass wrapper. See change: add-sudo-credential-prompt.
+    case "sudo_credential_response":
+    case "sudo_credential_cancel":
+    case "sudo_credential_forget":
+    // ACP sessions have no bridge steer buffer: steer cancel is out of scope
+    // (non-goal), so both mutations are dropped. See change: bridge-owned-cancellable-steer.
+    case "remove_steering_entry":
+    case "clear_steering_entries":
+    // ACP sessions never report the side-thread capability; the server gate
+    // refuses before this. See change: add-btw-side-thread.
+    case "btw_command":
     case "thinking_translation_settings_changed":
       return ctx.ignored(m.type);
 

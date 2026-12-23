@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Dialog } from "@blackbelt-technology/pi-dashboard-client-utils/Dialog";
-import { useSessionSubagents } from "@blackbelt-technology/dashboard-plugin-runtime";
+import { useSessionPluginState } from "@blackbelt-technology/dashboard-plugin-runtime";
 import { useLocation } from "wouter";
 import {
   mdiContentCopy,
@@ -168,11 +168,12 @@ export function ResearchAgentDetail({
     initialInstance ?? (sortedInstances.length === 1 ? instanceKey(sortedInstances[0]) : null)
   );
   const activeInstance = sortedInstances.find(inst => instanceKey(inst) === selectedInstance);
-  const subagents = useSessionSubagents(activeInstance?.run.parentSessionId ?? "");
+  const subagentState = useSessionPluginState("subagents", activeInstance?.run.parentSessionId ?? "");
+  const subagents = subagentState instanceof Map ? subagentState : undefined;
   const hasResolvedChildConversation = Boolean(
     activeInstance?.step.childRunId &&
     activeInstance?.run.parentSessionId &&
-    subagents.has(activeInstance.step.childRunId)
+    subagents?.has(activeInstance.step.childRunId)
   );
   const [selectedExecution, setSelectedExecution] = useState(initialExecution ?? (sortedExecutions.length === 1 ? sortedExecutions[0].id : null));
   const execution = sortedExecutions.find(row => row.id === selectedExecution);

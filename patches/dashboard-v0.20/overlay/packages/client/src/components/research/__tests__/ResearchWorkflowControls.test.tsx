@@ -11,7 +11,7 @@ const { liveState } = vi.hoisted(() => ({ liveState: {
 } }));
 vi.mock("../use-research-loop-live.js", () => ({ useResearchLoopLive: () => liveState }));
 vi.mock("../ResearchAccessControls.js", () => ({ ResearchAccessControls: () => null }));
-vi.mock("@blackbelt-technology/dashboard-plugin-runtime", () => ({ useSessionSubagents: () => new Map(), randomUuid: () => "test-request", usePluginSocket: () => null, useShellConnectionStatus: () => "connected" }));
+vi.mock("@blackbelt-technology/dashboard-plugin-runtime", () => ({ useSessionPluginState: () => new Map(), randomUuid: () => "test-request", usePluginSocket: () => null, useShellConnectionStatus: () => "connected" }));
 
 const sessions = [
   { id: "session-a", cwd: "/project", name: "研究主会话 A", status: "idle", model: "provider/model-a" },

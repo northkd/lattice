@@ -2,7 +2,7 @@
  * Pending-initial-prompt registry: FIFO per cwd, cap, TTL, normalization.
  * See change: project-init-skill-and-profiles.
  */
-import { describe, it, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   createPendingInitialPromptRegistry,
   PENDING_INITIAL_PROMPT_QUEUE_CAP,
@@ -49,6 +49,21 @@ describe("pending-initial-prompt-registry", () => {
     reg.enqueue("/a", "old");
     t = PENDING_INITIAL_PROMPT_TTL_MS + 1;
     expect(reg.consume("/a")).toBeNull();
+  });
+
+  // test-plan #X2 — see change: add-spawn-model-choice
+  it("X2: withdraw removes the newest matching entry only", () => {
+    const reg = createPendingInitialPromptRegistry({ normalize: (c: string) => c });
+    reg.enqueue("/p", "A");
+    reg.enqueue("/p", "B");
+    reg.enqueue("/p", "A");
+    expect(reg.withdraw("/p", "A")).toBe(true);
+    expect(reg.size("/p")).toBe(2);
+    expect(reg.withdraw("/p", "Z")).toBe(false);
+    expect(reg.size("/p")).toBe(2);
+    expect(reg.consume("/p")).toBe("A");
+    expect(reg.consume("/p")).toBe("B");
+    expect(reg.consume("/p")).toBeNull();
   });
 
   it("keeps spawn-token prompts through the 120s registration grace and expires after 180s", () => {

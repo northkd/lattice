@@ -336,7 +336,7 @@
   background: var(--tint-blue-bg);
 }
 
-@media (pointer: coarse) {
+@media (hover: none) and (pointer: coarse) {
   .session-nav-icon-button,
   .session-nav-density button,
   .session-nav-disclosure {

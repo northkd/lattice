@@ -560,7 +560,6 @@ export function ResearchPipelinePage({
           <div hidden={!shows("workflow")}>
             <ResearchExecutionPanels
               ref={stageLauncher}
-              mode="workflow"
               compactStages={surface !== "legacy"}
               visible={visible && shows("workflow")}
               cwd={cwd}

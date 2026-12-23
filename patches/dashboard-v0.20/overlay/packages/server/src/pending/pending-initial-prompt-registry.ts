@@ -80,6 +80,8 @@ export interface PendingInitialPromptRegistry {
   remove(cwd: string, spawnToken?: string): void;
   /** Pending legacy entries for a cwd (post-TTL sweep). */
   size(cwd: string): number;
+  /** Remove the NEWEST entry equal to `value` for `cwd`; true when one was removed. Used by a failed spawn to drop only its own intent. See change: add-spawn-model-choice. */
+  withdraw(cwd: string, value: string): boolean;
 
   /** Alias of `enqueue(cwd, prompt, spawnToken)`; explicit token-first name. */
   enqueueForSpawn(spawnToken: string, cwd: string, prompt: string): boolean;
@@ -244,6 +246,19 @@ export function createPendingInitialPromptRegistry(
       // The legacy cwd FIFO has no removal primitive; only token-scoped
       // intents have an exact identity to roll back.
       if (typeof spawnToken === "string") removeToken(spawnToken);
+    },
+
+    withdraw(cwd: string, value: string): boolean {
+      const key = normalize(cwd);
+      const queue = pruneStale(key);
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i]!.prompt === value) {
+          queue.splice(i, 1);
+          if (queue.length === 0) store.delete(key);
+          return true;
+        }
+      }
+      return false;
     },
 
     size(cwd: string): number {

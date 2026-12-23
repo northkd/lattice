@@ -78,8 +78,21 @@ export interface BrowserHandlerContext {
    * See change: fix-large-session-resume-replay (D5, D6).
    */
   replayState?: import("../session/hydration-state.js").ReplayState;
+  /**
+   * Side-thread relay: serves the cached `btw_state` to a (re)subscribing
+   * browser. Absent ⇒ nothing is replayed. See change: add-btw-side-thread (D8).
+   */
+  btwRelay?: import("../btw-relay.js").BtwRelay;
+  breakdownRelay?: import("../context-breakdown-relay.js").BreakdownRelay;
   directoryService?: DirectoryService;
   terminalManager?: TerminalManager;
+  /**
+   * Cwd admission seam for standalone terminals (`handleCreateTerminal`): the live
+   * known-folder set + `admitCwd` options/test seams. Absent ⇒ nothing is known, so every
+   * standalone create is refused (fail closed).
+   * See change: harden-git-terminal-plugin-boundaries (D14).
+   */
+  terminalAdmission?: import("../lib/route-admission.js").RouteAdmissionDeps;
   headlessPidRegistry: HeadlessPidRegistry;
   pendingResumeRegistry: PendingResumeRegistry;
   pendingDashboardSpawns?: Map<string, number>;

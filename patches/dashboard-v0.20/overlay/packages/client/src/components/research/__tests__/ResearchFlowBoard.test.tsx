@@ -440,11 +440,20 @@ describe("ResearchFlowBoard", () => {
     const activeSup: SupervisionSnapshot = {
       enabled: true,
       tenureId: "current",
+      mainSessionId: "main",
       supervisorSessionId: "sup-1",
       status: "monitoring",
+      activeGoalHermes: false,
+      lastEventAt: "2026-12-02T08:00:00Z",
+      lastCheckAt: "2026-12-02T08:05:00Z",
+      lastHibernatedAt: null,
+      nextExternalCheckAt: null,
+      externalWaitReason: null,
       stallRounds: 0,
       fused: false,
-      activeGoalHermes: false,
+      fusedReason: null,
+      diagnosis: null,
+      historyCount: 1,
     };
     const withSupComm: CollaborationSnapshot = {
       ...snapshot,

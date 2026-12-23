@@ -1,45 +1,44 @@
 import { inferPlatform, pathKey } from "@blackbelt-technology/pi-dashboard-shared/session-group-path.js";
 import type { OpenSpecArtifact } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import { mdiRefresh } from "@mdi/js";
-import { Icon } from "@mdi/react";
+import { mdiAccessPointNetwork, mdiDownload } from "@mdi/js";
 import type React from "react";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ComponentProps, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Redirect, Route, Switch, useLocation, useRoute, useSearch, useSearchParams } from "wouter";
 import { useHistoryState } from "wouter/use-browser-location";
 import { GrantPromptHost } from "./components/access-grant/GrantPromptHost.js";
-import { YoloComposerStrip } from "./components/access-grant/YoloIndicators.js";
 import { CanvasDriver } from "./components/canvas/CanvasDriver.js";
 import { ChatView, type ChatViewHandle } from "./components/chat/ChatView.js";
 import { CommandInput } from "./components/chat/CommandInput.js";
+import { ComposerDockHost } from "./components/chat/ComposerDockHost.js";
+import { useDockAccordion } from "./components/chat/composer-dock-model.js";
+import { useBtwSurface } from "./components/chat/useBtwSurface.js";
 import { SessionPlanStrip } from "./components/chat/SessionPlanStrip.js";
 import { ConnectionStatusBanner } from "./components/connectivity/ConnectionStatusBanner.js";
+import { LockoutScreen } from "./components/connectivity/LockoutScreen.js";
+import type { AccessItem } from "./components/connectivity/ServerSelector.js";
 import { ServerSelector } from "./components/connectivity/ServerSelector.js";
 import type { DirectorySettingsPage } from "./components/DirectorySettings/DirectorySettings.js";
+import { buildFolderSettingsActions } from "./components/DirectorySettings/folder-actions.js";
 import { LazyDirectorySettings as DirectorySettings } from "./components/DirectorySettings/LazyDirectorySettings.js";
 import { SessionDiffProvider } from "./components/diff/SessionDiffContext.js";
-import { FolderEditorView } from "./components/folder/FolderEditorView.js";
 import { FolderSplitProvider } from "./components/folder/FolderSplitProvider.js";
-import { ArchiveBrowserView } from "./components/openspec/ArchiveBrowserView.js";
-import { OpenSpecArtifactDialog } from "./components/openspec/OpenSpecArtifactDialog.js";
-import { LazyOpenSpecBoardView as OpenSpecBoardView } from "./components/openspec/LazyOpenSpecBoardView.js";
-import { SpecsBrowserView } from "./components/openspec/SpecsBrowserView.js";
 import { RouteBackedOverlay } from "./components/overlay/RouteBackedOverlay.js";
 import { InstallBanner } from "./components/packages/InstallBanner.js";
+import { PackageRunBannerHost } from "./components/packages/PackageRunBannerHost.js";
 import { PiUpdateBadge } from "./components/packages/PiUpdateBadge.js";
 import { PluginStalenessBanner } from "./components/packages/PluginStalenessBanner.js";
-import { ZrokInstallGuide } from "./components/packages/ZrokInstallGuide.js";
+import { RuntimePluginReloadNotice } from "./components/packages/RuntimePluginReloadNotice.js";
 // Flow components are no longer imported by the shell. They render
 // exclusively via plugin slot claims (content-header-sticky,
 // content-view, content-inline-footer, command-route). See change:
 // pluginize-flows-via-registry.
 import { MarkdownPreviewView } from "./components/preview/MarkdownPreviewView.js";
 import { PreviewOverlayView } from "./components/preview/PreviewOverlayView.js";
+import { NotificationStackHost } from "./components/primitives/NotificationStackHost.js";
 import { Toast, type ToastVariant, useToast } from "./components/primitives/Toast.js";
 import { AcpEndedCallout } from "./components/session/AcpEndedCallout.js";
-import { ComposerSessionActions } from "./components/session/ComposerSessionActions.js";
 import { FileAccessToastHost } from "./components/session/FileAccessToastHost.js";
 import { MissingRequiredBanner } from "./components/session/MissingRequiredBanner.js";
-import { QueuePanel } from "./components/session/QueuePanel.js";
 import { RecoveryOfferHost } from "./components/session/RecoveryOfferHost.js";
 import { SessionBanner } from "./components/session/SessionBanner.js";
 import { SessionHeader } from "./components/session/SessionHeader.js";
@@ -52,10 +51,10 @@ import { LazySettingsPanel as SettingsPanel } from "./components/settings/LazySe
 import { LandingPage } from "./components/shell/LandingPage.js";
 import { HamburgerButton, MobileOverlay } from "./components/shell/MobileOverlay.js";
 import { MobileShell } from "./components/shell/MobileShell.js";
+import { PluginToastHost } from "./components/shell/PluginToastHost.js";
 import { ResizableSidebar } from "./components/shell/ResizableSidebar.js";
 import { SessionContentGate } from "./components/shell/SessionContentGate.js";
-import { ShellContent, type ShellContentRenderers } from "./components/shell/ShellContent.js";
-import { StatusBar } from "./components/shell/StatusBar.js";
+import { type SessionRouteView, ShellContent, type ShellContentRenderers } from "./components/shell/ShellContent.js";
 import { ResearchOpenSync, type ResearchOpenRequest, SessionSplitView, SplitRouteSync } from "./components/split/SessionSplitView.js";
 import { SplitWorkspaceProvider } from "./components/split/SplitWorkspaceContext.js";
 import { allTagsInUse } from "./components/tags/all-tags.js";
@@ -66,6 +65,7 @@ import { WorktreeInitStack } from "./components/worktree/WorktreeInitStack.js";
 import { useAppHidden } from "./hooks/useAppHidden.js";
 import { useContentViews } from "./hooks/useContentViews.js";
 import { useDocumentTitle } from "./hooks/useDocumentTitle.js";
+import { useDraftSweep } from "./hooks/useDraftSweep.js";
 import { useHistoryLoadState } from "./hooks/useHistoryLoadState.js";
 import { useIdleFx } from "./hooks/useIdleFx.js";
 import { selectInflightBashTools } from "./hooks/useInflightBashTools.js";
@@ -77,6 +77,8 @@ import { useNetworkDenied } from "./hooks/useNetworkDenied.js";
 import { useOpenSpecReader } from "./hooks/useOpenSpecReader.js";
 import { type OpenSpecGetInflight, useOpenSpecReconcile } from "./hooks/useOpenSpecReconcile.js";
 import { usePiResourceFileFetch } from "./hooks/usePiResourceFileFetch.js";
+import { useProvidersReady } from "./hooks/useProvidersReady.js";
+import { useRemoteAccessIndicator } from "./hooks/useRemoteAccessIndicator.js";
 import { useSidebarState } from "./hooks/useSidebarState.js";
 import { useStaleToolReconcile } from "./hooks/useStaleToolReconcile.js";
 import { type SendVerdict, useWebSocket } from "./hooks/useWebSocket.js";
@@ -84,15 +86,16 @@ import { fetchArchivedSessionById } from "./lib/api/archived-sessions-api.js";
 import { getInitialWsUrl, LAST_SERVER_KEY, performServerSwitch } from "./lib/api/server-switch.js";
 import { openStagingSocket } from "./lib/api/staging-socket.js";
 import { canvasViewportTier, EMPTY_CANVAS_STATE } from "./lib/canvas/canvas-gate.js";
+import { useCanvasToolScalars } from "./lib/canvas/use-canvas-tool-scalars.js";
 import { composerLiveness, isComposerWorking } from "./lib/chat/composer-liveness.js";
-// SubagentPopoutPage no longer imported by the shell — it's registered via
+// SubagentDetailPage no longer imported by the shell — it's registered via
 // the subagents-plugin's `shell-overlay-route` claim and mounted through
 // `<ShellOverlayRouteSlot>` below. See change: add-flow-agent-popout.
 import { applyPromptTimeout, carryInteractiveRequests, createInitialState, deriveBannerState, reduceEvent, resolveInteractiveRequest, type ChatImage, type SessionState } from "./lib/chat/event-reducer.js";
-import { normalizeFollowUpEntries } from "./lib/chat/followup-entries.js";
 import { nextBackfillRange } from "./lib/chat/history-gap.js";
 import { refreshChat } from "./lib/chat/refresh-chat.js";
 import { createProjectAndPin } from "./lib/create-project.js";
+import { currentModelState } from "./lib/current-model-state.js";
 import { maybeAutoInitWorktreeOnSpawn } from "./lib/git/auto-init-worktree.js";
 import { resolveWorktreeAvailability } from "./lib/git/folder-worktree-availability.js";
 import { fetchActiveInits } from "./lib/git/git-api.js";
@@ -137,12 +140,17 @@ import { OpenSpecMapContext } from "./lib/openspec/OpenSpecMapContext.js";
 import { useOpenSpecConfig } from "./lib/openspec/openspec-config-api.js";
 import { computeRenderedCwds } from "./lib/openspec/rendered-cwds.js";
 import { useArchiveEntries } from "./lib/openspec/useAttachmentResolution.js";
-import { usePeerAutoInstallReset } from "./lib/package/peer-auto-install-store.js";
 import { dispatchPluginMessage } from "./lib/package/plugins-api.js";
-import { appendWsTicket, getApiBearer, isDevicePaired, mintWsTicket } from "./lib/pairing/device-auth.js";
+import { usePeerAutoInstallReset } from "./lib/package/peer-auto-install-store.js";
+import { appendWsTicket, getApiBearer, isDevicePaired, mintWsTicket, onDeviceBearerNotice } from "./lib/pairing/device-auth.js";
+import { pipelineTrustStore } from "./lib/pipeline-trust/pipeline-trust-store.js";
 import { createEmbeddedAppShell } from "./lib/plugins/embedded-app-shell.js";
+import { showPluginToast } from "./lib/plugins/plugin-toast.js";
 import { hydrateEditorLimitsConfig } from "./lib/preview/editor-limits-config.js";
 import { hydrateMermaidRepairConfig } from "./lib/preview/mermaid-repair-config.js";
+import { questionStore } from "./lib/questions/question-store.js";
+import { reviewArrivals } from "./lib/questions/review-arrivals.js";
+import { openRemoteAccess, restoreOpenerFocus } from "./lib/remote-access/open-request.js";
 import { reachabilityStore } from "./lib/remote-access/reachability-store.js";
 import { buildHistoryPhaseMap, hasChatContent } from "./lib/replay/history-load-phase.js";
 import { extractUserPromptHistory } from "./lib/replay/message-history.js";
@@ -150,10 +158,15 @@ import { rehydrateSession } from "./lib/replay/rehydrate-session.js";
 // Strategy A (reduce-session-replay-traffic): durable replay cursor.
 import { deriveServerKey, replayCache } from "./lib/replay/replay-cache.js";
 import { createReplayPersister } from "./lib/replay/replay-persist.js";
+import { viewedSession } from "./lib/session/archived-read-only-session.js";
+import { setSpawnDefaults as mirrorSpawnDefaults } from "./lib/spawn/spawn-choice-memory.js";
+import { siblingSpawnOpts } from "./lib/spawn/spawn-opts.js";
 import { deleteDraft, readAllDrafts, writeDraft } from "./lib/state/draft-storage.js";
 import { ModelConfigProvider, type ModelConfigValue } from "./lib/state/ModelConfigContext.js";
 import { ThinkingTranslationProvider } from "./hooks/useThinkingTranslation.js";
 import { clearRecoveryOffer } from "./lib/state/recovery-offer-bus.js";
+import { resetSudoCredentialBusForServerSwitch } from "./lib/state/sudo-credential-bus.js";
+import { dockSurfaces, requestPluginDockSurface } from "./lib/util/dock-surfaces.js";
 import { decodeFolderPath, encodeFolderPath } from "./lib/util/folder-encoding.js";
 
 // Stable tracker facade for the depth-aware back action
@@ -169,13 +182,33 @@ const NAV_TRACKER = { predecessor, popNav };
 // cap). See change: add-pairing-approval-dialog.
 // Electron-only header badge: its own chunk, off the entry gzip cap.
 // See change: electron-runtime-overlay-updates.
+// Per-session View popover: its own chunk, off the entry gzip cap.
+// See change: add-set-global-view.
+// Sudo credential dialog host: its own chunk, off the entry gzip cap (mdi-chunk-size).
+// The request/cache bus stays in the entry (useMessageHandler); only the UI is lazy.
+// See change: add-sudo-credential-prompt.
+const SudoCredentialHost = lazy(() =>
+  import("./components/SudoCredentialDialog.js").then((m) => ({ default: m.SudoCredentialHost })),
+);
+// Details drawer: opened on demand, kept out of the entry chunk (mdi-chunk-size cap). See change: add-context-breakdown-view.
+const ContextBreakdownDrawer = lazy(() =>
+  import("./components/session/ContextBreakdownDrawer.js").then((m) => ({ default: m.ContextBreakdownDrawer })),
+);
+const ChatViewMenu = lazy(() =>
+  import("./components/chat/ChatViewMenu.js").then((m) => ({ default: m.ChatViewMenu })),
+);
 const RuntimeUpdateBadge = lazy(() =>
   import("./components/packages/RuntimeUpdateBadge.js").then((m) => ({ default: m.RuntimeUpdateBadge })),
 );
-// Per-session View popover: its own chunk, off the entry gzip cap.
-// See change: add-set-global-view.
-const ChatViewMenu = lazy(() =>
-  import("./components/chat/ChatViewMenu.js").then((m) => ({ default: m.ChatViewMenu })),
+// Provisioning dialog host: its own chunk, off the entry gzip cap (mdi-chunk-size).
+// See change: add-access-provisioning.
+const ProvisionPromptHost = lazy(() =>
+  import("./components/access-grant/ProvisionPromptHost.js").then((m) => ({ default: m.ProvisionPromptHost })),
+);
+// Pipeline-trust approval dialog: own chunk like the provisioning host; its store is wired eagerly below.
+// See change: dashboard-grant-pipeline-trust.
+const PipelineTrustHost = lazy(() =>
+  import("./components/access-grant/PipelineTrustHost.js").then((m) => ({ default: m.PipelineTrustHost })),
 );
 const PairingApprovalHost = lazy(() =>
   import("./components/pairing-approval/PairingApprovalHost.js").then((m) => ({ default: m.PairingApprovalHost })),
@@ -185,45 +218,81 @@ const PairingApprovalHost = lazy(() =>
 const FileHandlerLayer = lazy(() =>
   import("./components/editor-pane/file-handler/FileHandlerLayer.js").then((m) => ({ default: m.FileHandlerLayer })),
 );
+// Page-level unsaved-buffer dialog (Save / Discard / Cancel): lazy, off the entry gzip cap.
+// See change: fix-file-link-editor-routing (D3).
+const UnsavedChangesHost = lazy(() =>
+  import("./components/editor-pane/UnsavedChangesHost.js").then((m) => ({ default: m.UnsavedChangesHost })),
+);
 const FileDiffView = lazy(() =>
   import("./components/diff/FileDiffView.js").then((m) => ({ default: m.FileDiffView })),
+);
+// Route-only views: each its own chunk, fetched on first navigation — never on the cold landing
+// (mdi-chunk-size LAZY_SUBSYSTEMS). One shared boundary per view; the lazy target is never statically
+// imported here. See change: lazy-load-route-views-and-previews.
+const OpenSpecBoardView = createLazyBoundary<ComponentProps<typeof import("./components/openspec/OpenSpecBoardView.js").OpenSpecBoardView>>(() =>
+  import("./components/openspec/OpenSpecBoardView.js").then((m) => ({ default: m.OpenSpecBoardView })),
+);
+const ArchiveBrowserView = createLazyBoundary<ComponentProps<typeof import("./components/openspec/ArchiveBrowserView.js").ArchiveBrowserView>>(() =>
+  import("./components/openspec/ArchiveBrowserView.js").then((m) => ({ default: m.ArchiveBrowserView })),
+);
+const SpecsBrowserView = createLazyBoundary<ComponentProps<typeof import("./components/openspec/SpecsBrowserView.js").SpecsBrowserView>>(() =>
+  import("./components/openspec/SpecsBrowserView.js").then((m) => ({ default: m.SpecsBrowserView })),
+);
+const OpenSpecArtifactDialog = createLazyBoundary<ComponentProps<typeof import("./components/openspec/OpenSpecArtifactDialog.js").OpenSpecArtifactDialog>>(
+  () => import("./components/openspec/OpenSpecArtifactDialog.js").then((m) => ({ default: m.OpenSpecArtifactDialog })),
+  { fallback: null, overlay: true, dismiss: (p) => p.onClose() },
+);
+const FolderEditorView = createLazyBoundary<ComponentProps<typeof import("./components/folder/FolderEditorView.js").FolderEditorView>>(() =>
+  import("./components/folder/FolderEditorView.js").then((m) => ({ default: m.FolderEditorView })),
+);
+const ZrokInstallGuide = createLazyBoundary<ComponentProps<typeof import("./components/packages/ZrokInstallGuide.js").ZrokInstallGuide>>(
+  () => import("./components/packages/ZrokInstallGuide.js").then((m) => ({ default: m.ZrokInstallGuide })),
+  { fallback: <PaneSkeleton /> },
 );
 // Folder home (pre-session pane + starters + spawn choices): its own chunk, off the
 // entry gzip cap. See change: redesign-directory-home-split.
 const FolderHomeContainer = lazy(() =>
   import("./components/folder/FolderHomeContainer.js").then((m) => ({ default: m.FolderHomeContainer })),
 );
-import { applyPluginConfigUpdate, initPluginConfigs, PluginContextProvider, type SubagentStateSnapshot } from "@blackbelt-technology/dashboard-plugin-runtime/context";
+import { applyPluginConfigUpdate, ContentHeaderStickySlot, ContentInlineFooterSlot, ContentViewSlot, createSlotRegistry, EmbeddedAppReturnPill, EmbeddedAppShellProvider, FolderMenuProvider, initPluginConfigs, PluginContextProvider, registerCustomEntryProjector, registerSessionEventReducer, registerToolRowFinalizer, ShellHeadlessSlot, ShellOverlayRouteSlot, ShellSessionsProvider, useShellOverlayRouteDepth, useShellOverlayRouteMatched, useShellOverlayRoutePresentation } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import type { ArchivedSessionSummary, ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
 import type { CardSectionPrefs } from "@blackbelt-technology/pi-dashboard-shared/card-sections.js";
 import type { ProviderRefreshError } from "@blackbelt-technology/pi-dashboard-shared/protocol.js";
 import type { GroupByPrefs } from "@blackbelt-technology/pi-dashboard-shared/session-group-by.js";
 import type { TerminalSession } from "@blackbelt-technology/pi-dashboard-shared/terminal-types.js";
-import type { CommandInfo, DashboardSession, FileEntry, ImageContent, ModelInfo, OpenSpecData, OpenSpecGroup, RoleInfo } from "@blackbelt-technology/pi-dashboard-shared/types.js";
+import type { CommandInfo, DashboardSession, FileEntry, ImageContent, ModelInfo, OpenSpecData, OpenSpecGroup, SteerEntryView } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { GenericExtensionDialog } from "./components/extension-ui/GenericExtensionDialog.js";
 import { ToastSlot } from "./components/extension-ui/ToastSlot.js";
 import { DialogPortal } from "./components/primitives/DialogPortal.js";
 import { ErrorBoundary } from "./components/primitives/ErrorBoundary.js";
+import { createLazyBoundary, PaneSkeleton } from "./components/primitives/LazyBoundary.js";
 import { SearchableSelectDialog, type SelectOption } from "./components/primitives/SearchableSelectDialog.js";
+import { SessionNotFound } from "./components/session/SessionNotFound.js";
 import { FirstLaunchDisplayModal, shouldShowFirstLaunch } from "./components/settings/FirstLaunchDisplayModal.js";
+import { publishSetupEnv } from "./components/setup/setup-env-store.js";
+import { EmbedExit, EmbedHome } from "./components/shell/EmbedExit.js";
 import type { ToolContext } from "./components/tool-renderers/index.js";
 import { makeToolContext } from "./components/tool-renderers/make-tool-context.js";
 import { AddFoldersDialog } from "./components/workspace/AddFoldersDialog.js";
 import { useCardFxAttributes } from "./hooks/useCardFxAttributes.js";
+import { useEmbedMode } from "./hooks/useEmbedMode.js";
 import { useEndedSessionComposer } from "./hooks/useEndedSessionComposer.js";
 import { useOpenSpecActions } from "./hooks/useOpenSpecActions.js";
 import { usePendingPromptTimeout } from "./hooks/usePendingPromptTimeout.js";
-import { useProvidersReady } from "./hooks/useProvidersReady.js";
 import { type PendingSpawnEntry, useSessionActions } from "./hooks/useSessionActions.js";
+import { useCanonicalRouteUrl, useSessionRouteResolution, useVanishedRedirect } from "./hooks/useSessionRouteResolution.js";
 import { useResWorkflowSpawnChoice } from "./hooks/useResWorkflowSpawnChoice.js";
 import { useViewDispatcher } from "./hooks/useViewDispatcher.js";
 import { ApiContext, deriveApiBase, setGlobalApiBase, VITE_API_URL } from "./lib/api/api-context.js";
 import { buildContextUsageMap, reconcileContextUsage } from "./lib/context-usage.js";
+import { noteConnected } from "./lib/environment/locality-store.js";
+import { useClientEnvironment } from "./lib/environment/useClientEnvironment.js";
 import { loadSplitState, saveSplitState } from "./lib/layout/split-state.js";
 import { t as i18nT, registerPluginCatalog, useI18n } from "./lib/i18n/i18n.js";
 import { loginRedirectFor } from "./lib/identity/login-session.js";
 import { LiveSessionCwdsProvider, liveCwdKey } from "./lib/preview/use-mermaid-source.js";
 import { runUrgencyMigration } from "./lib/session/group-by-migration.js";
+import { addLookupOnly, mergeLookupRows as mergeLookupRowsIntoMap } from "./lib/session/lookup-merge.js";
 import { deriveRetryProjection } from "./lib/session/retry-projection.js";
 import { SessionAssetsProvider } from "./lib/session/SessionAssetsContext.js";
 import { deriveSelectedSessionId, deriveSettingsSessionId } from "./lib/session/selectedSessionId.js";
@@ -236,29 +305,19 @@ import { openArtifactForViewport } from "./lib/util/artifact-view-gate.js";
 // Stable empty references for plugin context's session-state primitives.
 // See change: route-flow-asks-to-upper-slot + add-flow-agent-popout.
 const EMPTY_INTERACTIVE_REQUESTS: readonly never[] = Object.freeze([]);
-// Typed as the runtime's snapshot type so the empty map satisfies the provider's
-// `useSessionSubagents` contract. Shell state holds the stricter `SubagentState`
-// which is upcast at the closure boundary below.
-const EMPTY_SUBAGENTS_MAP: ReadonlyMap<string, SubagentStateSnapshot> = Object.freeze(new Map());
 
-import {
-  ContentHeaderStickySlot,
-  ContentInlineFooterSlot,
-  ContentViewSlot,createSlotRegistry, 
-  EmbeddedAppReturnPill,
-  EmbeddedAppShellProvider,
-  FolderMenuProvider,
-  ShellHeadlessSlot,
-  ShellOverlayRouteSlot,
-  ShellSessionsProvider,
-  useShellOverlayRouteDepth,
-  useShellOverlayRouteMatched,
-  useShellOverlayRoutePresentation
-} from "@blackbelt-technology/dashboard-plugin-runtime";
 import { claimsToRouteDescriptors } from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/route-descriptor.js";
 import { PLUGIN_REGISTRY } from "./generated/plugin-registry.js";
 import { usePluginEnabledSet } from "./hooks/usePluginEnabledSet.js";
 import { registerPluginRouteDescriptors } from "./lib/nav/back-target.js";
+import { setEventTypeOwners } from "./lib/plugins/event-type-owners.js";
+import { setPluginEntryTypes } from "./lib/plugins/plugin-entry-types.js";
+import {
+  RUNTIME_PLUGINS_REGISTERED_EVENT,
+  regroupAllSessionStates,
+  startRuntimePluginLoader,
+  useRuntimePluginNames,
+} from "./lib/plugins/runtime-plugin-loader.js";
 import { logRejection } from "./lib/report-error.js";
 import { randomUuid } from "./lib/util/random-uuid.js";
 
@@ -268,22 +327,46 @@ import { randomUuid } from "./lib/util/random-uuid.js";
 // generated file on dev start and on every build.
 const _pluginRegistry = createSlotRegistry();
 for (const entry of PLUGIN_REGISTRY) {
+  // Manifest summary for EVERY bundled plugin (claims or not, enabled or not):
+  // keeps `displayName` + `eventTypes` available to the event-ownership lookup.
+  // See change: decouple-plugins-from-core (design D5 item 3).
+  _pluginRegistry.registerPlugin({
+    id: entry.manifest.id,
+    displayName: entry.manifest.displayName,
+    eventTypes: entry.manifest.eventTypes,
+    cardSections: entry.manifest.cardSections,
+    toolCallCategories: entry.manifest.toolCallCategories,
+  });
   for (const claim of entry.claims) {
     _pluginRegistry.addClaim(claim);
   }
+  // Reducer contributions the plugin's client entry exports: registered on its
+  // behalf (declarative — no import side effect). Filtered by the same enabled
+  // set as claims (`usePluginEnabledSet`). See change: decouple-plugins-from-core.
+  if (entry.sessionEventReducer) registerSessionEventReducer(entry.manifest.id, entry.sessionEventReducer);
+  for (const finalizer of entry.toolRowFinalizers ?? []) registerToolRowFinalizer(entry.manifest.id, finalizer);
+  for (const projector of entry.customEntryProjectors ?? []) registerCustomEntryProjector(entry.manifest.id, projector);
   // Merge each plugin's i18n catalog under plugin.<id>.* so plugin surfaces
   // resolve via the plugin-context `t`. Idempotent; language-partitioned.
   // See change: make-all-ui-text-i18n.
   registerPluginCatalog(entry.manifest.id, entry.catalog);
 }
 
+// Ownership is a reducer input (availability is not): seed it before any event
+// reduces. See change: decouple-plugins-from-core.
+setEventTypeOwners(_pluginRegistry.getEventTypeOwners());
+// Plugin-declared persisted entry types (every bundled plugin, enabled or not)
+// never render as generic custom rows. See change: update-flows-plugin (D3).
+setPluginEntryTypes(PLUGIN_REGISTRY.flatMap((e) => e.manifest.replayEntryTypes ?? []));
+
 // Feed plugin `shell-overlay-route` claims into the back-target classifier so
 // the depth-aware back action resolves plugin routes (declared depth/parent)
 // instead of the old depth-0 dead no-op. See change:
 // fix-plugin-and-scoped-back-navigation.
-registerPluginRouteDescriptors(
-  claimsToRouteDescriptors(PLUGIN_REGISTRY.flatMap((entry) => entry.claims)),
-);
+// The build-time copy is kept: the runtime loader re-registers build-time ∪ runtime (the store replaces its list).
+const _buildTimeRoutes = claimsToRouteDescriptors(PLUGIN_REGISTRY.flatMap((entry) => entry.claims));
+registerPluginRouteDescriptors(_buildTimeRoutes);
+const _buildTimePluginIds: ReadonlySet<string> = new Set(PLUGIN_REGISTRY.map((entry) => entry.manifest.id));
 
 const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
 // Stable empty-array reference for sessions with no pending images.
@@ -392,42 +475,12 @@ function PiResourceFileRoute({
   );
 }
 
-/**
- * Synthesize a header-only `DashboardSession` from an archived summary row
- * (read-only `?archived=1` open). Feeds `SessionHeader` when the session is
- * deliberately absent from the live `sessions` Map; it must NEVER be written
- * back into that Map.
- * See change: archive-sessions-lazy-load.
- */
-function archivedSummaryToSession(item: ArchivedSessionSummary): DashboardSession {
-  return {
-    id: item.id,
-    cwd: item.cwd,
-    name: item.name,
-    firstMessage: item.firstMessage,
-    source: "tui",
-    status: "ended",
-    startedAt: item.endedAt,
-    endedAt: item.endedAt,
-    tokensIn: 0,
-    tokensOut: 0,
-    cost: 0,
-    sessionFile: item.sessionFile,
-    gitWorktree: item.gitWorktree,
-    // Origin + retained completeness carried through, so a read-only open of an
-    // ARCHIVED REMOTE session still distinguishes a truncated transfer from a
-    // whole one. Dropping them here would silently present a partial
-    // conversation as complete on exactly the sessions whose origin host is
-    // gone. See change: serve-retained-remote-transcripts (task 2.2).
-    originDeviceId: item.originDeviceId,
-    retainedTranscript: item.retainedTranscript,
-  };
-}
-
 // Referentially-stable empty steering array so the common (no-pending) case
 // does not hand ChatView a fresh [] literal every render, which would defeat
 // its React.memo. See change: reduce-chat-render-cpu-umbrella (Phase 4).
-const EMPTY_STEERING: string[] = [];
+const EMPTY_STEERING: readonly (SteerEntryView | string)[] = [];
+/** A frozen underlay renders a dock it can never open. */
+const NOOP_OPEN_LANE = () => {};
 
 export interface UndoTarget {
   messageId?: string;
@@ -525,9 +578,9 @@ export function createUndoLastHandler({
 
 export default function App() {
   const { t, language } = useI18n();
-  // Zero-height sentinel at the top of the LIVE composer stack. State-backed
+  // Canvas chip slot at the top of the LIVE composer stack. State-backed
   // (callback ref) so unmount yields `null` → CanvasDriver's safe-area fallback.
-  // See change: fix-canvas-chip-tray-overlay.
+  // See changes: fix-canvas-chip-tray-overlay, fix-chat-transcript-layout.
   const [composerAnchor, setComposerAnchor] = useState<HTMLElement | null>(null);
   // Pause all CSS animations while the window is hidden to the tray /
   // backgrounded, so the renderer + GPU stop continuous compositing.
@@ -569,6 +622,11 @@ export default function App() {
     void fetchActiveInits().then((runs) => { if (alive) initStore.reconcile(runs); });
     return () => { alive = false; };
   }, [status]);
+  // Re-read the server's locality verdict on every (re)connect (a failed read is retried here).
+  // See change: add-client-environment-detection (design D7).
+  useEffect(() => {
+    if (status === "connected") noteConnected();
+  }, [status]);
   // Drives the slot-registry enable filter from /api/health.plugins[] +
   // plugin_config_update broadcasts. The returned `startedAt` is also
   // consumed inside the Plugins tab via this same hook re-call, so we don't
@@ -576,6 +634,24 @@ export default function App() {
   // See change: add-plugin-activation-ui.
   usePluginEnabledSet(_pluginRegistry);
   const { messages: toastMessages, showToast, dismissToast } = useToast();
+  // A rotated device bearer that could not be persisted: one warning per page session.
+  // See change: harden-auth-credentials (D5).
+  useEffect(
+    () =>
+      onDeviceBearerNotice(() =>
+        showToast(
+          t(
+            "pairing.bearerNotPersisted",
+            undefined,
+            "This browser couldn't save its renewed access. It works until you close this tab; pair again if you are asked to.",
+          ),
+          "warning",
+          { key: "device-bearer-not-persisted", noAutoDismiss: true },
+        ),
+      ),
+    // biome-ignore lint/correctness/useExhaustiveDependencies: subscribe once; showToast identity changes per render
+    [],
+  );
   const apiBase = useMemo(() => {
     const base = deriveApiBase(wsUrl) || VITE_API_URL;
     setGlobalApiBase(base);
@@ -614,6 +690,13 @@ export default function App() {
     if (to) rawNavigate(to, { replace: true });
   }, [status, overlayLocation, rawNavigate]);
   const overlaySearch = useSearch();
+  // Closing Settings returns focus to the chip that opened Remote access (settings-hotfix task 9.12).
+  const wasInSettings = useRef(false);
+  useEffect(() => {
+    const inSettings = overlayLocation.startsWith("/settings");
+    if (wasInSettings.current && !inSettings) restoreOpenerFocus();
+    wasInSettings.current = inSettings;
+  }, [overlayLocation]);
   // Instrument the single navigation path so every navigate records into the
   // in-app depth-tagged nav tracker (change: fix-mobile-back-depth-aware).
   // wouter pushState/replaceState does not fire popstate, so record here; the
@@ -651,6 +734,7 @@ export default function App() {
   // to the dashboard root. See change: plugin-settings-pages (design D2).
   const [settingsMatch] = useRoute("/settings/:page?/:sub?");
   const [tunnelSetupMatch] = useRoute("/tunnel-setup");
+  const [setupRouteMatch] = useRoute("/setup");
   // Shell-owned overlay routes (overlay-url-routing).
   const [openspecPreviewRouteMatch, openspecPreviewParams] = useRoute("/folder/:encodedCwd/openspec/:changeName/:artifactId");
   // `archive` is the CLI's archive dir, never a change name: those URLs belong to
@@ -664,7 +748,7 @@ export default function App() {
   // Directory Settings page — depth-1 detail surface that mirrors global
   // /settings (NOT a depth-2 overlay). See change:
   // directory-settings-page-and-scoped-md-editing.
-  const [folderSettingsMatch, folderSettingsParams] = useRoute("/folder/:encodedCwd/settings/:page?");
+  const [folderSettingsMatch, folderSettingsParams] = useRoute<{ encodedCwd: string; page?: string; sub?: string }>("/folder/:encodedCwd/settings/:page?/:sub?");
   // `/view` overlay routes (change: render-file-previews).
   const [fileViewMatch, fileViewParams] = useRoute("/folder/:encodedCwd/view");
   const [urlViewMatch] = useRoute("/pi-view");
@@ -691,14 +775,25 @@ export default function App() {
   const specsCwd = specsMatch && specsParams ? decodeFolderPath(specsParams.encodedCwd) : null;
   const piResourcesCwd = piResourcesMatch && piResourcesParams ? decodeFolderPath(piResourcesParams.encodedCwd) : null;
   const folderSettingsCwd = folderSettingsMatch && folderSettingsParams ? decodeFolderPath(folderSettingsParams.encodedCwd) : null;
-  const VALID_FOLDER_SETTINGS_PAGES = ["instructions", "add-ons", "cards", "skills", "agents", "extensions", "prompts", "themes"] as const;
+  const VALID_FOLDER_SETTINGS_PAGES = ["add-ons", "library", "session-cards", "agent-instructions", "folder-access", "addon", "instructions", "cards", "skills", "agents", "extensions", "prompts", "themes"] as const;
   const folderSettingsPageRaw = folderSettingsMatch ? folderSettingsParams?.page : undefined;
   const folderSettingsPage: DirectorySettingsPage =
     folderSettingsPageRaw && (VALID_FOLDER_SETTINGS_PAGES as readonly string[]).includes(folderSettingsPageRaw)
       ? (folderSettingsPageRaw as DirectorySettingsPage)
       : "add-ons";
-  const diffSessionId = diffMatch && diffParams ? diffParams.id : null;
-  const editorSessionId = editorMatch && editorParams ? editorParams.id : null;
+  const folderSettingsSub = folderSettingsMatch ? folderSettingsParams?.sub ?? null : null;
+  // What Folder settings' "Folder" section runs (Pin / Remove from sidebar / Project setup / Refresh). See change: redesign-settings-ux-and-onboarding (16.3).
+  const folderActionsFor = (cwd: string) => buildFolderSettingsActions(cwd, {
+    sessions: sessions.values(),
+    pinnedDirectories,
+    workspaces,
+    send: (msg) => send(msg),
+    onPin: (dirPath) => { setPinnedDirectories((prev) => prev.includes(dirPath) ? prev : [...prev, dirPath]); send({ type: "pin_directory", path: dirPath }); },
+    onUnpin: (dirPath) => { setPinnedDirectories((prev) => prev.filter((p) => p !== dirPath)); send({ type: "unpin_directory", path: dirPath }); },
+    onRemoveFromWorkspace: (id, path) => send({ type: "remove_folder_from_workspace", id, path }),
+    onShutdown: handleShutdownSession,
+    onSpawnSession: handleSpawnSession,
+  });
   const editorFile = editorMatch ? fileViewSearch.get("file") : null;
   // `/view <url>` deep-link param (mutually exclusive with `file`; `file` wins).
   // See change: open-view-command-in-editor-pane (D1/D6).
@@ -752,11 +847,12 @@ export default function App() {
     hasPiResourceRouteFlag ||
     !!(fileViewMatch && fileViewCwd && fileViewPath) ||
     !!(urlViewMatch && urlViewUrl);
-  const selectedId =
+  // The RAW id of the session / diff / editor route. It is resolved to a canonical
+  // held id by `useSessionRouteResolution` below (`selectedId`); nothing past that
+  // point reads the raw param. See change: add-session-ui-deep-links-for-agents (D3).
+  const routeSessionId =
     deriveSelectedSessionId(!!match, params, !!diffMatch, diffParams) ??
     (editorMatch ? editorParams?.id : undefined);
-  const selectedSessionIdRef = useRef<string | undefined>(selectedId);
-  selectedSessionIdRef.current = selectedId;
 
   // Seek-to-card reveal request. A one-shot `{ sessionId, nonce }`: the Seek
   // button in SessionHeader bumps `nonce` so re-seeking the SAME session (its
@@ -774,15 +870,7 @@ export default function App() {
   // (fetched in the effect beside `archivedSummaryById`) only seeds the
   // header; the composer is hidden (readOnly).
   const archivedReadOnlyId =
-    match && fileViewSearch.get("archived") === "1" ? selectedId : undefined;
-
-  // Drives the server-side viewed-session tracker for unread state.
-  // See change: session-card-unread-stripes.
-  useViewDispatcher({
-    viewedSessionId: selectViewedSessionId(match, params ?? undefined),
-    connectionStatus: status,
-    send,
-  });
+    match && fileViewSearch.get("archived") === "1" ? routeSessionId : undefined;
   const folderHomeCwd = folderHomeMatch ? decodeFolderPath(folderHomeParams?.encodedCwd ?? "") : null;
   const [researchMatch, researchParams] = useRoute("/folder/:encodedCwd/research");
   const researchCwd = researchMatch ? decodeFolderPath(researchParams?.encodedCwd ?? "") : null;
@@ -794,7 +882,11 @@ export default function App() {
   const sidebar = useSidebarState();
   const chatViewRef = useRef<ChatViewHandle>(null);
   const isMobile = useMobile();
+  // `?embed=1`: this tab shows the session without the session-list chrome.
+  // See change: add-session-ui-deep-links-for-agents (D5).
+  const embed = useEmbedMode();
   const installPrompt = useInstallPrompt();
+  const remoteAccess = useRemoteAccessIndicator();
   const launchSource = useLaunchSource();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [sessions, setSessions] = useState<Map<string, DashboardSession>>(new Map());
@@ -811,9 +903,6 @@ export default function App() {
   const handleClearUndoPending = useCallback((sessionId: string) => {
     clearSessionUndoPending(sessionId, setSessionStates);
   }, []);
-  useEffect(() => {
-    return () => { if (selectedId) handleClearUndoPending(selectedId); };
-  }, [selectedId, handleClearUndoPending]);
   // Per-session dashboard-local `/view` preview rows. Lives separately from
   // event-reducer state so the reducer never sees them. Merged with
   // `state.messages` by timestamp when passing to ChatView.
@@ -834,10 +923,9 @@ export default function App() {
   // acceptable (see openspec/specs/chat-input-state).
   const [pendingImagesMap, setPendingImagesMap] = useState<Map<string, ImageContent[]>>(new Map());
   const [sessionCommands, setSessionCommands] = useState<Map<string, CommandInfo[]>>(new Map());
-  // sessionFlows state was removed; flows-plugin reads the per-session
-  // flows list directly from the plugin-runtime per-session-data store
-  // (mirrored by useMessageHandler on `flows_list` messages). See
-  // change: pluginize-flows-via-registry.
+  // sessionFlows state was removed; the flow list is plugin-owned (the flows
+  // plugin's catalog event). See change: pluginize-flows-via-registry;
+  // flows-dock-chip-and-panel-actions.
   const [fileResults, setFileResults] = useState<{ query: string; files: FileEntry[] } | null>(null);
   // Per-session rel-paths that changed on disk while open in the editor pane
   // (drives the changed-on-disk banner). See change: split-editor-workspace.
@@ -862,11 +950,6 @@ export default function App() {
   // the model dropdown's footer notice.
   // See change: upgrade-model-selector-primitives.
   const [modelRefreshErrorsMap, setModelRefreshErrorsMap] = useState<Map<string, ProviderRefreshError[]>>(new Map());
-  // Write-only: the last reader (StatusBar's deprecated `roles` prop) was
-  // removed in `redesign-prompt-input`; roles UI lives in the roles settings
-  // plugin. `setRolesMap` still consumes server role events. Full excision of
-  // this state chain (incl. useMessageHandler) is a separate cleanup.
-  const [, setRolesMap] = useState<Map<string, RoleInfo>>(new Map());
   const [spawnResult, setSpawnResult] = useState<{ success: boolean; message: string } | null>(null);
   const [spawnErrors, setSpawnErrors] = useState<Map<string, import("./hooks/useMessageHandler.js").SpawnErrorDetail>>(new Map());
   const [resumeErrors, setResumeErrors] = useState<Map<string, string>>(new Map());
@@ -885,6 +968,9 @@ export default function App() {
     defaultModel: "",
     defaultThinkingLevel: "",
   });
+  // Quick-spawn paths read the Settings defaults from the spawn-choice store.
+  // See change: add-spawn-model-choice (D6).
+  useEffect(() => mirrorSpawnDefaults(spawnDefaults), [spawnDefaults]);
   const [spawningCwds, setSpawningCwds] = useState<Set<string>>(new Set());
   const spawningCwdsRef = useRef<Set<string>>(spawningCwds);
   spawningCwdsRef.current = spawningCwds;
@@ -910,28 +996,70 @@ export default function App() {
   // by `sessions_snapshot`, maintained by `session_archived` /
   // `archived_count_updated`. Drives the per-folder `Archive (N)` fold.
   const [archivedCountMap, setArchivedCountMap] = useState<Map<string, number>>(new Map());
+  // Platform the server keys `archivedCountMap` with; SessionList folds folder
+  // paths with it. See change: fix-archive-fold-key-and-filter-chips.
+  const [pathKeyPlatform, setPathKeyPlatform] = useState<NodeJS.Platform | undefined>(undefined);
   // Read-only archived deep link (`/session/:id?archived=1`): summary row
   // fetched from `/api/sessions/archived/:id` to seed the header when the
   // session is not (and must not be) in the live `sessions` Map.
   const [archivedSummaryById, setArchivedSummaryById] = useState<Map<string, ArchivedSessionSummary>>(new Map());
+  // Ids whose summary fetch failed: the archived header + pane say "unavailable"
+  // instead of "loading". See change: fix-archived-session-view-header-and-stale-artifact-tab (D1b).
+  const [archivedSummaryFailed, setArchivedSummaryFailed] = useState<Set<string>>(new Set());
   // Fetch the summary that seeds the read-only header (skip when the id is
   // live-resident — a restored session renders from the `sessions` Map).
   useEffect(() => {
     const id = archivedReadOnlyId;
-    if (!id || sessions.has(id) || archivedSummaryById.has(id)) return;
+    if (!id || sessions.has(id) || archivedSummaryById.has(id) || archivedSummaryFailed.has(id)) return;
     let alive = true;
     fetchArchivedSessionById(id)
       .then((item) => {
         if (alive) setArchivedSummaryById((prev) => new Map(prev).set(id, item));
       })
       .catch(() => {
-        /* header stays lean; the transcript still renders via the replay */
+        // The transcript still renders via the replay; header + pane show "unavailable".
+        if (alive) setArchivedSummaryFailed((prev) => new Set(prev).add(id));
       });
     return () => {
       alive = false;
     };
-  }, [archivedReadOnlyId, sessions, archivedSummaryById]);
+  }, [archivedReadOnlyId, sessions, archivedSummaryById, archivedSummaryFailed]);
   const [snapshotGeneration, setSnapshotGeneration] = useState(0);
+  // ── Session route resolution (add-session-ui-deep-links-for-agents D3) ──
+  // `/session/:id` → canonical held id, with a server lookup for ids outside the
+  // windowed snapshot. `selectedId` is the CANONICAL id (undefined while pending /
+  // not found), computed synchronously, so subscription, history, drafts, mark-read,
+  // the viewed tracker and the diff fetch never see a prefix or a mis-cased id.
+  const [lookupOnlyIds, setLookupOnlyIds] = useState<Set<string>>(() => new Set());
+  const mergeLookupRows = useCallback((rows: DashboardSession[]) => {
+    setSessions((prev) => mergeLookupRowsIntoMap(prev, rows));
+    setLookupOnlyIds((prev) => addLookupOnly(prev, rows.map((r) => r.id)));
+  }, []);
+  const sessionRoute = useSessionRouteResolution({
+    routeId: routeSessionId,
+    sessions,
+    snapshotGeneration,
+    archivedReadOnlyId,
+    mergeLookupRows,
+    onAuthRequired: () => {
+      const to = loginRedirectFor("auth_required", window.location.pathname, window.location.search);
+      if (to) rawNavigate(to, { replace: true });
+    },
+  });
+  const selectedId = sessionRoute.canonicalId;
+  useEffect(() => {
+    return () => { if (selectedId) handleClearUndoPending(selectedId); };
+  }, [selectedId, handleClearUndoPending]);
+  const selectedSessionIdRef = useRef<string | undefined>(selectedId);
+  selectedSessionIdRef.current = selectedId;
+  const diffSessionId = diffMatch ? (selectedId ?? null) : null;
+  // Drives the server-side viewed-session tracker for unread state.
+  // See change: session-card-unread-stripes.
+  useViewDispatcher({
+    viewedSessionId: selectViewedSessionId(match, selectedId ? { id: selectedId } : undefined),
+    connectionStatus: status,
+    send,
+  });
   // Terminal snapshot applied ON THE CURRENT CONNECTION — the readiness gate
   // for the one-shot `?focus=terminal` entry (design D2a). Gated on
   // `status === "connected"` so a focus entry during an offline/connecting
@@ -973,7 +1101,6 @@ export default function App() {
   const [cardSections, setCardSections] = useState<CardSectionPrefs>({});
   const [pinDialogOpen, setPinDialogOpen] = useState(false);
   const providersReady = useProvidersReady();
-  // Drop the automatic-peer-install state when `anthropic` signs out (true → false).
   usePeerAutoInstallReset(providersReady.anthropicAuthenticated);
   const [terminals, setTerminals] = useState<Map<string, TerminalSession>>(new Map());
   const pendingTerminalCwdRef = useRef<string | null>(null);
@@ -995,6 +1122,10 @@ export default function App() {
   // `displayPrefs: undefined` the FirstLaunchDisplayModal opens.
   // See change: configurable-chat-display.
   const [displayPrefs, setDisplayPrefs] = useState<import("@blackbelt-technology/pi-dashboard-shared/display-prefs.js").DisplayPrefs | undefined>(undefined);
+  // "Auto-hide surfaced rows" (default on): off ignores every surface time limit.
+  useEffect(() => {
+    dockSurfaces.setAutoHide(displayPrefs?.dockSurfaceAutoHide ?? true);
+  }, [displayPrefs?.dockSurfaceAutoHide]);
   const [displayPrefsLoaded, setDisplayPrefsLoaded] = useState(false);
   // Confirmed-seedless signal: true ONLY when the mount GET succeeds AND
   // returns `displayPrefs === undefined`. Distinct from `loaded && undefined`
@@ -1096,6 +1227,7 @@ export default function App() {
           // against server B. See change: fix-connect-snapshot-frame-loss.
           setEndedTotalsMap(new Map());
           setArchivedCountMap(new Map());
+          setPathKeyPlatform(undefined);
           setPagedCount(new Map());
           // Per-session refresh failures are scoped to one server's bridges;
           // a stale notice from server A must not render against server B.
@@ -1130,6 +1262,14 @@ export default function App() {
           // stale offer from server A can't reopen IDs on server B.
           // See change: reopen-sessions-after-shutdown.
           clearRecoveryOffer();
+          // Pending sudo prompts / cache metadata belong to server A; they must
+          // not render (or answer) through server B's socket. Subscribers stay.
+          resetSudoCredentialBusForServerSwitch();
+          // The next server's first `questions_update` is a baseline (never rings)
+          // and server A's pending review arrivals must not outlive it.
+          // See change: add-review-rows-to-question-stack.
+          questionStore.reset();
+          reviewArrivals.reset();
         },
         setWsUrl,
         persistLastServer: (h, p) => {
@@ -1290,7 +1430,7 @@ export default function App() {
   }, [send, historyGaps]);
 
   const handleMessage = useMessageHandler(
-    { setSessions, setSessionStates, setSessionCommands, setFileResults, setChangedOnDisk, setOpenspecMap, setFolderGitMap, setOpenspecGroupsMap, setModelsMap, setModelRefreshErrorsMap, setRolesMap, setSpawnResult, setSessionOrderMap, setPinnedDirectories, setCollapsedFolders, setExpandedFolders, setCardSections, setGroupByPrefs, setFavoriteModels, setWorkspaces, setTerminals, setDiscoveredServers, setSpawnErrors, setResumeErrors, setDisplayPrefs, setLoadingHistory, setReplayInFlight, setCanvasMap, setHistoryGaps, setHistorySpliceRev, setEndedTotalsMap, setArchivedCountMap, setPagedCount, setPageReplyGen, setPageExhausted, setSnapshotGeneration },
+    { setSessions, setSessionStates, setSessionCommands, setFileResults, setChangedOnDisk, setOpenspecMap, setFolderGitMap, setOpenspecGroupsMap, setModelsMap, setModelRefreshErrorsMap, setSpawnResult, setSessionOrderMap, setPinnedDirectories, setCollapsedFolders, setExpandedFolders, setCardSections, setGroupByPrefs, setFavoriteModels, setWorkspaces, setTerminals, setDiscoveredServers, setSpawnErrors, setResumeErrors, setDisplayPrefs, setLoadingHistory, setReplayInFlight, setCanvasMap, setHistoryGaps, setHistorySpliceRev, setEndedTotalsMap, setArchivedCountMap, setPathKeyPlatform, setPagedCount, setPageReplyGen, setPageExhausted, setSnapshotGeneration, setLookupOnlyIds },
     { send, navigate, clearSpawningCwd, spawningCwdsRef, subscribedRef, pendingTerminalCwdRef, lastCreatedTerminalIdRef, maxSeqMapRef, selectedSessionIdRef, pendingSpawnsRef, onSpawnFailed, cwdVisibilityInputsRef, loadingHistoryTimersRef, replayInFlightTimersRef, replayPersister: replayPersisterRef.current, showToast, sessionsRef, openspecGetInflightRef, endedTotalsMap, markHistoryLoadFailed, clearHistoryLoadFailed },
   );
 
@@ -1301,6 +1441,12 @@ export default function App() {
   // exactness. Ended cards and stub groups never enter the set.
   // See change: fix-connect-snapshot-frame-loss.
   const archiveSessionList = useMemo(() => [...sessions.values()], [sessions]);
+  // Dock surfaces accept requests only for known sessions and sweep the stored closes of the rest.
+  // An empty map is the pre-snapshot state, never "every session is gone".
+  // See change: move-canvas-server-chip-to-dock-lane (D1, D2).
+  useEffect(() => {
+    if (sessions.size > 0) dockSurfaces.setKnownSessions(sessions.keys());
+  }, [sessions]);
   // Live session cwds → gates "Apply fix to file" in file previews (md-read/write
   // 403 any other cwd). A primitive key keeps the provider value stable across
   // session churn. See change: add-preview-apply-fix-to-file.
@@ -1334,11 +1480,42 @@ export default function App() {
     return onMessage(handleMessage);
   }, [onMessage, handleMessage]);
 
+  // Pipeline-trust frames feed a tiny eager store (a snapshot sent before the lazy host chunk
+  // loads is kept); a closed socket drops its requests, the next connect re-sends them.
+  // See change: dashboard-grant-pipeline-trust.
+  useEffect(() => pipelineTrustStore.connect(onMessage, send), [onMessage, send]);
+  useEffect(() => {
+    if (ws === null) pipelineTrustStore.clear();
+  }, [ws]);
+
   // Stale running-tool reconcile: heal a tool card whose terminal
   // `tool_execution_end` was dropped on the WS hop, via the independent HTTP
   // tool-result route. Session-scoped (survives transcript virtualization).
   // See change: fix-stuck-tool-card-on-dropped-event.
   useStaleToolReconcile(sessionStates, setSessionStates, apiBase);
+  // Drop prompt-answer drafts once their request leaves `pending` (state-driven). See change: fix-input-state-consistency.
+  useDraftSweep(sessionStates);
+  // Runtime plugins (design D10/D21): load the admitted listing once the API base is known (a remote
+  // server or a page without an import map loads nothing), and re-fetch on every `plugins_changed`.
+  // See change: decouple-plugins-from-core (tasks 6.14, 6.17).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `apiBase` is the re-run trigger; the loader reads it via `getApiBase()`
+  useEffect(
+    () => startRuntimePluginLoader({ registry: _pluginRegistry, buildTimeIds: _buildTimePluginIds, buildTimeRoutes: _buildTimeRoutes }),
+    [apiBase],
+  );
+  // A runtime plugin that owns event types: earlier raw rows of those types become one group row (D5 item 4, R8).
+  useEffect(() => {
+    const onRegistered = (e: Event) => {
+      const detail = (e as CustomEvent<{ owners?: Parameters<typeof regroupAllSessionStates>[1]; reducerIds?: string[] }>).detail;
+      if (detail?.owners?.length) setSessionStates((prev) => regroupAllSessionStates(prev, detail.owners!));
+      // A late reducer slice / finalizer never sees events already reduced: re-fold every subscribed
+      // session through the chat-refresh path (drop cache, reset, `lastSeq: 0`).
+      // See change: externalize-flows-and-subagents (D13).
+      if (detail?.reducerIds?.length) for (const sid of [...subscribedRef.current]) handleRefreshChat(sid);
+    };
+    window.addEventListener(RUNTIME_PLUGINS_REGISTERED_EVENT, onRegistered);
+    return () => window.removeEventListener(RUNTIME_PLUGINS_REGISTERED_EVENT, onRegistered);
+  }, [handleRefreshChat]);
 
   // Fetch the gitWorktreeEnabled preference on mount.
   // See change: openspec-worktree-spawn-button.
@@ -1549,18 +1726,26 @@ export default function App() {
   // An archived read-only deep link (`?archived=1`) is INTENTIONALLY absent from
   // the live `sessions` Map, so it must not be bounced. See change:
   // archive-sessions-lazy-load.
-  const sessionsLoaded = sessions.size > 0;
-  useEffect(() => {
-    if (selectedId && sessionsLoaded && !sessions.has(selectedId) && !archivedReadOnlyId) {
-      navigate("/", { replace: true });
-    }
-  }, [selectedId, sessionsLoaded, sessions, navigate, archivedReadOnlyId]);
+  // Replaced by `useSessionRouteResolution`: an id that never existed now shows
+  // `SessionNotFound` in place; only a session that was HELD and vanished (archived
+  // while viewed, or a server switch) still redirects home — once, after the lookup.
+  useVanishedRedirect(sessionRoute.status, navigate);
+  // A prefix / mis-cased id converges to the canonical URL (replace: no extra history entry).
+  useCanonicalRouteUrl({
+    status: sessionRoute.status,
+    canonicalId: sessionRoute.canonicalId,
+    routeId: routeSessionId,
+    view: diffMatch ? "diff" : editorMatch ? "editor" : undefined,
+    search: overlaySearch,
+    navigate,
+  });
 
-  // Request global roles once on connect, using any available session id
-  // as a routing target (the bridge handler doesn't actually scope by it).
-  // Without this the Settings → Roles panel stays empty until something else
-  // (a `roles:set`, `session_start`, etc.) triggers a `roles_list`.
-  // See change: fix-pi-flows-end-to-end (Group 5 — global roles).
+  // Request global models once on connect, using any available session id as a
+  // routing target (the bridge handler doesn't actually scope by it). Without
+  // this the model selectors stay empty until something else (`session_start`,
+  // etc.) triggers a `models_list`. Roles are requested by the roles plugin
+  // itself when its settings surface mounts.
+  // See change: fix-pi-flows-end-to-end (Group 5 — global models).
   const globalRefreshRequestedRef = useRef(false);
   useEffect(() => {
     if (status !== "connected" || globalRefreshRequestedRef.current) return;
@@ -1568,7 +1753,7 @@ export default function App() {
     // bridge handler runs in pi; ended sessions have no live WS). Status
     // values: "active" | "idle" | "streaming" — anything but "ended".
     let liveSession: string | undefined;
-    // Prefer a pi session: roles are pi-only and an ACP session refuses them.
+    // Prefer a pi session: an ACP session refuses pi-only requests.
     // See change: add-acp-session-driver.
     for (const [id, s] of sessions) {
       if (s.status === "ended") continue;
@@ -1577,12 +1762,11 @@ export default function App() {
     }
     if (!liveSession) return;
     globalRefreshRequestedRef.current = true;
-    // Both roles and models are GLOBAL in pi-flows / pi-coding-agent. The
-    // bridge re-emits them on session_start, but on a fresh dashboard load
-    // (no new pi sessions starting) the client has no copy. Pull both via
-    // any live session id; the handlers in the bridge use a local sessionId
-    // closure and don't actually scope by it.
-    send({ type: "request_roles", sessionId: liveSession });
+    // Models are GLOBAL in pi-coding-agent. The bridge re-emits them on
+    // session_start, but on a fresh dashboard load (no new pi sessions
+    // starting) the client has no copy. Pull them via any live session id;
+    // the handler in the bridge uses a local sessionId closure and doesn't
+    // actually scope by it.
     send({ type: "request_models", sessionId: liveSession });
   }, [status, sessions, send]);
 
@@ -1647,36 +1831,6 @@ export default function App() {
     if (selectedId && !subscribedRef.current.has(selectedId) && status === "connected") {
       subscribedRef.current.add(selectedId);
       const sid = selectedId;
-      // Resync running subagents whose live timeline is empty: a reconnect gap
-      // may have swallowed their frames downstream of the bridge, so pull the
-      // latest snapshot instead of waiting for completion. No-op server-side
-      // for unknown/finished agents. See change: fix-subagent-live-detail-reliability (D2).
-      {
-        const st = sessionStates.get(sid);
-        if (st) {
-          // De-dup by state.id: a subagent dual-indexed under both its agentId
-          // and its agentSessionId appears twice in .values() as the SAME ref,
-          // so skip the alias to avoid a duplicate resync request (invariant N1).
-          // See change: resolve-subagent-inspector-by-session-id.
-          const seen = new Set<string>();
-          for (const sub of st.subagents.values()) {
-            if (seen.has(sub.id)) continue;
-            seen.add(sub.id);
-            if (sub.status === "running" && (!sub.entries || sub.entries.length === 0)) {
-              send({
-                type: "subagent_resync_request",
-                sessionId: sid,
-                agentId: sub.id,
-                // Requester-scoped like the other two call sites (C5), so a
-                // reconnect resync is not fanned out to every subscriber.
-                // See change: reduce-subagent-details-payload.
-                requestId: randomUuid(),
-                reason: "open",
-              });
-            }
-          }
-        }
-      }
       // Send subscribe with the resolved cursor, enter LOADING, and request
       // models if missing. Extracted so the cache-rehydrate path can call it
       // after the async IndexedDB read resolves.
@@ -1727,7 +1881,7 @@ export default function App() {
   }, [selectedId, send, status]);
 
   // Cold-open subscription for plugin overlay routes is now the claim's
-  // responsibility — each claim (e.g. SubagentPopoutClaim)
+  // responsibility — each claim (e.g. SubagentDetailClaim)
   // subscribes on mount via `usePluginSend({ type: "subscribe", ... })`.
   // See change: add-flow-agent-popout.
 
@@ -1878,6 +2032,9 @@ export default function App() {
   // change: pluginize-flows-via-registry.
 
   const selectedSession = selectedId ? sessions.get(selectedId) : undefined;
+  // The editor pane's folder: live row, else the archived read-only row (the summary
+  // seeds `cwd`, so a restored tab probes with the archived folder, never an empty one).
+  const paneSession = viewedSession(selectedId, sessions, archivedReadOnlyId, archivedSummaryById);
 
   const [researchOpenRequest, setResearchOpenRequest] = useState<ResearchOpenRequest | null>(null);
   const handleOpenResearch = useCallback((cwd: string) => {
@@ -1902,17 +2059,18 @@ export default function App() {
   // recovery link, consumed both directly (composer) and via ModelConfig (the
   // shell-bound `ui:model-selector` primitive). See change: open-empty-model-selector.
   const openProviderSettings = useCallback(() => navigate("/settings/providers"), [navigate]);
+  const { model: currentModel, thinkingLevel: currentThinkingLevel } = currentModelState(selectedSession, selectedState);
   // Neutral model config for the selected session — sourced from
-  // `selectedState.model`/`thinkingLevel`, `modelsMap`, and `favoriteModels`;
+  // live session metadata (transcript fallback), `modelsMap`, and `favoriteModels`;
   // setters emit the existing browser messages. Consumed by the OpenSpec launch
   // dialogs AND by the shell-bound `ui:model-selector` primitive.
   // See changes: openspec-dialog-model-effort-selector,
   // upgrade-model-selector-primitives (design D2).
   const modelConfig = useMemo<ModelConfigValue>(
     () => ({
-      model: selectedState.model ?? selectedSession?.model,
+      model: currentModel,
       models: selectedId ? modelsMap.get(selectedId) : undefined,
-      thinkingLevel: selectedState.thinkingLevel ?? selectedSession?.thinkingLevel,
+      thinkingLevel: currentThinkingLevel,
       favorites: favoriteModels,
       setModel: (label) => {
         const slashIdx = label.indexOf("/");
@@ -1935,7 +2093,7 @@ export default function App() {
       openProviderSettings,
       notify: (message) => showToast(message, "info"),
     }),
-    [selectedId, selectedState.model, selectedState.thinkingLevel, selectedSession?.model, selectedSession?.thinkingLevel, modelsMap, favoriteModels, send, showToast, openProviderSettings, clearResumePickField],
+    [selectedId, currentModel, currentThinkingLevel, modelsMap, favoriteModels, send, showToast, openProviderSettings, clearResumePickField],
   );
   // Per-cwd OpenSpec workflow config — drives which action buttons render.
   // See change: redesign-session-card-and-composer (config-driven-workflow).
@@ -1948,19 +2106,24 @@ export default function App() {
   // Built via `makeToolContext` so the `fileLink` renderer is attached — a
   // hand-built literal here silently loses file-mention linkification with no
   // type error. See change: cleanup-import-cycles (D4b).
-  // Depend on the SELECTED session's `subagents` map, not the whole
+  // Depend on the SELECTED session's `pluginState` map, not the whole
   // `sessionStates` map: any other session's update minted a new context and
   // re-rendered every consumer, replacing the foreground transcript's markdown
-  // DOM. `ToolContext.session` is narrowed to the `subagents`-bearing subset so
+  // DOM. `ToolContext.session` is narrowed to the `pluginState`-bearing subset so
   // the type matches what is actually kept fresh. See change:
-  // fix-long-session-ux-degradation (D7).
-  const selectedSubagents = selectedId ? sessionStates.get(selectedId)?.subagents : undefined;
+  // fix-long-session-ux-degradation (D7), move-subagents-to-plugin (D8).
+  const selectedPluginState = selectedId ? sessionStates.get(selectedId)?.pluginState : undefined;
+  // `canvas` is the scalar ownership slice (key / sourceCallId / chipDeclarationId):
+  // the memo moves only when one of them does, never on a phase/title/version change.
+  // See change: improve-canvas-html-and-url-ux (D8).
+  const canvasScalars = useCanvasToolScalars(selectedId ? canvasMap.get(selectedId) : undefined);
   const toolContext: ToolContext = useMemo(() => makeToolContext({
     cwd: selectedCwd,
     sessionId: selectedId,
-    session: selectedSubagents ? { subagents: selectedSubagents } : undefined,
+    session: selectedPluginState ? { pluginState: selectedPluginState } : undefined,
+    canvas: canvasScalars,
     send,
-  }), [selectedCwd, selectedId, selectedSubagents, send]);
+  }), [selectedCwd, selectedId, selectedPluginState, canvasScalars, send]);
 
   const contextUsageMap = useMemo(
     () => buildContextUsageMap(sessionStates, sessions),
@@ -1988,6 +2151,7 @@ export default function App() {
     handleListFiles,
     // Bridge-owned follow-up buffer mutation senders. See change: rework-mid-turn-prompt-queue.
     removeFollowUpEntry, editFollowUpEntry, promoteFollowUpEntry, clearFollowUpEntries,
+    removeSteeringEntry, clearSteeringEntries,
     markPromptUndelivered,
   } = sessionActions;
   const handleSelectResearchSession = useCallback((sessionId: string) => {
@@ -2106,9 +2270,10 @@ export default function App() {
   // session in the same folder. See change: stop-discarding-known-session-state.
   const handleForkPendingPrompt = useCallback(() => {
     const target = selectedId ? sessions.get(selectedId) : undefined;
-    // Keyboard sibling spawn inherits the source session's agent (no picker).
-    // See change: add-acp-session-driver (D16).
-    if (target) handleSpawnSession(target.cwd, undefined, target.driver === "acp" && target.acpAgentId ? { agent: target.acpAgentId } : undefined);
+    // Keyboard sibling spawn inherits the source session's agent, or for pi its
+    // model + thinking level (no picker).
+    // See changes: add-acp-session-driver (D16), add-spawn-model-choice (D7).
+    if (target) handleSpawnSession(target.cwd, undefined, siblingSpawnOpts(target));
   }, [selectedId, sessions, handleSpawnSession]);
   const handleCollapseStreamingThinking = useCallback(() => {
     if (!selectedId) return;
@@ -2132,6 +2297,9 @@ export default function App() {
   // See change: add-extension-ui-modal.
   const [extensionModuleOpen, setExtensionModuleOpen] = useState<{ sessionId: string; moduleId: string } | null>(null);
   const [extensionModulePickerOpen, setExtensionModulePickerOpen] = useState(false);
+  // Session whose context-breakdown drawer is open (desktop). Open only while it equals the selected
+  // session, so switching sessions closes it. See change: add-context-breakdown-view.
+  const [breakdownDrawerFor, setBreakdownDrawerFor] = useState<string | null>(null);
 
   // Built-in slash commands the dashboard handles natively. If an extension
   // pushes a module whose `command` matches one of these, we drop the module
@@ -2295,6 +2463,36 @@ export default function App() {
   // session list changes. See change: add-session-tags.
   const allTags = useMemo(() => allTagsInUse(Array.from(sessions.values())), [sessions]);
 
+  // Connection-menu "Access" group: Remote access (opens Settings › Security & access › Remote access) + Install as app.
+  // See change: declutter-sidebar-header; settings-hotfix (task 9.12: the dialog is retired).
+  const accessItems: AccessItem[] = [
+    {
+      id: "remote-access",
+      label: i18nT("connection.remoteAccess", undefined, "Remote access"),
+      sublabel: remoteAccess.label.replace(/^Remote access: /, ""),
+      icon: mdiAccessPointNetwork,
+      testId: "tunnel-btn",
+      tone: remoteAccess.tone,
+      opensDialog: true,
+      onSelect: (trigger) => {
+        openRemoteAccess(navigate, {}, trigger);
+      },
+    },
+    ...(installPrompt.canInstall && !installPrompt.isInstalled
+      ? [
+          {
+            id: "install-app",
+            label: i18nT("packages.installApp", undefined, "Install app"),
+            icon: mdiDownload,
+            testId: "install-btn",
+            onSelect: () => {
+              void installPrompt.prompt().catch(logRejection("App.installPrompt"));
+            },
+          },
+        ]
+      : []),
+  ];
+
   const sessionList = (
     <SessionList
       sessions={Array.from(sessions.values())}
@@ -2311,6 +2509,7 @@ export default function App() {
       sessionOrderMap={sessionOrderMap}
       endedTotalsMap={endedTotalsMap}
       pagedCount={pagedCount}
+      lookupOnlyIds={lookupOnlyIds}
       pageReplyGen={pageReplyGen}
       pageExhausted={pageExhausted}
       connected={status === "connected"}
@@ -2346,6 +2545,7 @@ export default function App() {
       onArchiveSession={handleArchiveSession}
       onUnarchiveSession={handleUnarchiveSession}
       archivedCountMap={archivedCountMap}
+      archiveKeyPlatform={pathKeyPlatform}
       onSpawnSession={handleSpawnSession}
       onRequestNewSession={manualSpawn.requestNewSession}
       connectionGeneration={connectionGeneration}
@@ -2416,7 +2616,7 @@ export default function App() {
       resumeErrors={resumeErrors}
       onDismissResumeError={(id) => setResumeErrors((prev) => { const next = new Map(prev); next.delete(id); return next; })}
       headerExtra={
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1">
           {launchSource !== null && launchSource !== "electron" && <PiUpdateBadge />}
           {launchSource === "electron" && (
             <Suspense fallback={null}>
@@ -2424,6 +2624,9 @@ export default function App() {
             </Suspense>
           )}
           <ServerSelector
+            remoteAccess={{ tone: remoteAccess.tone, state: remoteAccess.state, pending: remoteAccess.pending }}
+            accessItems={accessItems}
+            servers={discoveredServers}
             currentHost={currentServerHost}
             currentPort={currentServerPort}
             connected={status === "connected"}
@@ -2543,7 +2746,30 @@ export default function App() {
 
   // Live-selection aliases, captured BEFORE the shadowing block below.
   const liveSelectedId = selectedId;
+  useEffect(() => {
+    setBreakdownDrawerFor((open) => (open === selectedId ? open : null));
+  }, [selectedId]);
+  // A state reset drops the breakdown: close the drawer so the next frame does not reopen it.
+  const hasSelectedBreakdown = !!selectedState.contextBreakdown;
+  useEffect(() => {
+    if (!hasSelectedBreakdown) setBreakdownDrawerFor(null);
+  }, [hasSelectedBreakdown]);
+  const closeBreakdownDrawer = useCallback(() => setBreakdownDrawerFor(null), []);
   const liveSelectedHistory = selectedHistory;
+  // Composer dock accordion: ONE open lane for the live selection, reset to
+  // collapsed on every selection change, never auto-expanded.
+  // See change: add-composer-dock (task 2.2).
+  const dockAccordion = useDockAccordion(liveSelectedId);
+  // Side thread (`/btw`): shared by the dock lane and the main composer. Both are `undefined`
+  // for a session without the `btw` capability. See change: add-btw-side-thread (task 5.4).
+  const btwSurface = useBtwSurface({
+    sessionId: liveSelectedId,
+    capable: (liveSelectedId ? sessions.get(liveSelectedId)?.capabilities?.btw : undefined) === 1,
+    state: liveSelectedId ? sessionStates.get(liveSelectedId)?.btw : undefined,
+    send,
+    openLane: dockAccordion.openLane,
+    setOpenLane: dockAccordion.setOpenLane,
+  });
 
   // Session chat, parameterised by session id so a FROZEN underlay can render a
   // session that is not the live selection. The four `selected*` names below
@@ -2558,10 +2784,11 @@ export default function App() {
     // the fetched summary. The synthesized session NEVER feeds the composer
     // (`readOnly` gates it off below).
     const readOnly = !frozen && selectedId === archivedReadOnlyId;
-    const archivedSummary = readOnly ? archivedSummaryById.get(selectedId) : undefined;
-    const selectedSession =
-      sessions.get(selectedId) ??
-      (archivedSummary ? archivedSummaryToSession(archivedSummary) : undefined);
+    // The URL says "read-only archived open" (`?archived=1`): the header drops every
+    // mutating control even if the id became live meanwhile (D1).
+    const archivedView = selectedId === archivedReadOnlyId;
+    const selectedSession = viewedSession(selectedId, sessions, readOnly ? archivedReadOnlyId : undefined, archivedSummaryById);
+    const headerSession = viewedSession(selectedId, sessions, archivedView ? archivedReadOnlyId : undefined, archivedSummaryById);
     const selectedCwd = selectedSession?.cwd;
     const selectedState = sessionStates.get(selectedId) ?? createInitialState();
     // Reconciled composer liveness: the server session status is authoritative when
@@ -2594,18 +2821,47 @@ export default function App() {
     return (
     <div className="flex-1 flex flex-col min-w-0 h-full">
       {connectionBanner}
+      {embed && !frozen && (
+        <div className="flex justify-end border-b border-[var(--border-primary)] px-2 py-1">
+          <EmbedExit navigate={navigate} />
+        </div>
+      )}
+      {archivedView && !headerSession ? (
+        // Archived summary still loading / failed: a header-sized placeholder, never the
+        // empty `SessionHeader` branch ("No session selected"). See D1b.
+        <div
+          className="px-4 py-2 border-b border-[var(--border-primary)] text-sm text-[var(--text-tertiary)]"
+          data-testid="archived-header-placeholder"
+        >
+          {archivedSummaryFailed.has(selectedId)
+            ? t("session.archivedUnavailable", undefined, "Archived session unavailable")
+            : t("session.archivedLoading", undefined, "Loading archived session…")}
+        </div>
+      ) : (
       <SessionHeader
         hideLayoutSwitch
-        session={sessions.get(selectedId)}
+        session={headerSession}
         state={selectedState}
-        onRename={handleRenameSession}
+        onRename={archivedView ? undefined : handleRenameSession}
         allTags={allTags}
-        onSetTags={selectedId ? (tags) => handleSetSessionTags(selectedId, tags) : undefined}
-        onSeekToCard={selectedId ? () => seekToCard(selectedId) : undefined}
+        onSetTags={selectedId && !archivedView ? (tags) => handleSetSessionTags(selectedId, tags) : undefined}
+        onSeekToCard={selectedId && !archivedView ? () => seekToCard(selectedId) : undefined}
         showBack
         onBack={goBack}
-        onResume={!readOnly && selectedId ? (mode) => handleResumeSession(selectedId, mode) : undefined}
-        mobileActions={isMobile ? {
+        onResume={!readOnly && !archivedView && selectedId ? (mode) => handleResumeSession(selectedId, mode) : undefined}
+        contextUsage={selectedContextUsage}
+        showContextRing={selectedSession?.displayPrefsOverride?.contextUsageBar ?? displayPrefs?.contextUsageBar ?? true}
+        renderViewMenu={selectedSession && !readOnly && selectedCwd && selectedId ? ({ iconOnly }) => (
+          <Suspense fallback={null}>
+            <ChatViewMenu
+              sessionId={selectedId}
+              iconOnly={iconOnly}
+              currentOverride={selectedSession?.displayPrefsOverride ?? undefined}
+              send={(msg) => send({ type: "setSessionDisplayPrefs", sessionId: selectedId, override: msg.override })}
+            />
+          </Suspense>
+        ) : undefined}
+        mobileActions={isMobile && archivedView ? { onRefresh: () => handleRefreshChat(selectedId) } : isMobile ? {
           openspecChanges: selectedCwd ? openspecMap.get(selectedCwd)?.changes : undefined,
           onArchive: () => handleArchiveSession(selectedId),
           onResume: (mode) => handleResumeSession(selectedId, mode),
@@ -2618,15 +2874,12 @@ export default function App() {
         } : undefined}
         commands={selectedCommands}
         onSendPrompt={wrappedHandleSend}
-        openspecChanges={selectedCwd ? openspecMap.get(selectedCwd)?.changes : undefined}
-        onAttachProposal={(changeName) => handleAttachProposal(selectedId, changeName)}
-        onDetachProposal={() => handleDetachProposal(selectedId)}
-        onReadArtifact={selectedCwd ? (changeName, artifactId) => openArtifact(selectedCwd, changeName, artifactId) : undefined}
         hasFileChanges={selectedState.hasFileChanges}
         onOpenDiffView={() => navigate(buildSessionDiffUrl(selectedId))}
         onOpenExtensionModulePicker={() => setExtensionModulePickerOpen(true)}
         onRefresh={() => handleRefreshChat(selectedId)}
       />
+      )}
       {/* This chain reads LIVE route matches and is still load-bearing: on
           desktop `/session/:id/diff` and the `/folder/:cwd/pi-resources`
           redirect reach their surface through here, because `ShellContent`
@@ -2656,6 +2909,10 @@ export default function App() {
         <DirectorySettings
           cwd={folderSettingsCwd}
           page={folderSettingsPage}
+          sub={folderSettingsSub}
+          groupByPrefs={groupByPrefs}
+          onSetFolderGroupBy={(path, mode) => send({ type: "set_folder_group_by", path, mode })}
+          folderActions={folderActionsFor(folderSettingsCwd)}
           onBack={goBack}
         />
       ) : !frozen && openspecPreviewMatch && openspecPreviewCwd && openspecPreviewParams ? (
@@ -2681,6 +2938,8 @@ export default function App() {
           <FileDiffView sessionId={diffSessionId} onBack={goBack} />
         </Suspense>
       ) : (
+        <div className="flex flex-1 min-h-0 min-w-0">
+        <div className="flex flex-1 flex-col min-h-0 min-w-0">
         <SessionSplitView
           chat={
             <>
@@ -2750,7 +3009,7 @@ export default function App() {
             {selectedSession && <TerminalLimitNotice cwd={selectedSession.cwd} inline />}
             <SessionAssetsProvider assets={selectedSession?.assets}>
             <ThinkingTranslationProvider sessionId={selectedId} ws={ws} connected={status === "connected"}>
-            <ChatView ref={chatViewRef} sessionId={selectedId} state={selectedState} toolContext={toolContext} onRespondToUi={handleRespondToUi} onPromptResync={requestPromptResync} onAbort={handleAbort} onForceKill={handleForceKill} onForkFromMessage={selectedId ? handleForkFromMessage : undefined} onUndoLast={!frozen && !readOnly && selectedId === liveSelectedId && undoAvailabilityRef.current ? handleUndoLast : undefined} onClearUndoPending={handleClearUndoPending} onRetryPendingPrompt={selectedId ? handleRetryPendingPrompt : undefined} onForkPendingPrompt={selectedId ? handleForkPendingPrompt : undefined} onCloseInlineTerminal={selectedId ? handleCloseInlineTerminalForSelected : undefined} pendingSteering={selectedSession?.pendingQueues?.steering ?? EMPTY_STEERING} loadingHistory={selectedId ? loadingHistory.get(selectedId) ?? false : false} retainedTranscript={selectedSession?.retainedTranscript} replayInFlight={selectedId ? replayInFlight.get(selectedId) ?? false : false} historyGap={selectedId ? historyGaps.get(selectedId) : undefined} onLoadEarlier={selectedId ? handleLoadEarlier : undefined} historySpliceRev={historySpliceRev} onCollapseStreamingThinking={selectedId ? handleCollapseStreamingThinking : undefined} historyPhase={selectedHistoryPhase?.phase ?? "idle"} historyStartedAt={selectedHistoryPhase?.startedAt} onRetryHistory={selectedId ? handleRetryHistory : undefined} />
+            <ChatView ref={chatViewRef} sessionId={selectedId} state={selectedState} toolContext={toolContext} transcriptLinks onRespondToUi={handleRespondToUi} onPromptResync={requestPromptResync} onAbort={handleAbort} onForceKill={handleForceKill} onForkFromMessage={selectedId ? handleForkFromMessage : undefined} onUndoLast={!frozen && !readOnly && selectedId === liveSelectedId && undoAvailabilityRef.current ? handleUndoLast : undefined} onClearUndoPending={handleClearUndoPending} onRetryPendingPrompt={selectedId ? handleRetryPendingPrompt : undefined} onForkPendingPrompt={selectedId ? handleForkPendingPrompt : undefined} onCloseInlineTerminal={selectedId ? handleCloseInlineTerminalForSelected : undefined} pendingSteering={selectedSession?.pendingQueues?.steering ?? EMPTY_STEERING} onCancelSteer={selectedId ? removeSteeringEntry : undefined} onClearSteers={selectedId ? clearSteeringEntries : undefined} loadingHistory={selectedId ? loadingHistory.get(selectedId) ?? false : false} retainedTranscript={selectedSession?.retainedTranscript} replayInFlight={selectedId ? replayInFlight.get(selectedId) ?? false : false} historyGap={selectedId ? historyGaps.get(selectedId) : undefined} onLoadEarlier={selectedId ? handleLoadEarlier : undefined} historySpliceRev={historySpliceRev} onCollapseStreamingThinking={selectedId ? handleCollapseStreamingThinking : undefined} historyPhase={selectedHistoryPhase?.phase ?? "idle"} historyStartedAt={selectedHistoryPhase?.startedAt} onRetryHistory={selectedId ? handleRetryHistory : undefined} />
             </ThinkingTranslationProvider>
             </SessionAssetsProvider>
           </ErrorBoundary>
@@ -2792,94 +3051,69 @@ export default function App() {
               });
             } : undefined}
           />
-          {/* Context strip above the composer card: OpenSpec refresh + View
-              menu + session-action groups (relocated from the retired
-              StatusBar model row). Read-only archived open hides it with the
-              rest of the composer (archive-sessions-lazy-load). */}
-          {/* Anchor for the floating canvas chip tray: 0 height, no gap unit, so it
-              leaves the pane's flex budget untouched. Live stack only — a frozen
-              underlay never anchors it. See change: fix-canvas-chip-tray-overlay. */}
+          {/* Plan strip above the dock: the dock's negative bottom margin tucks it
+              into the composer card, so rendering the strip between the two used to
+              hide the strip's own header behind the dock. See change: add-composer-dock. */}
+          {selectedSession && <SessionPlanStrip key={selectedId} session={selectedSession} messages={selectedState.messages}
+            connectionGeneration={connectionGeneration} canLoadResearch={!frozen && status === "connected"} />}
+          {/* Canvas chip slot: content height (0 px while empty), inset `mx-5` like
+              the dock, directly above it. CanvasDriver portals the chip tray in, so
+              chips sit inside the chat column and the transcript shrinks to make
+              room (never covered). Not aria-hidden: it holds interactive chips. Live
+              stack only — a frozen underlay never provides it (→ fixed fallback).
+              See change: fix-chat-transcript-layout (D5); was fix-canvas-chip-tray-overlay. */}
           {!frozen && !readOnly && (
             <div
-              aria-hidden
               data-testid="composer-stack-anchor"
-              className="h-0 shrink-0"
+              className="shrink-0 mx-5"
               ref={setComposerAnchor}
             />
           )}
-          {selectedSession && !readOnly && (
-            <div
-              /* `shrink-0`: thin furniture row — cannot compress below its content,
-                 so absorbing a pane height deficit here would clip it rather than
-                 shrink it. See change: fix-quota-widget-clipping. */
-              className="flex items-center gap-2 flex-wrap px-3 pt-2 text-xs shrink-0"
-              data-testid="composer-context-strip"
-            >
-              {selectedCwd && (
-                <>
-                  <StatusBarRefreshButton cwd={selectedCwd} onRefresh={handleOpenSpecRefresh} />
-                  {selectedId && (
-                    <Suspense fallback={null}>
-                      <ChatViewMenu
-                        sessionId={selectedId}
-                        currentOverride={selectedSession?.displayPrefsOverride ?? undefined}
-                        send={(msg) => send({ type: "setSessionDisplayPrefs", sessionId: selectedId, override: msg.override })}
-                      />
-                    </Suspense>
-                  )}
-                </>
-              )}
-              <ComposerSessionActions
-                session={selectedSession}
-                changes={selectedCwd ? openspecMap.get(selectedCwd)?.changes : undefined}
-                openspecHasDir={selectedCwd ? openspecMap.get(selectedCwd)?.hasOpenspecDir : undefined}
-                openspecPending={selectedCwd ? openspecMap.get(selectedCwd)?.pending : undefined}
-                openspecReadiness={selectedCwd ? openspecMap.get(selectedCwd)?.readiness : undefined}
-                onSendPrompt={(text, images) => wrappedHandleSend(text, images)}
-                onReadArtifact={selectedCwd ? (changeName, artifactId) => openArtifact(selectedCwd, changeName, artifactId) : undefined}
-                onBulkArchive={selectedCwd ? () => handleBulkArchive(selectedCwd) : undefined}
-                allSessions={Array.from(sessions.values())}
-                showGitInfo={true}
-                openspecConfig={openspecConfig}
-                /* Attach / detach from the change chip, same sources as the
-                   session card; working = streaming ∨ retrying (D9).
-                   See change: redesign-composer-session-strip. */
-                onAttach={(changeName) => handleAttachProposal(selectedSession.id, changeName)}
-                onDetach={() => handleDetachProposal(selectedSession.id)}
-                groups={selectedCwd ? openspecGroupsMap.get(selectedCwd)?.groups : undefined}
-                assignments={selectedCwd ? openspecGroupsMap.get(selectedCwd)?.assignments : undefined}
-                working={isComposerWorking(composerStatus, retrySessionIds.has(selectedSession.id))}
-              />
-            </div>
-          )}
+          {/* Composer dock: the session's live context (Processes, Changes, OpenSpec,
+              Queue, Context lanes + the YOLO footer) directly above the composer card,
+              replacing the context strip, StatusBar, QueuePanel and YoloComposerStrip.
+              `composer-stack-anchor` (the canvas chip slot) sits directly above it, so
+              chips sit on the dock's top edge, or the card's when no dock renders. The follow-up
+              queue is DISPLAY-ONLY plus bridge-owned mutation senders (Edit/Remove/Promote/
+              Clear all); `pendingQueues.followUp` is normalised inside the lanes hook.
+              See change: add-composer-dock (task 8.1). */}
           {!readOnly && (
             <>
-          <StatusBar
-            status={composerStatus}
-            currentTool={selectedState.currentTool}
-            streamingText={selectedState.streamingText || undefined}
+          <ComposerDockHost
+            session={selectedSession}
+            state={selectedState}
+            cwd={selectedCwd}
+            working={isComposerWorking(composerStatus, retrySessionIds.has(selectedId))}
+            live={!frozen}
+            openLane={frozen ? null : dockAccordion.openLane}
+            onOpenLaneChange={frozen ? NOOP_OPEN_LANE : dockAccordion.setOpenLane}
+            columnEl={frozen ? null : composerAnchor?.parentElement ?? null}
+            onKillProcess={(pgid) => handleKillProcess(selectedId, pgid)}
+            onShowTool={(toolCallId) => chatViewRef.current?.scrollToTool(toolCallId)}
+            onNavigateToSession={handleSelect}
+            allSessions={Array.from(sessions.values())}
+            onShutdownSession={handleShutdownSession}
+            onReview={() => navigate(buildSessionDiffUrl(selectedId))}
+            changes={selectedCwd ? openspecMap.get(selectedCwd)?.changes : undefined}
+            openspecHasDir={selectedCwd ? openspecMap.get(selectedCwd)?.hasOpenspecDir : undefined}
+            openspecPending={selectedCwd ? openspecMap.get(selectedCwd)?.pending : undefined}
+            openspecReadiness={selectedCwd ? openspecMap.get(selectedCwd)?.readiness : undefined}
+            openspecConfig={openspecConfig}
+            groups={selectedCwd ? openspecGroupsMap.get(selectedCwd)?.groups : undefined}
+            assignments={selectedCwd ? openspecGroupsMap.get(selectedCwd)?.assignments : undefined}
+            onSendPrompt={(text, images) => wrappedHandleSend(text, images)}
+            onAttach={(changeName) => handleAttachProposal(selectedId, changeName)}
+            onDetach={() => handleDetachProposal(selectedId)}
+            onReadArtifact={selectedCwd ? (changeName, artifactId) => openArtifact(selectedCwd, changeName, artifactId) : undefined}
+            onRefresh={selectedCwd ? () => handleOpenSpecRefresh(selectedCwd) : undefined}
+            onEditFollowUp={editFollowUpEntry}
+            onRemoveFollowUp={removeFollowUpEntry}
+            onPromoteFollowUp={promoteFollowUpEntry}
+            onClearFollowUps={() => clearFollowUpEntries("all")}
+            btw={frozen ? undefined : btwSurface.lane}
+            canvasChip={frozen ? null : canvasMap.get(selectedId)?.chip}
+            showChangesLane={!!selectedSession?.gitWorktree}
           />
-          {/* Pi-native follow-up queue — DISPLAY-ONLY (cycle with ↑/↓).
-              Mutation controls (clear / edit / promote / remove) removed:
-              pi's ExtensionAPI doesn't expose queue mutation; the previous
-              implementation called fictional `clearFollowUpQueue` and
-              corrupted pi's queue with append-duplicates. Empirical test:
-              /tmp/pi-queue-experiment.mjs. See change:
-              unify-status-banner-and-terminal-limit-stop. */}
-          {/* Tolerant read of the follow-up wire shape: normalise legacy
-              `string[]` and current `{text,imageCount}[]` to ONE shape before
-              the queue surface sees it. See change: fix-bridge-followup-image-drop (D2b). */}
-          <QueuePanel
-            followUp={normalizeFollowUpEntries(selectedSession?.pendingQueues?.followUp)}
-            onEdit={(index, text) => editFollowUpEntry(index, text)}
-            onRemove={removeFollowUpEntry}
-            onPromote={promoteFollowUpEntry}
-            onClearAll={() => clearFollowUpEntries("all")}
-          />
-          {/* Active-YOLO strip directly above the composer. See change: fix-yolo-indicator-overflow. */}
-          <YoloComposerStrip cwd={selectedSession?.cwd} />
-          {selectedSession && <SessionPlanStrip key={selectedId} session={selectedSession} messages={selectedState.messages}
-            connectionGeneration={connectionGeneration} canLoadResearch={!frozen && status === "connected"} />}
           <CommandInput
             commands={selectedCommands}
             onSend={wrappedHandleSend}
@@ -2887,6 +3121,8 @@ export default function App() {
             fileResults={fileResults}
             disabled={false}
             sessionStatus={composerStatus}
+            currentTool={selectedState.currentTool}
+            streamingText={selectedState.streamingText || undefined}
             retrying={selectedState.retryState !== undefined}
             onAbort={handleAbort}
             onForceKill={handleForceKill}
@@ -2918,7 +3154,7 @@ export default function App() {
             onToggleFavorite={(label, makeFavorite) =>
               send({ type: makeFavorite ? "favorite_model" : "unfavorite_model", label })
             }
-            thinkingLevel={endedPick?.thinkingLevel ?? selectedState.thinkingLevel ?? selectedSession?.thinkingLevel}
+            thinkingLevel={endedPick?.thinkingLevel ?? currentThinkingLevel}
             onSelectModel={(modelStr) => {
               // Ended session: no bridge to `set_model` — remember the pick; it
               // rides the resuming prompt. See change: redesign-directory-home-split.
@@ -2945,8 +3181,10 @@ export default function App() {
             onRefreshModels={() => selectedId && send({ type: "request_models", sessionId: selectedId })}
             onOpenProviderSettings={openProviderSettings}
             modelRefreshErrors={modelRefreshErrorsMap.get(selectedId)}
-            contextUsage={showContextBar ? selectedContextUsage : undefined}
-            contextCacheRead={selectedState.turnStats.at(-1)?.cacheRead}
+            contextUsage={showContextBar && !isMobile ? selectedContextUsage : undefined}
+            contextBreakdown={selectedState.contextBreakdown}
+            onOpenContextBreakdown={!isMobile && !frozen && selectedId ? () => setBreakdownDrawerFor(selectedId) : undefined}
+            btw={frozen ? undefined : btwSurface.composer}
             onCompact={interactive && selectedSession && selectedSession.driver !== "acp" ? () => handleSend("/compact") : undefined}
           />
             </>
@@ -3014,6 +3252,17 @@ export default function App() {
             </>
           }
         />
+        </div>
+        {!isMobile && !frozen && breakdownDrawerFor === selectedId && selectedState.contextBreakdown && selectedContextUsage && (
+          <Suspense fallback={null}>
+            <ContextBreakdownDrawer
+              breakdown={selectedState.contextBreakdown}
+              usage={selectedContextUsage}
+              onClose={closeBreakdownDrawer}
+            />
+          </Suspense>
+        )}
+        </div>
       )}
     </div>
     );
@@ -3060,6 +3309,22 @@ export default function App() {
 
   const allSessionsList = useMemo(() => Array.from(sessions.values()), [sessions]);
 
+  // The setup flow (start page, Settings "Get started") reads pinned / workspace folders and the Add
+  // folder write path from here. See change: redesign-settings-ux-and-onboarding (task 17.2).
+  useEffect(() => {
+    const workspaceFolders = workspaces.flatMap((w) => w.folders);
+    publishSetupEnv({
+      pinned: pinnedDirectories,
+      workspaceFolderCount: workspaceFolders.length,
+      firstFolder: pinnedDirectories[0] ?? workspaceFolders[0],
+      pinFolder: (dirPath, piTrust) => {
+        setPinnedDirectories((prev) => (prev.includes(dirPath) ? prev : [...prev, dirPath]));
+        send({ type: "pin_directory", path: dirPath, piTrust });
+      },
+      startSession: (cwd) => handleSpawnSession(cwd),
+    });
+  }, [pinnedDirectories, workspaces, send, handleSpawnSession]);
+
   // Bare `/folder/:encodedCwd` directory home page (design D2).
   // Rendered in BOTH the desktop and mobile chains. No eligibility guard: any
   // groupable cwd renders. See change: add-directory-home-page,
@@ -3077,6 +3342,7 @@ export default function App() {
         onPin={(dirPath, piTrust) => {
           setPinnedDirectories((prev) => (prev.includes(dirPath) ? prev : [...prev, dirPath]));
           send({ type: "pin_directory", path: dirPath, piTrust });
+          showToast(`Added ${dirPath.replace(/\/+$/, "").split("/").pop() || dirPath}. ${piTrust ? "pi is trusted there." : "pi is not trusted there."}`, "success");
         }}
         onAddFolderToWorkspace={(id, path, piTrust) => send({ type: "add_folder_to_workspace", id, path, piTrust })}
         onCreateWorkspace={(name) => send({ type: "create_workspace", name })}
@@ -3113,6 +3379,10 @@ export default function App() {
         onWorktreeSpawnAbort={clearSpawningCwd}
         onWorktreeSpawned={(path) => void maybeAutoInitWorktreeOnSpawn(path)}
         onOpenSettings={(c) => navigate(buildFolderSettingsUrl(c))}
+        onOpenPinDialog={() => setPinDialogOpen(true)}
+        onOpenRemoteAccessDialog={() => openRemoteAccess(navigate, { scroll: "pair-a-device" })}
+        pinnedCount={pinnedDirectories.length}
+        totalSessionCount={allSessionsList.length}
         researchOpen={opts?.research === true}
       />
       </Suspense>
@@ -3149,6 +3419,13 @@ export default function App() {
   // `sessionDetail`) is the next step, and is required before an overlay
   // launched from `/session/:id` can show that session behind the scrim.
   // See change: add-route-backed-overlay-dialogs.
+  const sessionRouteView: SessionRouteView = {
+    status: sessionRoute.status,
+    canonicalId: sessionRoute.canonicalId,
+    candidates: sessionRoute.candidates,
+    lookupFailed: sessionRoute.lookupFailed,
+    onRetry: sessionRoute.retry,
+  };
   const shellRenderers: Omit<ShellContentRenderers, "renderSession"> = {
     renderOpenSpecBoard: (cwd) => renderOpenSpecBoardView(cwd),
     renderArchive: (cwd, deepLink) => <ArchiveBrowserView cwd={cwd} onBack={goBack} sessions={archiveSessionList} deepLink={deepLink} />,
@@ -3162,8 +3439,16 @@ export default function App() {
       <PiResourceFileRoute filePath={filePath} title={title} onBack={goBack} />
     ),
     renderPiResourcesRedirect: (cwd) => <Redirect to={buildFolderSettingsUrl(cwd, "add-ons")} replace />,
-    renderFolderSettings: (cwd, page) => (
-      <DirectorySettings cwd={cwd} page={page} onBack={goBack} />
+    renderFolderSettings: (cwd, page, sub) => (
+      <DirectorySettings
+        cwd={cwd}
+        page={page}
+        sub={sub}
+        groupByPrefs={groupByPrefs}
+        onSetFolderGroupBy={(path, mode) => send({ type: "set_folder_group_by", path, mode })}
+        folderActions={folderActionsFor(cwd)}
+        onBack={goBack}
+      />
     ),
     renderOpenSpecPreview: (cwd, changeName, artifactId) => (
       <OpenSpecPreview
@@ -3193,21 +3478,30 @@ export default function App() {
       />
     ),
     renderFolderHome: (cwd) => renderDirectoryHome(cwd),
+    renderSessionNotFound: ({ id, candidates, lookupFailed, onRetry }) => (
+      <SessionNotFound id={id} candidates={candidates} lookupFailed={lookupFailed} onRetry={onRetry} />
+    ),
     // Legacy `/folder/:cwd/research`: desktop opens the folder split with the
     // research TAB active; mobile keeps the same workspace, stacked vertically.
     // Never a standalone full page. See change: research-panel-in-split.
     renderResearch: (cwd) => renderDirectoryHome(cwd, { research: true }),
-    renderLanding: () => (
+    // Embed: desktop shows the embed home in the content area; the mobile list
+    // panel already shows it, so the (off-screen) detail panel renders nothing
+    // rather than a second copy.
+    renderLanding: (frozen) => embed ? (isMobile ? null : <EmbedHome navigate={navigate} />) : (
       <LandingPage
         providersReady={providersReady.ready}
         anthropicAuthenticated={providersReady.anthropicAuthenticated}
         onCreateProject={(name) => createProjectAndPin(name, { send, setPinned: setPinnedDirectories })}
         pinnedCount={pinnedDirectories.length}
         sessionsCount={sessions.size}
+        totalSessionCount={allSessionsList.length}
         firstPinnedCwd={pinnedDirectories[0] ?? null}
         onOpenPinDialog={() => setPinDialogOpen(true)}
+        onOpenRemoteAccessDialog={() => openRemoteAccess(navigate, { scroll: "pair-a-device" })}
         onSpawnSession={handleSpawnSession}
         navigate={navigate}
+        frozen={frozen}
       />
     ),
   };
@@ -3231,9 +3525,10 @@ export default function App() {
     (text, variant, opts) => showToastRef.current(text, variant, opts),
     [],
   );
+  const runtimePluginNames = useRuntimePluginNames();
   const pluginNames = useMemo(
-    () => Object.fromEntries(PLUGIN_REGISTRY.map((e) => [e.manifest.id, e.manifest.displayName])),
-    [],
+    () => ({ ...runtimePluginNames, ...Object.fromEntries(PLUGIN_REGISTRY.map((e) => [e.manifest.id, e.manifest.displayName])) }),
+    [runtimePluginNames],
   );
   const cardSectionsContextValue = useMemo<CardSectionsContextValue>(
     () => ({ prefs: cardSections, send, connected: ws !== null, showToast: stableShowToast, folderListMode: configFolderListMode, pluginNames }),
@@ -3267,7 +3562,27 @@ export default function App() {
   // Access-grant dialog (S1/S2): one instance, mounted in BOTH returns like
   // `firstLaunchModal`. Also owns the prompt capability's lifecycle.
   // See change: add-access-grant-dialog.
-  const grantPromptHost = <GrantPromptHost onMessage={onMessage} send={send} ws={ws} />;
+  // The session's own folder for the prompt body: the one session whose cwd lies in the denied project.
+  const sessionFolderFor = (p: { groupRoot?: string; subject: string }): string | undefined => {
+    const root = p.groupRoot ?? p.subject;
+    const cwds = [...new Set([...sessions.values()].map((x) => x.cwd).filter((c): c is string => typeof c === "string" && (c === root || c.startsWith(`${root}/`))))];
+    if (cwds.length !== 1) return undefined;
+    return cwds[0] === root ? "the project folder" : cwds[0].slice(root.length + 1);
+  };
+  const grantPromptHost = <GrantPromptHost onMessage={onMessage} send={send} ws={ws} sessionFolderFor={sessionFolderFor} />;
+  // Provisioning dialog: beside the grant host (which owns the capability).
+  // See change: add-access-provisioning.
+  const provisionPromptHost = (
+    <Suspense fallback={null}>
+      <ProvisionPromptHost onMessage={onMessage} send={send} ws={ws} />
+    </Suspense>
+  );
+  // Pipeline-trust approval dialog, beside the provisioning host. See change: dashboard-grant-pipeline-trust.
+  const pipelineTrustHost = (
+    <Suspense fallback={null}>
+      <PipelineTrustHost />
+    </Suspense>
+  );
   // Pairing approval dialog: mounted beside the grant host in BOTH returns.
   // See change: add-pairing-approval-dialog.
   const pairingApprovalHost = (
@@ -3300,18 +3615,17 @@ export default function App() {
         useSessionInteractiveRequests={(sid) =>
           sessionStates.get(sid)?.interactiveRequests ?? EMPTY_INTERACTIVE_REQUESTS
         }
-        useSessionSubagents={(sid) =>
-          // Upcast `Map<string, SubagentState>` to `ReadonlyMap<string, SubagentStateSnapshot>`.
-          // `SubagentState` is structurally compatible with `SubagentStateSnapshot` but TS
-          // can't bridge the `Record<string, unknown>` index-signature requirement directly,
-          // so we route the cast through `unknown`. Plugins downcast at their boundary.
-          ((sessionStates.get(sid)?.subagents ?? EMPTY_SUBAGENTS_MAP) as unknown as ReadonlyMap<string, SubagentStateSnapshot>)
-        }
+        useSessionPluginState={(pluginId, sid) => sessionStates.get(sid)?.pluginState.get(pluginId)}
         connectionStatus={
           status === "connected" || status === "connecting" ? status : "disconnected"
         }
         t={t}
         language={language}
+        showToast={showPluginToast}
+        requestSurface={requestPluginDockSurface}
+        // Plugins read the shell's environment detection (stable module hook).
+        // See change: add-electron-local-agent-browser (task 4.00).
+        useClientEnvironment={useClientEnvironment}
       >
       <EmbeddedAppShellProvider shell={embeddedAppShell}>
       <FolderMenuProvider>
@@ -3327,7 +3641,8 @@ export default function App() {
         }>
           <SplitWorkspaceProvider
             sessionId={selectedId ?? ""}
-            cwd={selectedSession?.cwd ?? ""}
+            cwd={paneSession?.cwd ?? ""}
+            cwdUnavailable={!!selectedId && archivedSummaryFailed.has(selectedId)}
             onSelectSession={handleSelectResearchSession}
             sessionCosts={sessionCosts}
             orientation={isMobile ? "v" : "h"}
@@ -3369,6 +3684,12 @@ export default function App() {
               {/* Non-modal "waiting for file access" toast (own tray, both layouts).
                   See change: ask-agent-file-access-in-chat. */}
               <FileAccessToastHost sessions={sessions} selectedId={selectedId} onOpen={handleSelect} />
+              {/* Plugin toast tray (`useShellToast()`), own tray, both layouts. See change: redesign-kb-folder-page-and-stale-resolver. */}
+              <PluginToastHost />
+              {/* The ONE banner column + the add-ons run banner feed, outside both shells.
+                  See change: addons-queue-strip-and-result-banners. */}
+              <NotificationStackHost />
+              <PackageRunBannerHost />
               {/* Return pill for embedded plugin apps (both layouts). See change: add-plugin-app-host. */}
               <EmbeddedAppReturnPill />
               {/* Always-mounted zero-UI plugin hosts (e.g. the browser relay feed),
@@ -3380,6 +3701,12 @@ export default function App() {
                   add-editor-pane-file-handlers (D5). */}
               <Suspense fallback={null}>
                 <FileHandlerLayer />
+              </Suspense>
+              {/* ONE page-level unsaved-edits dialog for every leave point (session switch,
+                  pane close, tab close): outside every provider so folder panes are covered.
+                  See change: fix-file-link-editor-routing (D3). */}
+              <Suspense fallback={null}>
+                <UnsavedChangesHost />
               </Suspense>
               {/* D22 sign-in dialog: ONE instance for every layout branch (it is
                   `fixed inset-0`, so it need not sit inside the banner slots,
@@ -3400,6 +3727,12 @@ export default function App() {
     </ApiContext.Provider>
   );
 
+  // Strict default: a browser without local proof gets one full-page instruction, not the app shell.
+  // See change: redesign-settings-ux-and-onboarding (task 13.4).
+  if (networkDenied?.reason === "local_proof_required") {
+    return apiProvider(<LockoutScreen expired={networkDenied.expired === true} unlocked={networkDenied.unlocked === true} />);
+  }
+
   // Mobile: two-step full-screen navigation
   if (isMobile) {
     // A `presentation: "page"` claim renders full-viewport OUTSIDE the two-panel
@@ -3414,11 +3747,12 @@ export default function App() {
       );
     }
     const mobileDepth = getMobileDepth({
-      hasSessionRoute: !!selectedId,
+      hasSessionRoute: !!routeSessionId,
       hasFolderRoute: !!folderEditorCwd || !!folderHomeCwd || !!researchCwd,
       hasSettingsRoute: !!settingsMatch,
       hasFolderSettingsRoute: !!folderSettingsMatch,
       hasTunnelRoute: !!tunnelSetupMatch,
+      hasSetupRoute: !!setupRouteMatch,
       hasOverlayRoute: hasShellOverlayRoute,
       hasPiResourceRoute: hasPiResourceRouteFlag,
       ...(pluginOverlayMatched && pluginOverlayPresentation === "content" && pluginOverlayDepth
@@ -3432,8 +3766,9 @@ export default function App() {
          document itself scrollable by the banner height, dragging the whole
          shell (header included) off-screen. See change:
          fix-long-session-ux-degradation (D4). */
-      <div className="flex flex-col h-[100dvh] overflow-hidden bg-[var(--bg-primary)] text-[var(--text-primary)]">
+      <div className="relative flex flex-col h-[100dvh] overflow-hidden bg-[var(--bg-primary)] text-[var(--text-primary)]">
         <PluginStalenessBanner />
+        <RuntimePluginReloadNotice />
         <ConnectionStatusBanner
           status={status}
           currentServerHost={currentServerHost}
@@ -3445,8 +3780,13 @@ export default function App() {
         <WorktreeInitStack />
         <SpawnErrorToastHost />
         <RecoveryOfferHost onReopen={(ids) => { for (const id of ids) handleResumeSession(id, "continue"); }} onDismiss={(ids) => send({ type: "recovery_dismiss", sessionIds: ids })} />
+        <Suspense fallback={null}>
+          <SudoCredentialHost send={send} connected={status === "connected"} sessionLabel={(id) => sessions.get(id)?.name} />
+        </Suspense>
         {firstLaunchModal}
         {grantPromptHost}
+        {provisionPromptHost}
+        {pipelineTrustHost}
         {pairingApprovalHost}
         <MobileShell
           depth={mobileDepth}
@@ -3455,10 +3795,19 @@ export default function App() {
           }}
           listPanel={
             <div className="flex flex-col h-full">
-              <InstallBanner canInstall={installPrompt.canInstall} isIOS={installPrompt.isIOS} isInstalled={installPrompt.isInstalled} prompt={installPrompt.prompt} />
-              <MissingRequiredBanner />
-              {connectionBanner}
-              {sessionList}
+              {embed ? (
+                <>
+                  {connectionBanner}
+                  <EmbedHome navigate={navigate} />
+                </>
+              ) : (
+                <>
+                  <InstallBanner canInstall={installPrompt.canInstall} isIOS={installPrompt.isIOS} isInstalled={installPrompt.isInstalled} prompt={installPrompt.prompt} />
+                  <MissingRequiredBanner />
+                  {connectionBanner}
+                  {sessionList}
+                </>
+              )}
             </div>
           }
           detailPanel={
@@ -3478,6 +3827,7 @@ export default function App() {
               // fix-terminal-half-height-dual-mount.
               <ShellContent
                 variant="mobile"
+                sessionRoute={sessionRouteView}
                 {...shellRenderers}
                 renderSession={(id, isFrozen) => renderSessionDetail(id, isFrozen)}
               />
@@ -3491,25 +3841,31 @@ export default function App() {
 
   // Desktop: side-by-side layout
   return apiProvider(
-    <div className="flex h-screen bg-[var(--bg-primary)] text-[var(--text-primary)]">
+    <div className="relative flex h-[100dvh] overflow-hidden bg-[var(--bg-primary)] text-[var(--text-primary)]">
       <Toast messages={toastMessages} onDismiss={dismissToast} />
       {firstLaunchModal}
       {grantPromptHost}
+      {provisionPromptHost}
+      {pipelineTrustHost}
       {pairingApprovalHost}
       {/* Concurrent worktree-init stack — fixed overlay, mounted in both shells
           (mobile branch above) so desktop also surfaces it. See change:
           friendlier-worktree-init. */}
       <WorktreeInitStack />
-      <div className="hidden md:flex">
-        <ResizableSidebar sidebar={sidebar}>
-          {sessionList}
-        </ResizableSidebar>
-      </div>
+      {!embed && (
+        <>
+          <div className="hidden md:flex">
+            <ResizableSidebar sidebar={sidebar}>
+              {sessionList}
+            </ResizableSidebar>
+          </div>
 
-      <HamburgerButton onClick={() => setMobileOpen(true)} />
-      <MobileOverlay open={mobileOpen} onClose={() => setMobileOpen(false)}>
-        {sessionList}
-      </MobileOverlay>
+          <HamburgerButton onClick={() => setMobileOpen(true)} />
+          <MobileOverlay open={mobileOpen} onClose={() => setMobileOpen(false)}>
+            {sessionList}
+          </MobileOverlay>
+        </>
+      )}
 
       {/* `relative` is load-bearing: a route-backed overlay's frozen underlay is
           `absolute inset-0`, and without a positioned containing block here it
@@ -3520,6 +3876,9 @@ export default function App() {
           underlay covers exactly the content region the launching surface
           occupied. See change: fix-settings-overlay-header-peek. */}
       <div className="relative flex-1 flex flex-col min-w-0 min-h-0">
+        {/* Desktop too: a revoked/changed runtime plugin stays live until a reload, so the notice must be visible
+            here as well (it was mounted only in the mobile branch). See change: decouple-plugins-from-core (task 6.17). */}
+        <RuntimePluginReloadNotice />
         {/* Desktop shows only the guard-denial surface here (the mobile branch mounts the full
             banner): a plain outage keeps `connectionBanner`'s offline bar. See change: add-lan-knock-pairing. */}
         {networkDenied && (
@@ -3533,6 +3892,9 @@ export default function App() {
         )}
         {connectionBanner}
         <RecoveryOfferHost onReopen={(ids) => { for (const id of ids) handleResumeSession(id, "continue"); }} onDismiss={(ids) => send({ type: "recovery_dismiss", sessionIds: ids })} />
+        <Suspense fallback={null}>
+          <SudoCredentialHost send={send} connected={status === "connected"} sessionLabel={(id) => sessions.get(id)?.name} />
+        </Suspense>
         {/* Folder-scoped editor pane (hosts terminal tabs via the keep-alive
             TerminalPaneLayer — single <TerminalView> mount per id). See change:
             terminals-in-tabbed-panes, fix-terminal-half-height-dual-mount. */}
@@ -3549,6 +3911,7 @@ export default function App() {
           ) : (
             <ShellContent
               variant="desktop"
+              sessionRoute={sessionRouteView}
               {...shellRenderers}
               renderSession={(id) => {
                 /* Plugin slot: content-view — only render when at least one
@@ -3657,7 +4020,8 @@ export default function App() {
             ) : null}
           </RouteBackedOverlay>
         )}
-        {/* Folder-scoped settings, same container contract as global settings.
+        {/* Folder-scoped settings, same container contract AND window frame as global
+            settings (`frame="window"`, dashboard visible behind the scrim).
             Suppressed from the live content region below (`!folderSettingsMatch`)
             so it is not rendered twice — the underlay supplies the launching
             folder from the frozen path. See change:
@@ -3676,10 +4040,15 @@ export default function App() {
             onDismiss={dismissOverlay}
             ariaLabel="Folder settings"
             testId="folder-settings-overlay"
+            frame="window"
           >
             <DirectorySettings
               cwd={folderSettingsCwd}
               page={folderSettingsPage}
+              sub={folderSettingsSub}
+              groupByPrefs={groupByPrefs}
+              onSetFolderGroupBy={(path, mode) => send({ type: "set_folder_group_by", path, mode })}
+              folderActions={folderActionsFor(folderSettingsCwd)}
               onBack={dismissOverlay}
             />
           </RouteBackedOverlay>
@@ -3732,6 +4101,7 @@ export default function App() {
             onDismiss={dismissOverlay}
             ariaLabel="Settings"
             testId="settings-overlay"
+            frame="window"
           >
             <SettingsPanel availableModels={(() => {
           const seen = new Set<string>();
@@ -3807,32 +4177,5 @@ export default function App() {
       )}
       {addFoldersDialog}
     </div>
-  );
-}
-
-/**
- * StatusBar refresh button — local state for a brief spinner so the user
- * gets visual confirmation that the click registered. The actual refetch
- * is fire-and-forget over the websocket; the spin timeout is purely UX
- * affordance.
- * See change: redesign-session-card-and-composer (refresh-before-model).
- */
-function StatusBarRefreshButton({ cwd, onRefresh }: { cwd: string; onRefresh: (cwd: string) => void }) {
-  const { t } = useI18n();
-  const [spinning, setSpinning] = useState(false);
-  return (
-    <button
-      onClick={(e) => {
-        e.stopPropagation();
-        onRefresh(cwd);
-        setSpinning(true);
-        setTimeout(() => setSpinning(false), 600);
-      }}
-      title={t("status.refreshOpenSpec", undefined, "Refresh OpenSpec data")}
-      data-testid="statusbar-refresh-btn"
-      className="text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] p-0.5"
-    >
-      <Icon path={mdiRefresh} size={0.55} spin={spinning} className="fx-progress" />
-    </button>
   );
 }

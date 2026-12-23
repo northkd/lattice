@@ -2,26 +2,39 @@
  * Pi Gateway - WebSocket server for bridge extension connections.
  */
 
+import { contextBreakdownWithinSize, isValidContextBreakdown } from "@blackbelt-technology/pi-dashboard-shared/context-breakdown.js";
 import type http from "node:http";
 import type { IncomingMessage } from "node:http";
+import type { KillFn } from "@blackbelt-technology/pi-dashboard-shared/platform/process.js";
 import type { ExtensionToServerMessage, ServerToExtensionMessage } from "@blackbelt-technology/pi-dashboard-shared/protocol.js";
 import type { DashboardSession } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { WebSocket, WebSocketServer } from "ws";
+import { auditPrefix } from "../auth/audit-log.js";
 import type { LocalCredentialVerifier } from "../auth/local-credential.js";
+import { isProvenTls } from "../auth/proven-tls.js";
 import type { TicketConsumption } from "../auth/ws-ticket.js";
+import { btwSendRefusal } from "../btw-gate.js";
+import { closeDeviceSockets } from "../pairing/ws-tier-gate.js";
 import { classifyCarrierLoss } from "../session/death-reason.js";
 import { createHostPressureTracker, type HostPressure } from "../session/host-pressure-tracker.js";
-import { normalizeUsageSeed, type SessionManager } from "../session/memory-session-manager.js";
+import { normalizeCapabilities, normalizeUsageSeed, type SessionManager } from "../session/memory-session-manager.js";
+import { isNonLocalTarget, type PidTarget, resolvePidTarget, type ServerPidContext, sanitizePidNamespace } from "../session/pid-target.js";
+import { getServerPidContext } from "../session/server-pid-context.js";
 import { attributeOrigin, UNATTRIBUTED_REMOTE } from "../session/session-origin.js";
 import { getSpawnRegisterWatchdog } from "../spawn-process/spawn-register-watchdog.js";
+import type { BridgeChannel } from "./bridge-channel.js";
 import {
   CONTENTION_PROBE_WINDOW,
   type ContentionTracker,
   createContentionTracker,
   decideClaim,
   formatContentionLine,
+  formatOriginRefusalLine,
   formatPid,
+  isPlaceholderRecord,
   isSocketAlive,
+  originClass,
+  originMismatch,
   type ProbeableSocket,
   resolveProbe,
 } from "./bridge-contention.js";
@@ -37,9 +50,23 @@ import { createProvisionalRegistry } from "./provisional-registration.js";
  */
 const MAX_CLAIM_ATTEMPTS = 3;
 
+/** A socket is closed after this many origin-refused first frames (anti id-probing). */
+const MAX_ORIGIN_REFUSED_FIRST_FRAMES = 3;
+
 export const HEARTBEAT_TIMEOUT = 180_000;
 export const WS_PING_INTERVAL = 60_000;
 export { CONTENTION_PROBE_WINDOW };
+
+/**
+ * The SENDING socket's own origin and admission channel, handed to `onEvent` for
+ * `plugin_request` and `sessions_list` only. Never the session record's origin
+ * or `channelOf(sessionId)`, which follow the routing entry / the victim's record.
+ * See change: harden-bridge-session-claim (D3).
+ */
+export interface GatewayConn {
+  originDeviceId?: string;
+  channel: BridgeChannel;
+}
 
 export interface PiGatewayOptions {
   heartbeatTimeout?: number;
@@ -79,6 +106,10 @@ export interface PiGatewayOptions {
    * committing a move (D11/D14, task 9.7).
    */
   instanceId?: string;
+  /** The server's pid namespace (test seam; default computed once). See change: scope-pids-to-namespace. */
+  pidContext?: ServerPidContext;
+  /** Test seam: the liveness probe's `kill` used by carrier-loss classification. */
+  carrierLossKill?: KillFn;
   /**
    * Fires on a host-pressure TRANSITION for a session (`null` = recovered).
    * The gateway owns the last-frame fact; the dashboard server turns the
@@ -89,6 +120,13 @@ export interface PiGatewayOptions {
   /** Test seams for the pressure thresholds. */
   hostPressureDegradedMs?: number;
   hostPressureUnresponsiveMs?: number;
+  /**
+   * Fires whenever the routing entry for a session changes to a (possibly different) socket: at
+   * `session_register` (with the register's declared `certValidation`) and at move-commit. The vault hub
+   * re-evaluates trust here so a socket swap never sees the previous socket's channel.
+   * See change: prove-vault-bridge-tls (D3).
+   */
+  onRoutingChanged?: (sessionId: string, declared?: { certValidation?: "enforced" }) => void;
 }
 
 /** How a bridge connection reached the gateway. `local` = in-process virtual socket. */
@@ -106,12 +144,23 @@ export interface LocalGatewaySocket {
   close(): void;
   terminate(): void;
   ping(): void;
-  on(event: "message" | "close" | "pong", listener: (...args: any[]) => void): unknown;
-  off(event: "message" | "close" | "pong", listener: (...args: any[]) => void): unknown;
+  on(event: "message" | "close" | "pong" | "error", listener: (...args: any[]) => void): unknown;
+  off(event: "message" | "close" | "pong" | "error", listener: (...args: any[]) => void): unknown;
 }
 
 export interface PiGateway {
+  /**
+   * Serve bridges over TCP. Synchronous: the bind outcome is observed via
+   * {@link PiGateway.tcpListening}. A failed bind tears the half-started
+   * listener down and never escapes as an uncaught exception. See issue #978.
+   */
   start(port: number, host?: string, opts?: { kind?: "tcp" | "loopback" }): void;
+  /**
+   * Bind outcome of the last `start()`: resolves once listening (or at once when
+   * no TCP listener was started); rejects with the bind error, e.g. `EADDRINUSE`.
+   * See issue #978.
+   */
+  tcpListening(): Promise<void>;
   /**
    * Serve bridges on `127.0.0.1:<port>` because the unix socket cannot be
    * used. Requires the local token or a ticket — no tokenless grace — and
@@ -137,7 +186,20 @@ export interface PiGateway {
    * origin. See change: add-acp-session-driver (D1).
    */
   attachLocalConnection(socket: LocalGatewaySocket): void;
+  /**
+   * Close every open bridge socket admitted under `deviceId` with 4401 / `device revoked`
+   * (a revoke must not leave a live socket behind). Returns how many were closed.
+   * See change: device-key-mutual-check (D7).
+   */
+  closeDeviceSockets(deviceId: string): number;
   stop(): void;
+  /**
+   * Resolves once the async socket teardown handed off by the last `stop()`
+   * settles (never rejects; resolves at once when nothing is pending). The
+   * async `server.stop()` awaits it so a caller removing HOME right after
+   * never races the teardown.
+   */
+  stopped(): Promise<void>;
   /**
    * Resolved listening endpoint after start(): a port number for TCP, the
    * socket PATH for a UDS listener, or null when not started. A UDS
@@ -147,6 +209,10 @@ export interface PiGateway {
   address(): number | string | null;
   /** The active transport, for callers that must branch on it. */
   transport(): { transport: "tcp"; port: number } | { transport: "unix"; path: string } | null;
+  /**
+   * Send to a session's bridge. Returns false when unreachable OR when the
+   * side-thread gate refused a `/btw` `send_prompt` (`btwSendRefusal`).
+   */
   sendToSession(sessionId: string, msg: ServerToExtensionMessage): boolean;
   broadcast(msg: ServerToExtensionMessage): void;
   connectionCount(): number;
@@ -173,6 +239,19 @@ export interface PiGateway {
   /** Force-close the WebSocket connection for a session */
   closeSession(sessionId: string): boolean;
   /**
+   * The channel of the socket the gateway currently ROUTES `sessionId` to (it changes with the routing
+   * entry at register and at move-commit); `undefined` when unrouted. See change: prove-vault-bridge-tls (D3).
+   */
+  channelOf(sessionId: string): BridgeChannel | undefined;
+  /**
+   * Admit a `/ws/bridge` upgrade that arrived on the native TLS listener: ticket-only, paired devices
+   * only. Hands off to the EXISTING gateway server, or refuses 503 when the gateway has not started.
+   * See change: prove-vault-bridge-tls (D2).
+   */
+  handleTlsUpgrade(req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer): void;
+  /** Close every socket admitted over the TLS listener (Accept bridges / TLS switched off). */
+  closeTlsBridges(): void;
+  /**
    * Contention records, cumulative refusal counter and rate limiter.
    * See change: fix-duplicate-bridge-registration (D4, D6).
    */
@@ -183,7 +262,7 @@ export interface PiGateway {
    * this. See change: fix-duplicate-bridge-registration (D5).
    */
   findLiveSessionBySessionFile(sessionFile: string): string | undefined;
-  onEvent?: (sessionId: string, msg: ExtensionToServerMessage) => void;
+  onEvent?: (sessionId: string, msg: ExtensionToServerMessage, conn?: GatewayConn) => void;
   onEmpty?: () => void;
   onConnection?: () => void;
   onDisconnect?: (sessionId: string) => void;
@@ -206,6 +285,16 @@ export function createPiGateway(
   const pingMs = options?.pingInterval ?? WS_PING_INTERVAL;
   const probeWindow = options?.contentionProbeWindow ?? CONTENTION_PROBE_WINDOW;
   const contention = createContentionTracker();
+  const pidCtx = (): ServerPidContext => options?.pidContext ?? getServerPidContext();
+  /**
+   * Why a carrier was lost: the pid is probed only when its resolved target is
+   * `host` — a pid in another namespace is `unknown` without a probe.
+   * See change: scope-pids-to-namespace (D3).
+   */
+  const carrierLossReason = (s: DashboardSession | undefined) =>
+    classifyCarrierLoss(s ?? {}, s?.pid !== undefined ? resolvePidTarget(s, pidCtx()) : undefined, {
+      kill: options?.carrierLossKill,
+    });
   let wss: WebSocketServer | null = null;
   /**
    * Upgrade requests that arrived over the unix socket. Identity has to
@@ -213,14 +302,31 @@ export function createPiGateway(
    * `WebSocketServer` (D10), and `verifyClient` sees only the request.
    */
   const unixUpgrades = new WeakSet<IncomingMessage>();
+  /**
+   * Upgrades that arrived over the native TLS listener (`handleTlsUpgrade`). `verifyClient` skips them
+   * exactly as it skips `unixUpgrades` (the ticket is consumed once, in `handleTlsUpgrade`), and the
+   * per-connection transport derivation reads this before the attach-time label, so a TLS connection is
+   * never labelled `unix`. See change: prove-vault-bridge-tls (D2).
+   */
+  const tlsUpgrades = new WeakMap<IncomingMessage, BridgeChannel>();
+  /** Channel evidence of TCP upgrades admitted by `verifyClient`. */
+  const tcpChannels = new WeakMap<IncomingMessage, BridgeChannel>();
+  /** Per socket: how it was admitted. `channelOf` follows the routing entry to its socket. */
+  const socketChannels = new WeakMap<WebSocket, BridgeChannel>();
+  /** Sockets admitted over TLS, so `closeTlsBridges()` can close exactly them. */
+  const tlsSockets = new Set<WebSocket>();
   /** Upgrades admitted on a verified proof → the data the counter-proof answers. */
   const proofAdmissions = new WeakMap<IncomingMessage, { binding: string; nonce: string; mac: string }>();
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   /** The UDS listener, when this instance serves bridges over a socket (D1). */
   let socketServer: http.Server | null = null;
   let socketPath: string | null = null;
+  /** The socket teardown `stop()` hands off; never rejects (see `stopped()`). */
+  let pendingTeardown: Promise<void> = Promise.resolve();
   /** What the TCP `wss` is for (health, spawn pinning). See D7. */
   let tcpKind: "tcp" | "loopback" | "loopback-fallback" | null = null;
+  /** Bind outcome of the last `start()` (pre-handled; see `tcpListening`). */
+  let tcpBound: Promise<void> = Promise.resolve();
   let fallbackReason: "occupied" | "unsupported" | undefined;
 
   // Map sessionId → WebSocket
@@ -233,6 +339,8 @@ export function createPiGateway(
    * connection handler can read it. Weak: entries die with the request.
    */
   const upgradeDeviceId = new WeakMap<IncomingMessage, string>();
+  /** The paired device a ticket-admitted socket belongs to, so a revoke can close it. See change: device-key-mutual-check (D7). */
+  const socketDeviceIds = new WeakMap<WebSocket, string>();
   // Track connection liveness for WS ping/pong (miss counter: kill after 2 consecutive misses)
   const aliveMisses = new Map<WebSocket, number>();
   // Map sessionId → heartbeat timeout
@@ -248,7 +356,7 @@ export function createPiGateway(
     unresponsiveMs: options?.hostPressureUnresponsiveMs,
   });
 
-  let onEvent: ((sessionId: string, msg: ExtensionToServerMessage) => void) | undefined;
+  let onEvent: ((sessionId: string, msg: ExtensionToServerMessage, conn?: GatewayConn) => void) | undefined;
   let onEmpty: (() => void) | undefined;
   let onConnection: (() => void) | undefined;
   let onDisconnect: ((sessionId: string) => void) | undefined;
@@ -307,7 +415,7 @@ export function createPiGateway(
               // See change: fix-ended-session-missing-endedat.
               sessionManager.unregister(sessionId, {
                 witnessed: false,
-                closedReason: classifyCarrierLoss(session),
+                closedReason: carrierLossReason(session),
               });
               connections.delete(sessionId);
               heartbeatTimers.delete(sessionId);
@@ -340,7 +448,7 @@ export function createPiGateway(
               // Detection, not observation — see above.
               sessionManager.unregister(sessionId, {
                 witnessed: false,
-                closedReason: classifyCarrierLoss(session ?? {}),
+                closedReason: carrierLossReason(session),
               });
               connections.delete(sessionId);
               heartbeatTimers.delete(sessionId);
@@ -357,7 +465,7 @@ export function createPiGateway(
         // See change: fix-ended-session-missing-endedat.
         sessionManager.unregister(sessionId, {
           witnessed: false,
-          closedReason: classifyCarrierLoss(session ?? {}),
+          closedReason: carrierLossReason(session),
         });
         connections.delete(sessionId);
         heartbeatTimers.delete(sessionId);
@@ -416,7 +524,7 @@ export function createPiGateway(
                 // See change: fix-ended-session-missing-endedat.
                 sessionManager.unregister(sid, {
                   witnessed: false,
-                  closedReason: classifyCarrierLoss(sessionManager.get(sid) ?? {}),
+                  closedReason: carrierLossReason(sessionManager.get(sid)),
                 });
                 connections.delete(sid);
                 const timer = heartbeatTimers.get(sid);
@@ -464,15 +572,38 @@ export function createPiGateway(
         // request exists, so without the explicit label it would fail closed to
         // remote. Same-host by construction, attributed like `unix`.
         // See change: add-acp-session-driver (D1).
-        const connTransport: ConnectionTransport = req && unixUpgrades.has(req) ? "unix" : transport;
+        const tlsChannel = req ? tlsUpgrades.get(req) : undefined;
+        const connTransport: ConnectionTransport = tlsChannel
+          ? "tcp"
+          : req && unixUpgrades.has(req)
+            ? "unix"
+            : transport;
+        // The hub's own observation of how this socket was admitted, on EVERY transport.
+        // See change: prove-vault-bridge-tls (D3).
+        const channel: BridgeChannel = tlsChannel
+          ?? (!req
+            ? { admission: "in-process", provenTls: false, ticketTls: false }
+            : unixUpgrades.has(req)
+              ? { admission: "unix", provenTls: false, ticketTls: false }
+              : (tcpChannels.get(req) ?? { admission: "grace", provenTls: false, ticketTls: false }));
+        socketChannels.set(ws, channel);
+        if (tlsChannel) {
+          tlsSockets.add(ws);
+          ws.once("close", () => tlsSockets.delete(ws));
+        }
+        const connDeviceId = req ? upgradeDeviceId.get(req) : undefined;
+        if (connDeviceId) socketDeviceIds.set(ws, connDeviceId);
         const sessionOrigin = attributeOrigin({
           transport: connTransport === "tcp" ? "tcp" : "unix",
+          // A ticket-admitted TLS connection is attributed to its ticket's device as REMOTE, whatever the
+          // peer address: a loopback forwarder in front of the TLS port cannot make it hub-local.
           remote:
             connTransport === "tcp" &&
-            !isLoopbackAddress(
-              options?.peerAddressForTest ?? req?.socket?.remoteAddress ?? undefined,
-            ),
-          deviceId: req ? upgradeDeviceId.get(req) : undefined,
+            (tlsChannel !== undefined ||
+              !isLoopbackAddress(
+                options?.peerAddressForTest ?? req?.socket?.remoteAddress ?? undefined,
+              )),
+          deviceId: connDeviceId,
           localInstanceId: options?.instanceId ?? "",
         });
         // `originDeviceId` is ABSENT for a local session (that is how every
@@ -488,6 +619,8 @@ export function createPiGateway(
         // provisional announces intent and claims nothing, so this socket must
         // stay unrouted for that id until it commits.
         let provisionalSessionId: string | null = null;
+        // What THIS socket declared at register (incl. a provisional one), carried to the move-commit.
+        let declaredCertValidation: "enforced" | undefined;
         // Serializes this socket's messages. The contention decision is async
         // (it may probe the incumbent), and a bridge sends `session_register`
         // immediately followed by events; without this queue a later message
@@ -496,6 +629,8 @@ export function createPiGateway(
         // Set once this socket has been terminally refused; it must never
         // influence gateway state again, even for in-flight frames.
         let refused = false;
+        // Origin-refused first frames on this socket (per socket, not per id).
+        let originRefusedFirstFrames = 0;
         aliveMisses.set(ws, 0);
         ws.on("pong", () => { aliveMisses.set(ws, 0); });
 
@@ -530,19 +665,58 @@ export function createPiGateway(
           });
         }
 
-        /** Terminally refuse this socket: tell it why, then close it. */
-        function refuse(sessionId: string, incumbentPid?: number, newcomerPid?: number) {
-          refused = true;
-          const emit = contention.record(sessionId, incumbentPid, newcomerPid);
+        /**
+         * Count + (rate-limited) log one origin refusal, on every path that takes a
+         * routing entry. No pids, no payload, no full device id.
+         * See change: harden-bridge-session-claim (D1).
+         */
+        function noteOriginRefusal(sessionId: string, recordedOrigin: string | undefined) {
+          const emit = contention.record(sessionId);
           if (emit) {
-            console.error(formatContentionLine(sessionId, incumbentPid, newcomerPid));
+            console.error(
+              formatOriginRefusalLine(
+                sessionId,
+                originClass(recordedOrigin, auditPrefix),
+                originClass(originDeviceId, auditPrefix),
+              ),
+            );
+          }
+        }
+
+        /**
+         * The shared origin decision for the first-frame and move-commit paths (the
+         * register path reaches it through `decideClaim` in `claim()`). True = refused:
+         * the caller must return before ANY side effect.
+         */
+        function originRefused(sessionId: string): boolean {
+          const recorded = sessionManager.get(sessionId);
+          if (!originMismatch(recorded, originDeviceId)) return false;
+          noteOriginRefusal(sessionId, recorded?.originDeviceId);
+          return true;
+        }
+
+        /** Terminally refuse this socket: tell it why, then close it. */
+        function refuse(
+          sessionId: string,
+          incumbentPid?: number,
+          newcomerPid?: number,
+          reason = "another live bridge already serves this session id",
+          originRefusal = false,
+        ) {
+          refused = true;
+          // An origin refusal was already counted + logged by `noteOriginRefusal`.
+          if (!originRefusal) {
+            const emit = contention.record(sessionId, incumbentPid, newcomerPid);
+            if (emit) {
+              console.error(formatContentionLine(sessionId, incumbentPid, newcomerPid));
+            }
           }
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(
               JSON.stringify({
                 type: "register_rejected",
                 sessionId,
-                reason: "another live bridge already serves this session id",
+                reason,
               }),
             );
           }
@@ -553,7 +727,7 @@ export function createPiGateway(
          * Resolve whether `ws` may claim the routing entry for `sessionId`.
          * Returns false when the socket was refused (caller must return).
          */
-        async function claim(sessionId: string, newcomerPid?: number): Promise<boolean> {
+        async function claim(sessionId: string, newcomerPid?: number, newcomerTarget?: PidTarget): Promise<boolean> {
           let attempt = 0;
           while (attempt < MAX_CLAIM_ATTEMPTS) {
           const incumbent = connections.get(sessionId);
@@ -561,10 +735,41 @@ export function createPiGateway(
           const decision = decideClaim({
             incumbent,
             newcomer: ws,
+            recorded: session,
+            newcomerOriginDeviceId: originDeviceId,
             incumbentSource: incumbent ? session?.source : undefined,
             incumbentPid: session?.pid,
             newcomerPid,
+            // S3: same-pid fast-accept only within one local namespace.
+            pidTargets: {
+              incumbent: session?.pid !== undefined ? resolvePidTarget(session, pidCtx()) : undefined,
+              newcomer: newcomerTarget,
+              serverPlatform: pidCtx().platform,
+            },
           });
+
+          if (decision.outcome === "refuse" && decision.reason === "origin-mismatch") {
+            noteOriginRefusal(sessionId, session?.originDeviceId);
+            if (currentSessionId && connections.get(currentSessionId) === ws) {
+              // Id change on a socket that already owns a session: the refusal must
+              // not silence the owned session, so the socket stays open and keeps it.
+              // Detail-free, non-terminal reply (the bridge ignores it outside a move).
+              ws.send(
+                JSON.stringify(
+                  provisionalRegistry.refuseForWire({ sessionId, cause: "origin-mismatch" }),
+                ),
+              );
+              return false;
+            }
+            refuse(
+              sessionId,
+              undefined,
+              newcomerPid,
+              "session id belongs to another origin; archive or remove the session record to re-register it from here",
+              true,
+            );
+            return false;
+          }
 
           if (decision.outcome === "accept") {
             // A same-pid displacement replaces a LIVE incumbent with no probe
@@ -719,6 +924,18 @@ export function createPiGateway(
                   );
                   return;
                 }
+                // Origin binding (D1/D4): the commit takes the routing entry, so it is
+                // bound to the record's origin like a register. Refused BEFORE any side
+                // effect (no heartbeat reset, no routing change, no ack). A target that
+                // never heard of the session (no record) still adopts it.
+                if (originRefused(movedId)) {
+                  ws.send(
+                    JSON.stringify(
+                      provisionalRegistry.refuseForWire({ sessionId: movedId, cause: "origin-mismatch" }),
+                    ),
+                  );
+                  return;
+                }
                 // Hand over the routing entry. The previous holder is NOT probed or
                 // refused — this is a cooperative handover the origin asked for,
                 // not contention.
@@ -728,7 +945,11 @@ export function createPiGateway(
                 // Materialise the session if this instance never had one: a
                 // routing entry with no session record would route frames to a
                 // dashboard that cannot render the session.
-                if (!sessionManager.get(movedId) && verdict.register) {
+                // An accepted commit onto a PLACEHOLDER (first-frame record, no sessionFile) replaces it with the
+                // completed record carrying THIS socket's origin: leaving the placeholder would keep another
+                // origin's (possibly hub-local) attribution on a session routed to this socket.
+                const existingAtCommit = sessionManager.get(movedId);
+                if ((!existingAtCommit || isPlaceholderRecord(existingAtCommit)) && verdict.register) {
                   sessionManager.register({
                     id: movedId,
                     originDeviceId,
@@ -740,16 +961,30 @@ export function createPiGateway(
                     sessionDir: verdict.register.sessionDir,
                     firstMessage: verdict.register.firstMessage,
                     pid: verdict.register.pid,
+                    pidNamespace: verdict.register.pidNamespace,
                   });
                 }
                 resetHeartbeat(movedId);
                 console.log(`[gateway] session move committed: ${movedId}`);
+                options?.onRoutingChanged?.(movedId, { certValidation: declaredCertValidation });
                 // Tell the mover the transfer actually happened. It cannot
                 // infer this from its own send: every refusal above is silent
                 // by design, so no acknowledgement means "assume nothing moved".
                 ws.send(JSON.stringify({ type: "session_move_committed", sessionId: movedId }));
                 return;
               }
+
+            // Context breakdown: accepted only from the socket that currently
+            // owns the session it names; never auto-claims. Strict shape + size
+            // gate; a failing frame is dropped silently.
+            // See change: add-context-breakdown-view (D8).
+            if (msg.type === "context_breakdown") {
+              if (!currentSessionId || connections.get(currentSessionId) !== ws) return;
+              if (msg.sessionId !== currentSessionId) return;
+              if (!isValidContextBreakdown(msg) || !contextBreakdownWithinSize(msg)) return;
+              handleOwnedMessage(msg);
+              return;
+            }
 
             // A display-only frame cannot establish a routing identity or create a placeholder.
             if (msg.type === "thinking_translation" && (!registeredSessionId || msg.sessionId !== registeredSessionId || connections.get(registeredSessionId) !== ws)) return;
@@ -767,6 +1002,18 @@ export function createPiGateway(
               // Only observable across two instances: on a single gateway the
               // origin's ownership gate absorbed the frame and hid it.
               if (sid === provisionalSessionId) return;
+              // Origin binding (D1/D4): a first frame naming an existing record of
+              // ANOTHER origin claims nothing. The frame is dropped with none of a
+              // refused register's side effects (no currentSessionId, heartbeat,
+              // callbacks or event); the socket stays open but unrouted, and is closed
+              // after 3 such frames so one socket cannot probe ids.
+              if (originRefused(sid)) {
+                if (++originRefusedFirstFrames >= MAX_ORIGIN_REFUSED_FIRST_FRAMES) {
+                  refused = true;
+                  ws.close();
+                }
+                return;
+              }
               const incumbent = connections.get(sid);
               if (incumbent && incumbent !== ws && incumbent.readyState === WebSocket.OPEN) {
                 // Held by a live socket: this socket never becomes the entry.
@@ -776,9 +1023,17 @@ export function createPiGateway(
               currentSessionId = sid;
               connections.set(sid, ws);
               // Auto-create a placeholder session so events aren't lost
-              if (!sessionManager.get(sid)) {
+              const existingAtFirstFrame = sessionManager.get(sid);
+              if (existingAtFirstFrame && isPlaceholderRecord(existingAtFirstFrame) && existingAtFirstFrame.originDeviceId !== originDeviceId) {
+                // A placeholder is claimable by any origin, but the record must then carry the claimant's origin,
+                // never keep the previous creator's (possibly hub-local) attribution on a session routed here.
+                sessionManager.update(sid, { originDeviceId });
+              }
+              if (!existingAtFirstFrame) {
                 sessionManager.register({
                   id: sid,
+                  // The placeholder records its creator's origin, so it no longer reads hub-local.
+                  originDeviceId,
                   cwd: "",
                   source: "unknown",
                 });
@@ -801,7 +1056,7 @@ export function createPiGateway(
             // identity. The connection must still own its own entry, which
             // keeps refused/displaced sockets out.
             // See change: add-dashboard-mcp-server.
-            if (msg.type === "plugin_pi_message") {
+            if (msg.type === "plugin_pi_message" || msg.type === "plugin_request") {
               if (!currentSessionId || connections.get(currentSessionId) !== ws) return;
               handleOwnedMessage(msg);
               return;
@@ -851,9 +1106,12 @@ export function createPiGateway(
                 sessionDir: msg.sessionDir,
                 firstMessage: msg.firstMessage,
                 pid: msg.pid,
+                // Sanitised now: an oversized report is never held. See change: scope-pids-to-namespace.
+                pidNamespace: sanitizePidNamespace(msg.pidNamespace),
               },
             });
             provisionalSessionId = msg.sessionId;
+            declaredCertValidation = msg.certValidation === "enforced" ? "enforced" : undefined;
             ws.send(
               JSON.stringify({
                 type: "provisional_accepted",
@@ -865,7 +1123,17 @@ export function createPiGateway(
             return;
           }
 
-          const ok = await claim(msg.sessionId, msg.pid);
+          // The register's pid target, resolved once before every pid-keyed
+          // decision (contention, watchdog). No own-entry evidence at register
+          // time: never circular. See change: scope-pids-to-namespace.
+          const registerTarget =
+            msg.pid !== undefined
+              ? resolvePidTarget(
+                  { pid: msg.pid, cwd: msg.cwd, originDeviceId, pidNamespace: sanitizePidNamespace(msg.pidNamespace) },
+                  pidCtx(),
+                )
+              : undefined;
+          const ok = await claim(msg.sessionId, msg.pid, registerTarget);
           if (!ok) return;
 
           try {
@@ -880,7 +1148,12 @@ export function createPiGateway(
             // See change: fix-spawn-correlation-ttl-coupling (D4).
             const watchdog = getSpawnRegisterWatchdog();
             let cleared = msg.spawnToken ? watchdog.clearByToken(msg.spawnToken) : false;
-            if (!cleared && msg.pid !== undefined) cleared = watchdog.clearByPid(msg.pid);
+            // The pid tier is skipped for a non-local register: another
+            // namespace's pid number must not disarm a local spawn (S11 keeps
+            // the cwd tier). See change: scope-pids-to-namespace.
+            if (!cleared && msg.pid !== undefined && !(registerTarget && isNonLocalTarget(registerTarget))) {
+              cleared = watchdog.clearByPid(msg.pid);
+            }
             if (!cleared) watchdog.clearByCwd(msg.cwd);
 
             // If session ID changed (e.g., after /reload), clean up the old placeholder
@@ -900,6 +1173,9 @@ export function createPiGateway(
               registeredSessionId = msg.sessionId;
               connections.set(msg.sessionId, ws);
 
+              // The origin overwrite below is reached only after `claim()` passed the
+              // origin binding (a mismatching record is refused there), so it never
+              // rewrites another origin's record. See change: harden-bridge-session-claim.
               sessionManager.register({
                 id: msg.sessionId,
                 // Derived from the credential, not from the payload.
@@ -913,6 +1189,7 @@ export function createPiGateway(
                 sessionDir: msg.sessionDir,
                 firstMessage: msg.firstMessage,
                 pid: msg.pid,
+                pidNamespace: msg.pidNamespace,
                 // Forward registerReason so server.ts onChange can apply
                 // the configured reattach placement policy.
                 // See change: reattach-move-to-front.
@@ -944,6 +1221,9 @@ export function createPiGateway(
                 // numbers or dropped. Applied by `register` only for an id the
                 // server has no record of. See change: count-non-message-usage.
                 usageSeed: normalizeUsageSeed(msg.usageSeed),
+                // Untrusted socket input: only `btw: 1` survives; absent clears it.
+                // See change: add-btw-side-thread (D2).
+                capabilities: normalizeCapabilities(msg.capabilities),
               });
               console.error(`[gateway] session registered: ${msg.sessionId} cwd=${msg.cwd}`);
 
@@ -952,6 +1232,9 @@ export function createPiGateway(
               onConnection?.();
               onSessionRegistered?.(msg.sessionId, msg.cwd);
               onEvent?.(msg.sessionId, msg);
+              // The routing entry now points at THIS socket: re-evaluate trust against its own channel.
+              declaredCertValidation = msg.certValidation === "enforced" ? "enforced" : undefined;
+              options?.onRoutingChanged?.(msg.sessionId, { certValidation: declaredCertValidation });
           } catch {
             // Ignore malformed messages
           }
@@ -1025,8 +1308,28 @@ export function createPiGateway(
                 : "sessionId" in msg
                   ? (msg as any).sessionId
                   : undefined;
-            onEvent?.(eventSessionId ?? currentSessionId ?? "", msg);
+            // Only `plugin_request` and `sessions_list` carry the sending socket's own
+            // origin + channel; every other message keeps the two-argument form.
+            const conn: GatewayConn | undefined =
+              msg.type === "plugin_request" || msg.type === "sessions_list" || msg.type === "preview_path_request"
+                ? { originDeviceId, channel }
+                : undefined;
+            if (conn) onEvent?.(eventSessionId ?? currentSessionId ?? "", msg, conn);
+            else onEvent?.(eventSessionId ?? currentSessionId ?? "", msg);
         }
+
+        // A frame `ws` rejects (over `maxPayload`, malformed) is emitted as an
+        // `error` on this socket; `ws` closes it itself. Without a listener the
+        // emit escapes as an `uncaughtException` naming no session. Log once,
+        // attributed. See change: bound-bridge-event-payloads (D3).
+        let rejectionLogged = false;
+        ws.on("error", (err: Error & { code?: string }) => {
+          if (rejectionLogged) return;
+          rejectionLogged = true;
+          console.error(
+            `[gateway] frame rejected session=${currentSessionId ?? connTransport} code=${err?.code ?? "unknown"} reason=${err?.message ?? String(err)}`,
+          );
+        });
 
         ws.on("close", () => {
           // Identity-scoped cleanup: only the socket that still OWNS the routing
@@ -1097,7 +1400,7 @@ export function createPiGateway(
     port: number,
     host: string | undefined,
     tcpOpts: { kind: "tcp" | "loopback" | "loopback-fallback"; requireLocalCredential?: boolean },
-  ) => {
+  ): Promise<void> => {
     // A listener already exists (socket transport): replacing `wss` here
     // would orphan it and silently re-route socket upgrades into the TCP
     // server's client set. Both transports are meant to SHARE one
@@ -1125,7 +1428,7 @@ export function createPiGateway(
           // written for TCP and hardcodes `transport: "tcp"` — running it
           // here would refuse every local bridge in any deployment that also
           // enables TCP, which is the shipped container.
-          if (unixUpgrades.has(info.req)) {
+          if (unixUpgrades.has(info.req) || tlsUpgrades.has(info.req)) {
             done(true);
             return;
           }
@@ -1166,6 +1469,13 @@ export function createPiGateway(
             proofAdmissions.set(info.req, { binding: stamped.binding, nonce: stamped.nonce, mac: stamped.mac });
           }
           if (verdict.deviceId) upgradeDeviceId.set(info.req, verdict.deviceId);
+          // The hub's own observation, on the plain TCP listener: never proven TLS.
+          tcpChannels.set(info.req, {
+            admission: verdict.admission,
+            provenTls: false,
+            ticketTls: verdict.ticketTls === true,
+            ...(verdict.admission === "device-ticket" && verdict.deviceId ? { ticketDeviceId: verdict.deviceId } : {}),
+          });
           done(true);
         }
       : undefined;
@@ -1183,10 +1493,32 @@ export function createPiGateway(
     attachConnectionHandler(wss, "tcp");
     tcpKind = tcpOpts.kind;
     startHeartbeat();
+    // Bind outcome (#978): without an `error` listener a held port surfaced as an
+    // uncaught exception the crash safety net swallowed, leaving no bridge listener.
+    const server = wss;
+    const bound = new Promise<void>((resolve, reject) => {
+      server.once("listening", () => {
+        server.off("error", reject);
+        // Post-bind errors are reported loudly instead of escaping as uncaught.
+        server.on("error", (err) => console.error(`[pi-gateway] TCP listener error on port ${port}: ${String(err)}`));
+        resolve();
+      });
+      server.once("error", reject);
+    }).catch((err: unknown) => {
+      // A refused bind must leave no half-started listener behind.
+      server.close();
+      if (wss === server) {
+        wss = null;
+        tcpKind = null;
+      }
+      throw err;
+    });
+    bound.catch(() => undefined);
+    return bound;
   };
 
   return {
-    set onEvent(handler: ((sessionId: string, msg: ExtensionToServerMessage) => void) | undefined) {
+    set onEvent(handler: ((sessionId: string, msg: ExtensionToServerMessage, conn?: GatewayConn) => void) | undefined) {
       onEvent = handler;
     },
 
@@ -1262,6 +1594,70 @@ export function createPiGateway(
      * upgrade/connection handler with the TCP listener, so the transport is a
      * per-bridge property rather than a per-server mode (D10).
      */
+    channelOf(sessionId: string): BridgeChannel | undefined {
+      const ws = connections.get(sessionId);
+      return ws ? socketChannels.get(ws) : undefined;
+    },
+    closeTlsBridges() {
+      for (const ws of [...tlsSockets]) {
+        try {
+          ws.close(1008, "tls-bridges-off");
+        } catch {
+          ws.terminate();
+        }
+        // A peer that ignores the close handshake must not keep a withdrawn channel open.
+        const timer = setTimeout(() => ws.terminate(), 2000);
+        timer.unref?.();
+        ws.once("close", () => clearTimeout(timer));
+      }
+    },
+    handleTlsUpgrade(req, socket, head) {
+      const refuseWith = (status: string, cause: string) => {
+        console.warn(`[pi-gateway] tls bridge upgrade refused (${cause})`);
+        socket.write(`HTTP/1.1 ${status}\r\n\r\n`);
+        socket.destroy();
+      };
+      const target = wss;
+      const bridgeAuth = options?.bridgeAuth;
+      // Nothing is created lazily: the gateway's start order is unaffected. No gateway → no admission.
+      if (!target || !bridgeAuth) {
+        refuseWith("503 Service Unavailable", "tls-gateway-not-ready");
+        return;
+      }
+      // Ticket-only: no loopback grace and no local credential on this path.
+      const verdict = decideBridgeUpgrade({
+        transport: "tcp",
+        remoteAddress: req.socket.remoteAddress ?? undefined,
+        headers: req.headers,
+        url: req.url,
+        secWebSocketProtocol: req.headers["sec-websocket-protocol"],
+        requireTicketOnLoopback: true,
+        consumeTicket: bridgeAuth.consumeTicket,
+        localCredential: "absent",
+      });
+      if (!verdict.allow) {
+        refuseWith("401 Unauthorized", verdict.reason);
+        return;
+      }
+      // The TLS path is for paired devices only: a bridge on the hub host uses its local socket.
+      if (verdict.admission !== "device-ticket" || !verdict.deviceId) {
+        refuseWith("401 Unauthorized", "tls-deviceless-ticket");
+        return;
+      }
+      tlsUpgrades.set(req, {
+        admission: "device-ticket",
+        provenTls: isProvenTls(req),
+        ticketTls: verdict.ticketTls === true,
+        ticketDeviceId: verdict.deviceId,
+      });
+      upgradeDeviceId.set(req, verdict.deviceId);
+      target.handleUpgrade(req, socket as never, head, (ws) => {
+        target.emit("connection", ws, req);
+      });
+    },
+    closeDeviceSockets(deviceId: string) {
+      return closeDeviceSockets(wss?.clients ?? [], deviceId, (ws) => socketDeviceIds.get(ws as WebSocket));
+    },
     attachLocalConnection(socket: LocalGatewaySocket) {
       handleConnection(socket as unknown as WebSocket, undefined, "local");
     },
@@ -1302,26 +1698,17 @@ export function createPiGateway(
       startHeartbeat();
     },
     start(port: number, host?: string, startOpts?: { kind?: "tcp" | "loopback" }) {
-      startTcp(port, host, { kind: startOpts?.kind ?? "tcp" });
+      tcpBound = startTcp(port, host, { kind: startOpts?.kind ?? "tcp" });
+    },
+    tcpListening() {
+      return tcpBound;
     },
     async startLoopbackFallback(port: number, reason: "occupied" | "unsupported") {
       if (!options?.bridgeAuth) {
         // Fail closed: the fallback is only defensible behind an auth gate.
         throw new Error("pi-gateway: the loopback fallback requires bridge auth");
       }
-      startTcp(port, "127.0.0.1", { kind: "loopback-fallback", requireLocalCredential: true });
-      const server = wss as WebSocketServer;
-      try {
-        await new Promise<void>((resolve, reject) => {
-          server.once("listening", resolve);
-          server.once("error", reject);
-        });
-      } catch (err) {
-        server.close();
-        wss = null;
-        tcpKind = null;
-        throw err;
-      }
+      await startTcp(port, "127.0.0.1", { kind: "loopback-fallback", requireLocalCredential: true });
       fallbackReason = reason;
     },
     bridgeListeners() {
@@ -1363,7 +1750,7 @@ export function createPiGateway(
         // would leave the socket path behind with no trace of why.
         const pending = unbindGatewaySocket(socketServer, socketPath);
         const path = socketPath;
-        pending.catch((err: unknown) => {
+        pendingTeardown = pending.catch((err: unknown) => {
           console.error(`[gateway] failed to remove socket ${path}: ${String(err)}`);
         });
         socketServer = null;
@@ -1371,7 +1758,19 @@ export function createPiGateway(
       }
     },
 
+    stopped(): Promise<void> {
+      return pendingTeardown;
+    },
+
     sendToSession(sessionId: string, msg: ServerToExtensionMessage): boolean {
+      // The ONE side-thread gate: browser, REST, plugin and initial-prompt sends
+      // all land here, so a `/btw` prompt never reaches a session without the
+      // `btw` capability. Callers explain the refusal to their sender.
+      // See change: add-btw-side-thread (D2).
+      if (msg.type === "send_prompt" && btwSendRefusal(sessionManager.get(sessionId), msg) !== null) {
+        console.warn(`[gateway] refused /btw prompt for session ${sessionId}: no side-thread capability`);
+        return false;
+      }
       const ws = connections.get(sessionId);
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(msg));

@@ -170,7 +170,8 @@ describe("EditorPane — rail toggle (#6)", () => {
     renderPane("s1");
     const toggle = screen.getByTestId("tree-toggle");
     // Labelled + discoverable.
-    expect(toggle.getAttribute("aria-label")).toMatch(/toggle file tree/i);
+    // Accessible name begins with the visible label (WCAG 2.5.3): "Files".
+    expect(screen.getByRole("button", { name: /^Files/ })).toBe(toggle);
     expect(toggle.textContent).toContain("Files");
     // Collapsed by default (no persisted preference) — rail + divider absent.
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
@@ -444,7 +445,8 @@ describe("EditorPane — changed-on-disk verification wiring", () => {
     expect(screen.queryByTestId("monaco-viewer")).toBeNull();
     expect(screen.getByText("Loading viewer…")).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("monaco-viewer")).toBeTruthy(), { timeout: 2000 });
-    expect(monacoMounts.count).toBe(1);
+    // The mount counter bumps in a passive effect, which can flush after the DOM node appears.
+    await waitFor(() => expect(monacoMounts.count).toBe(1));
   });
 
   it("F9: Refresh clears the banner, re-captures the baseline, re-sends the watch set and remounts the viewer", async () => {

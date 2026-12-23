@@ -3,7 +3,7 @@
  * `~/.pi/agent/sessions/` and reading `.meta.json` sidecars.
  * Falls back to `.jsonl` parsing for sessions without cached meta.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, sep } from "node:path";
 import type { ArchivedSessionSummary } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
 import { loadConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
@@ -12,10 +12,11 @@ import { isResearchSessionProvenance, normalizeResearchSessionProvenance } from 
 import { resolvePiSessionsDir } from "@blackbelt-technology/pi-dashboard-shared/dashboard-paths.js";
 import { hasGitPathSegment } from "@blackbelt-technology/pi-dashboard-shared/platform/git.js";
 import { mergeSessionMeta, metaPath, readSessionMeta, type SessionMeta, writeSessionMeta } from "@blackbelt-technology/pi-dashboard-shared/session-meta.js";
-import { condenseForFirstMessage } from "@blackbelt-technology/pi-dashboard-shared/skill-block-parser.js";
 import type { DashboardSession, SessionSource } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { readServiceArchiveBackfillAt, stampServiceArchiveBackfill } from "../persistence/boot-state.js";
+import { decideContextWindow, firstExtractWindow, normalizeLoadedWindow, resolveFallback } from "./context-window.js";
 import { readJsonlMtime } from "./derive-ended-at.js";
+import { readJsonlHeaderSync } from "./jsonl-header-reader.js";
 import { mergePluginRefBag, projectPluginRefs, sanitizePersistedBags } from "./plugin-refs.js";
 import { STATS_EXTRACTOR_VERSION } from "@blackbelt-technology/pi-dashboard-shared/usage-totals.js";
 import { extractSessionStats } from "./session-stats-reader.js";
@@ -227,6 +228,8 @@ export function sessionFromMeta(
     statsExtractorVersion: meta.statsExtractorVersion,
     contextTokens: meta.contextTokens,
     contextWindow: meta.contextWindow,
+    contextWindowSource: meta.contextWindowSource,
+    contextWindowModel: meta.contextWindowModel,
     sessionFile,
     sessionDir,
     hidden: meta.hidden ?? false,
@@ -240,6 +243,9 @@ export function sessionFromMeta(
     // Restore unread bit from .meta.json so it survives server restart.
     // See change: session-card-unread-stripes.
     unread: meta.unread,
+    // See change: add-review-rows-to-question-stack.
+    unreadReason: meta.unreadReason,
+    unreadAt: meta.unreadAt,
     // Restore the tri-state git-repo signal from .meta.json so an ended/cold
     // session in a git repo keeps a truthy signal across server restarts
     // without a live bridge — the +Worktree button gate hides only on
@@ -266,6 +272,11 @@ export function sessionFromMeta(
     // opted to SHOW disappear after a restart (and a hidden one gain a card
     // when re-projected). See change: fix-automation-identity-persistence.
     automationRun: meta.automationRun,
+    // Generic background-run marker. Files written before it existed carry the
+    // plugin-stamped `kind` + `automationRun.visibility` pair: derive it so a
+    // hidden run stays off the board after upgrade, a shown one stays shown.
+    // See change: decouple-automation-plugin-core-hooks.
+    backgroundRun: meta.backgroundRun ?? (meta.kind && meta.automationRun ? { visibility: meta.automationRun.visibility } : undefined),
     // Restore the core-owned recovery opt-out so cold-start recovery can
     // classify an interrupted session without re-reading the sidecar. Absent
     // ⇒ recoverable (default true). See change: detach-automation-goal-from-core.
@@ -433,8 +444,11 @@ export function scanAllSessions(sessionsDir?: string, opts: ScanOptions = {}): S
       const sessionDir = cwdPath;
       const startedAt = extractTimestamp(jsonlFile);
 
-      // Try reading .meta.json
-      const meta = readSessionMeta(sessionFile);
+      // Try reading .meta.json. A legacy window is bound to its model and, when the registry
+      // has settled, upgraded BEFORE any re-extract merge.
+      // See change: authoritative-context-window (design D3).
+      const rawMeta = readSessionMeta(sessionFile);
+      const meta = rawMeta ? normalizeLoadedWindow(rawMeta) : rawMeta;
 
       if (meta && meta.cwd) {
         // Boot archive decision, BEFORE any stats extraction or cache-freshness
@@ -510,15 +524,14 @@ export function scanAllSessions(sessionsDir?: string, opts: ScanOptions = {}): S
         // Stale cache — re-extract stats and merge
         const stats = extractSessionStats(sessionFile);
         if (stats) {
-          // Pi's JSONL has no turn_end/contextUsage events, so stats.contextWindow
-          // is always inferContextWindow(model) — a hardcoded heuristic that pins
-          // any Claude model to 200k and ignores 1M Sonnet variants. The persisted
-          // meta.contextWindow came from a real live `turn_end` event, so it's
-          // authoritative; only fall back to the inferred value when the model
-          // changed (persisted value no longer applies) or none was persisted.
+          // Pi's JSONL has no turn_end/contextUsage events, so `stats.contextWindow` is only the
+          // name heuristic. The persisted window survives unless the model changed (it is bound to
+          // its model) or a candidate of equal-or-higher rank differs: the settled registry beats a
+          // heuristic or untagged value, never a bridge value of the same model.
+          // See change: authoritative-context-window (design D3).
           const effectiveModel = stats.model ?? meta.model;
-          const preserveContextWindow =
-            meta.contextWindow !== undefined && effectiveModel === meta.model;
+          const candidate = resolveFallback(effectiveModel);
+          const decided = candidate ? decideContextWindow(meta, candidate, effectiveModel) : null;
           const updated: SessionMeta = {
             ...meta,
             model: stats.model ?? meta.model,
@@ -530,7 +543,7 @@ export function scanAllSessions(sessionsDir?: string, opts: ScanOptions = {}): S
             cost: stats.cost,
             statsExtractorVersion: STATS_EXTRACTOR_VERSION,
             contextTokens: stats.lastTotalTokens,
-            contextWindow: preserveContextWindow ? meta.contextWindow : stats.contextWindow,
+            ...(decided ?? {}),
             cachedAt: Date.now(),
           };
           writeSessionMeta(sessionFile, updated);
@@ -568,7 +581,8 @@ export function scanAllSessions(sessionsDir?: string, opts: ScanOptions = {}): S
           cost: stats.cost,
           statsExtractorVersion: STATS_EXTRACTOR_VERSION,
           contextTokens: stats.lastTotalTokens,
-          contextWindow: stats.contextWindow,
+          // The registry when it knows the model, else the heuristic. See change: authoritative-context-window.
+          ...(firstExtractWindow(stats.model) ?? {}),
         } : {}),
         cachedAt: Date.now(),
       };
@@ -594,43 +608,4 @@ export function bootScanAllSessions(sessionsDir?: string, opts: ScanOptions = {}
   const result = scanAllSessions(sessionsDir, { ...opts, archiveServiceSessionsOnEnd: enabled, legacyPass });
   if (legacyPass) stampServiceArchiveBackfill();
   return result;
-}
-
-/** Synchronous JSONL header reader (used during scan) */
-function readJsonlHeaderSync(filePath: string): { id: string; cwd: string; name?: string; firstMessage?: string } | null {
-  try {
-    const content = readFileSync(filePath, "utf-8");
-    let header: any = null;
-    let name: string | undefined;
-    let firstMessage: string | undefined;
-
-    for (const line of content.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry.type === "session" && entry.id) header = entry;
-        if (entry.type === "session_info" && entry.name) name = entry.name;
-        // See change: render-skill-invocations-collapsibly.
-        if (!firstMessage && entry.type === "message" && entry.message?.role === "user") {
-          const msg = entry.message;
-          if (typeof msg.content === "string") {
-            firstMessage = condenseForFirstMessage(msg.content, 200);
-          } else if (Array.isArray(msg.content)) {
-            for (const part of msg.content) {
-              if (part.type === "text" && part.text) {
-                firstMessage = condenseForFirstMessage(part.text, 200);
-                break;
-              }
-            }
-          }
-        }
-        if (header && firstMessage) break;
-      } catch { /* skip malformed lines */ }
-    }
-
-    if (!header) return null;
-    return { id: header.id, cwd: header.cwd ?? "", name, firstMessage };
-  } catch {
-    return null;
-  }
 }
