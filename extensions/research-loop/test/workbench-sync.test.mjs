@@ -47,6 +47,26 @@ test('new native runs require exact parent proof, admit linked child only and re
 test('actual caller intersection recalculates operator discovery counts and revoked actions cannot transfer',async()=>{
  const f=fixture({ownerKey:JSON.stringify(['urn:pi-dashboard:local-operator','local-operator'])});const call={type:'message',id:'action-call',timestamp:'2026-10-30T01:00:01Z',message:{role:'assistant',content:[{type:'toolCall',id:'tool-1',name:'research_loop',arguments:{action:'claim-gate',claimId:'claim-1',task:'DO-NOT-KEEP'}}]}},result={type:'message',id:'action-result',timestamp:'2026-10-30T01:00:02Z',message:{role:'toolResult',toolCallId:'tool-1',toolName:'research_loop',isError:false}};const alice=f.addParent('alice',[response('alice-entry'),call,result]),bob=f.addParent('bob',[response('bob-entry')],{iss:'fixture',sub:'bob'});f.start();try{await f.collector.tick();assert.equal(f.collector.readForCaller(f.binding,[alice]).observedUsage.responses,1);assert.equal(f.collector.readForCaller(f.binding,[bob]).actions.length,0);assert.equal(f.collector.readForCaller(f.binding,[alice]).actions.length,1);write(alice.sessionFile.replace('.jsonl','.meta.json'),{cwd:f.cwd,principalOwner:bob.principalOwner,pluginRefs:{'res-workflow':{resWorkflow:{...alice.resWorkflow,joinedAt:'2026-10-30T04:00:00Z'}}}});await f.collector.tick();const changed={...alice,principalOwner:bob.principalOwner,resWorkflow:{...alice.resWorkflow,joinedAt:'2026-10-30T04:00:00Z'}};assert.equal(f.collector.readForCaller(f.binding,[changed]).actions.length,0);assert.equal(f.collector.readForCaller(f.binding,[alice]).executions.length,0);}finally{f.collector.close();}
 });
+test('a fresh dispatch cannot restore a parent with conflicting checkpoint identity', async () => {
+ const f = fixture(), parent = f.addParent('lead', [response('lead-entry')]);
+ f.start();
+ try {
+  await f.collector.tick();
+  const child = f.addParent('worker');
+  child.researchSession = {
+   schema: 'pi-research-session.v1', origin: 'research_session', relation: 'dispatch',
+   workflowCwd: f.cwd, parentSessionId: parent.id, creatorSessionId: parent.id,
+   spawnToken: 'fixture-dispatch-token', adoptionId: f.adoptionId, charterHash: f.binding.charterHash,
+  };
+  for (const resWorkflow of [undefined, { ...parent.resWorkflow, joinedAt: '2026-10-30T04:00:00Z' }]) {
+   const view = readWorkbenchSyncCheckpoint(f.options, f.binding, [child, { ...parent, resWorkflow }]);
+   assert.deepEqual(view.executions.map(row => row.sessionId), [child.id]);
+   assert.deepEqual(view.relations, []);
+   assert.equal(view.coverage.parentSessions, 1);
+   assert.equal(view.observedUsage.responses, 0);
+  }
+ } finally { f.collector.close(); }
+});
 test('HTTP requires actual proxy credential, forwards caller cookies, and rechecks final owner intersection',async()=>{
  const f=fixture(),p=f.addParent('parent-1',[response('entry-1')]);f.start();await f.collector.tick();const calls=[];let revoke=false;const fetcher=async(url,options)=>{calls.push({url,headers:options.headers});if(options.headers.cookie==='invalid')return new Response('{}',{status:401});if(url.includes('/api/sessions/archived?'))return Response.json({success:true,data:{items:[]}});if(url.endsWith('/api/sessions'))return Response.json({success:true,data:revoke&&calls.length>3?[]:[p]});return Response.json({cwd:f.cwd,adopted:true,adoption:{id:f.adoptionId},research:{'state.json':JSON.stringify({charter:f.charter})}});};const server=createWorkbenchSyncServer({collector:f.collector,dashboardOrigin:'http://127.0.0.1:8000',proxyToken:'synthetic-proxy-token',fetcher});await new Promise(r=>server.listen(0,'127.0.0.1',r));const url='http://127.0.0.1:'+server.address().port+'/api/res-workflow/workbench-sync?cwd='+encodeURIComponent(f.cwd);try{assert.equal((await fetch(url)).status,401);assert.equal(calls.length,0);assert.equal((await fetch(url,{headers:{'x-pi-local-token':'synthetic-proxy-token','x-pi-caller-local':'1',cookie:'invalid'}})).status,401);calls.length=0;let response=await fetch(url,{headers:{'x-pi-local-token':'synthetic-proxy-token','x-pi-caller-local':'1',cookie:'alice-cookie'}});assert.equal(response.status,200);assert.equal((await response.json()).observedUsage.responses,1);assert.equal(calls.length,6);assert.ok(calls.every(c=>c.headers.cookie==='alice-cookie'&&c.headers['x-pi-local-token']==='synthetic-proxy-token'&&c.url.startsWith('http://127.0.0.1:8000/api/')));calls.length=0;revoke=true;response=await fetch(url,{headers:{'x-pi-local-token':'synthetic-proxy-token','x-pi-caller-local':'1'}});const body=await response.json();assert.equal(body.executions.length,0);assert.equal(body.observedUsage.responses,0);}finally{await new Promise(r=>server.close(r));f.collector.close();}
 });

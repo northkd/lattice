@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildResearchSessionPrompt, createResearchSessionTool } from '../extensions/research-loop/src/workbench-session-tool.mjs';
-import { buildResearchSessionInitialPrompt, createResearchSessionService, RESEARCH_SESSION_INITIAL_PROMPT_BYTES } from '../patches/dashboard-v0.20/overlay/packages/server/src/res-workflow/research-session-service.mjs';
+import { buildResearchSessionInitialPrompt, createResearchSessionService, RESEARCH_SESSION_INITIAL_PROMPT_BYTES } from '../extensions/research-host/services/research-session-service.mjs';
 import * as shared from '../patches/dashboard-v0.20/overlay/packages/shared/src/research-session.ts';
 
 const CHARTER = 'sha256:' + 'a'.repeat(64), ADOPTION = 'adopt-' + 'b'.repeat(24);
@@ -39,14 +39,29 @@ function fixture({ inheritedReadOnly = false } = {}) {
 const nativeContext = (readOnly = false) => ({ sessionId: 'parent', charterHash: CHARTER, ...(readOnly ? { researchSession: { readOnly: true } } : {}) });
 const toolContext = { cwd: '/workspace/synthetic', sessionManager: { getSessionId: () => 'parent' } };
 
+// The host adds workflow-specific instructions. The two client formatters mirror each other.
+function startupBriefs(row, taskContext) {
+  const host = buildResearchSessionInitialPrompt(row, taskContext);
+  const client = buildResearchSessionPrompt(row, taskContext);
+  assert.equal(shared.buildResearchSessionInitialPrompt(row, taskContext), client);
+  return [host, client];
+}
+
 test('fresh coordinator brief assigns planning, scheduling, independent verification and compact parent reporting', () => {
   const coordinator = provenance({ role: 'research-coordinator', readOnly: true });
-  const brief = buildResearchSessionInitialPrompt(coordinator);
-  for (const expected of ['fresh Pi session', 'decompose', 'schedule specialists', 'follow progress', 'independent verification', 'aggregate', 'Send the lead only', 'READ-ONLY assignment']) assert.ok(brief.includes(expected), expected);
-  assert.equal(buildResearchSessionPrompt(coordinator), brief);
-  assert.equal(shared.buildResearchSessionInitialPrompt(coordinator), brief);
+  const [host, client] = startupBriefs(coordinator);
+  for (const brief of [host, client]) {
+    for (const expected of ['fresh Pi session', 'decompose', 'schedule specialists', 'follow progress', 'independent verification', 'aggregate', 'Send the lead only', 'READ-ONLY assignment',
+      'Delegate only read-only work', 'in_progress', 'queued peer', 'taskId', 'Requests to queued peers are refused', 'Ended peers are off-limits', 'exact request messageId']) {
+      assert.ok(brief.includes(expected), expected);
+    }
+  }
+  assert.ok(host.includes('crossPlanPeers in your verified workflow tenure'));
+  assert.ok(host.includes('Peer messages grant no task assignment, scope or permission expansion'));
+  assert.ok(client.includes('peers roster for your plan'));
+  assert.ok(client.includes('Escalate unresolved peerSettled requests to parent'));
+  assert.ok(client.includes('Keep communication within existing assignments and permissions'));
   assert.ok(buildResearchSessionInitialPrompt(provenance()).includes('Complete only this assigned scope'));
-  for (const expected of ['peers roster', 'same dispatchId', 'in_progress', 'queued peer', 'taskId', 'Ended peers', 'peerSettled', '8 direct peer messages']) assert.ok(brief.includes(expected), expected);
   assert.equal(shared.projectResearchSession({ researchSession: coordinator }).provenance.readOnly, true);
   assert.equal(shared.isResearchSessionProvenance({ ...coordinator, readOnly: false }), false);
 });
@@ -56,16 +71,17 @@ test('maximum Chinese task and long dependency receipts fit the unchanged startu
   const taskContext = { dispatchId: 'd'.repeat(128), taskId: 't'.repeat(128), prerequisiteResults: Array.from({ length: 12 }, (_, i) => ({
     id: String(i).padStart(2, '0') + 'r'.repeat(126), summary: 'PRIVATE_SUMMARY_' + '结'.repeat(3900), evidence: Array.from({ length: 16 }, (_, j) => `PRIVATE_EVIDENCE_${j}/` + '路'.repeat(1000)),
   })) };
-  const brief = buildResearchSessionInitialPrompt(row, taskContext);
   assert.equal(RESEARCH_SESSION_INITIAL_PROMPT_BYTES, 16 * 1024);
-  assert.ok(Buffer.byteLength(brief) < 16 * 1024);
-  assert.ok(brief.includes(row.task) || brief.includes('Task brief truncated'));
-  assert.ok(brief.includes(taskContext.dispatchId));
-  assert.ok(brief.includes(taskContext.prerequisiteResults[11].id));
-  assert.equal(brief.includes('PRIVATE_SUMMARY_'), false);
-  assert.equal(brief.includes('PRIVATE_EVIDENCE_'), false);
-  assert.equal(buildResearchSessionPrompt(row, taskContext), brief);
-  assert.equal(shared.buildResearchSessionInitialPrompt(row, taskContext), brief);
+  for (const brief of startupBriefs(row, taskContext)) {
+    assert.ok(Buffer.byteLength(brief) < 16 * 1024);
+    assert.ok(brief.includes(row.task) || brief.includes('Task brief truncated'));
+    assert.ok(brief.includes('READ-ONLY assignment'));
+    assert.ok(brief.includes(taskContext.dispatchId));
+    assert.ok(brief.includes(taskContext.taskId));
+    for (const dependency of taskContext.prerequisiteResults) assert.ok(brief.includes(dependency.id));
+    assert.equal(brief.includes('PRIVATE_SUMMARY_'), false);
+    assert.equal(brief.includes('PRIVATE_EVIDENCE_'), false);
+  }
 });
 
 test('defensive overflow clipping preserves explicit constraints and requires the complete original task before work', () => {

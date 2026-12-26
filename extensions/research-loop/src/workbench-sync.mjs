@@ -485,8 +485,12 @@ function projectWorkbenchObservation(scope, state, sessions, heartbeatAt) {
   const provenance = new Map();
   const checkpoints = new Map();
   const usage = emptyUsage();
-  const callerSessions = new Map(sessions.map(row => [row.id, row]));
+  const callerSessions = new Map();
   for (const row of sessions) {
+    // Fresh sessions may lack a checkpoint. A conflicting identity must also stay out of legacy parent lookup.
+    const checkpoint = state.parents[row.id];
+    if (checkpoint && checkpoint.identity !== parentIdentity(row)) continue;
+    callerSessions.set(row.id, row);
     if (eligible(row, scope)) {
       rows.set(row.id, row);
       const dispatch = dispatchProvenance(row, scope);
