@@ -36,7 +36,7 @@ for path in sorted(ROOT.rglob('*')):
         findings.append({'path': str(rel), 'rule': 'runtime-private-file'})
     if path.stat().st_size > 5 * 1024 * 1024:
         findings.append({'path': str(rel), 'rule': 'oversized-asset'})
-    if path.suffix.lower() in {'.png', '.jpg', '.webp', '.gif'}:
+    if path.suffix.lower() in {'.png', '.jpg', '.webp', '.gif', '.mp4'}:
         continue
     try:
         text = path.read_text(encoding='utf-8')

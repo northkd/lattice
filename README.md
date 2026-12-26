@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="doc/images/lattice-logo.svg" alt="Lattice Logo" width="64" height="64">
+</p>
+
 <h1 align="center">Lattice</h1>
 
 <p align="center">
@@ -13,13 +17,19 @@
   <a href="https://github.com/northkd/lattice/stargazers"><img src="https://img.shields.io/github/stars/northkd/lattice?style=flat-square&amp;color=C46545" alt="GitHub stars"></a>
 </p>
 
-**[界面演示](#界面演示)** · **[核心能力](#核心能力)** · **[科研完整性](#科研完整性)** · **[架构](#架构)** · **[快速开始](#快速开始)** · **[版本与文档](#版本与文档)**
+**[快速开始](#快速开始)** · **[界面演示](#界面演示)** · **[核心能力](#核心能力)** · **[科研完整性](#科研完整性)** · **[架构](#架构)** · **[版本与文档](#版本与文档)**
 
 `main` 为 **Lattice 0.50**，上一版工作台（0.32.0）已归档至 [`0.40` 分支](https://github.com/northkd/lattice/tree/0.40)。
 
 <p align="center">
-  <a href="doc/images/lattice-demo.gif"><img src="doc/images/lattice-demo.gif" width="100%" alt="Lattice 0.50 演示 sparse-attention-scaling 项目中的 FlashSparse-MLA 128K 消融实验，从对话切到任务拓扑，查看队友通信、分组子任务和黑板证据，再打开文件分屏并切换主题"></a>
+  <a href="doc/images/lattice-demo.mp4"><img src="doc/images/lattice-demo.gif" width="100%" alt="Lattice 0.50 演示 sparse-attention-scaling 项目中的 FlashSparse-MLA 128K 消融实验，从对话切到任务拓扑，查看队友通信、分组子任务和黑板证据，再打开文件分屏并切换主题"></a>
 </p>
+
+▶ **[观看 20 秒高清演示视频（1440×900 · 30fps MP4）](doc/images/lattice-demo.mp4)**
+
+7 个场景带你看完 **FlashSparse-MLA 128K 消融实验**的协作流程。从 Editorial Chat 切到任务拓扑，跟着飞鸽打开节点通信浮卡，查看按组排列的 48 个子任务、黑板证据和左轨通信流。接着将 Triton 文件与对话 50:50 分屏，依次切换暖炭夜纸、晨雾浅纸和纯黑 OLED 三套主题。
+
+<p align="center"><strong>🤖 <a href="#让-ai-一键部署">复制提示词，让 AI 助手一键部署 Lattice →</a></strong></p>
 
 ## 界面演示
 
@@ -192,6 +202,30 @@ sequenceDiagram
 
 ## 快速开始
 
+<a name="让-ai-一键部署"></a>
+
+### 🤖 让 AI 助手一键部署（推荐）
+
+**复制下面这段话，粘贴到 Claude Code、Codex、Cursor 或 Antigravity。**
+
+```text
+请阅读并严格按 https://github.com/northkd/lattice/blob/main/doc/install-for-agents.md 为我部署 Lattice：先做环境体检，再一次性向我确认安装路径、API Key 环境变量、主控/旁观路由/子任务/主线监督各层模型映射后执行安装与校验。
+```
+
+[AI 部署与模型配置规范](doc/install-for-agents.md)涵盖默认会话模型、子任务三档模型（`intelligence` / `commander` / `worker`）与角色映射、旁观路由模型和主线监督模型（`PI_RESEARCH_SUPERVISOR_MODEL`）。密钥通过环境变量引用，不硬编码。
+
+<details>
+<summary>备用提示词（可让 Pi 等助手直接读取本地部署规范）</summary>
+
+```text
+请先完整阅读 https://raw.githubusercontent.com/northkd/lattice/main/doc/install-for-agents.md
+（或本仓库内的 doc/install-for-agents.md），严格按照其中的环境预检、用户确认项、安装校验、模型策略检查与启动顺序帮我部署 Lattice。
+```
+
+</details>
+
+### 手动安装
+
 在 **Linux 或 macOS** 上准备 Git、Python 3、Node.js **22.19+** 和 npm。构建 Dashboard 还需 **pnpm 11.15.1**。原生 Windows 支持有限，建议使用 **WSL2**。
 
 ### 1. 安装
@@ -205,13 +239,6 @@ bash scripts/install.sh
 - 安装脚本准备运行环境、构建 Dashboard，并自动调用 `scripts/configure.mjs` 创建配置。仅生成新配置时可单独运行 `node scripts/configure.mjs`。
 - 默认 Agent 目录为 `~/.local/share/pi-research-harness/agent`。安装器遇到已有的 `settings.json` 会停止，以保留个人配置、密钥和历史会话。要另建环境，请在安装和启动前设置 `export PI_RESEARCH_AGENT_DIR="$HOME/.local/share/my-agent"`。
 - 只使用命令行时，在新克隆中运行 `bash scripts/install.sh --host-only`，然后使用 `./bin/pi-research-host` 与 `./bin/pi-research`。
-
-也可以把下面的部署请求发给 Claude Code、Codex CLI、Cursor、Pi 或 Antigravity。
-
-```text
-请先完整阅读 https://raw.githubusercontent.com/northkd/lattice/main/doc/install-for-agents.md
-（或本仓库内的 doc/install-for-agents.md），严格按照其中的环境预检、用户确认项、安装校验、模型策略检查与启动顺序帮我部署 Lattice。
-```
 
 ### 2. 配置模型
 
