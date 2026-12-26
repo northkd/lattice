@@ -30,6 +30,31 @@ const pairButton = () => within(screen.getByRole("navigation", { name: "通信�
 afterEach(cleanup);
 
 describe("ResearchCommExplorer", () => {
+  it("shows channel details and routes timeline actions to the sender when available", () => {
+    const onOpenSession = vi.fn();
+    const onLocateNode = vi.fn();
+    const channels = buildDisplayCommunications([
+      { ...items[5]!, id: "route", sourceRole: "router" },
+      { ...items[0]!, id: "review", edgeKind: "parent-child", sourceRole: "research-mainline-supervisor" },
+      items[2]!,
+    ], { sessionTitles });
+    render(<ResearchCommExplorer rows={channels} {...{ onOpenSession, onLocateNode }} topologySessionIds={new Set(["alpha"])} />);
+    const [review, request, route] = messageStream().getAllByRole("article");
+    expect(within(review!).getByText("监督")).toBeTruthy();
+    expect(within(review!).queryByRole("button", { name: "定位节点" })).toBeNull();
+    fireEvent.click(within(review!).getByRole("button", { name: /进入会话/ }));
+    expect(onOpenSession).toHaveBeenCalledWith("beta");
+    expect(within(route!).getByText("路由")).toBeTruthy();
+    fireEvent.click(within(route!).getByRole("button", { name: "定位节点" }));
+    expect(onLocateNode).toHaveBeenCalledWith("alpha");
+    expect(within(request!).getByText("同级协作")).toBeTruthy();
+    const details = within(request!).getByText("展开技术细节");
+    fireEvent.click(details);
+    expect(details.closest("details")?.open).toBe(true);
+    expect(within(details.closest("details")!).getByText("验证")).toBeTruthy();
+    expect(within(pairButton()).getByTitle("待回复")).toBeTruthy();
+  });
+
   it("groups unordered pairs and switches between a newest-first timeline and a chronological dialogue", () => {
     render(<ResearchCommExplorer rows={rows} />);
     const rail = within(screen.getByRole("navigation", { name: "通信对话" }));

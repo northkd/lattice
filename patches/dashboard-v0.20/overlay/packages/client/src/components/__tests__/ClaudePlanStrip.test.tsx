@@ -58,4 +58,12 @@ describe("ClaudePlanStrip", () => {
     expect(header.getAttribute("aria-expanded")).toBe("false");
     expect(header.textContent).toContain("正在核对端点数据");
   });
+
+  it("caps the checklist to maxVisibleRows while keeping all items scrollable", () => {
+    render(<ClaudePlanStrip items={items} maxVisibleRows={4} />);
+    const list = screen.getByRole("list");
+    expect(list.style.maxHeight).toBe("96px");
+    expect(list.getAttribute("data-max-rows")).toBe("4");
+    expect(within(list).getAllByRole("listitem")).toHaveLength(items.length);
+  });
 });

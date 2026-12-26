@@ -179,6 +179,7 @@ describe("research workspace surfaces", () => {
     expect(panel.textContent).not.toContain("全部完成");
     expect(within(panel).queryByRole("tab", { name: /未完成/ })).toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(board.getByRole("button", { name: "调度与视图" }));
     fireEvent.click(screen.getByTestId("research-open-queue-modal"));
     const queue = screen.getByTestId("research-dispatch-queue-modal");
     expect(within(queue).queryByTestId("research-incomplete-tasks")).toBeNull();
@@ -219,6 +220,7 @@ describe("research workspace surfaces", () => {
     expect(board.getByRole('button', { name: /worker-1$/ })).toBeTruthy();
     expect(board.getByRole('button', { name: /早期核验会话$/ })).toBeTruthy();
     expect(view.container.textContent).not.toContain('01a226');
+    fireEvent.click(board.getByRole("button", { name: "调度与视图" }));
     fireEvent.click(screen.getByTestId('research-open-queue-modal'));
     const modal = screen.getByTestId('research-dispatch-queue-modal');
     expect(modal.textContent).toContain('Ba 分支 NEB 端点验证');
@@ -370,6 +372,10 @@ describe("research workspace surfaces", () => {
     expect(board.queryByRole("button", { name: /当前协作者$/ })).toBeNull();
 
     // Queue modal opens on demand from the toolbar button and hides completed tasks.
+    expect(screen.queryByRole("button", { name: "运行概览" })).toBeNull();
+    fireEvent.click(board.getByRole("button", { name: "调度与视图" }));
+    expect(board.getByRole("button", { name: "运行概览" })).toBeTruthy();
+    expect(board.getByRole("button", { name: "刷新状态" })).toBeTruthy();
     expect(screen.getByText("Multi-Agent 1")).toBeTruthy();
     expect(screen.queryByTestId("research-dispatch-queue-modal")).toBeNull();
     fireEvent.click(board.getByRole("button", { name: "队列管理" }));
@@ -380,6 +386,8 @@ describe("research workspace surfaces", () => {
     fireEvent.click(within(modal).getByRole("button", { name: "关闭调度队列弹窗" }));
     expect(screen.queryByTestId("research-dispatch-queue-modal")).toBeNull();
 
+    fireEvent.click(board.getByRole("button", { name: "并发配额 4·3" }));
+    expect(board.getByRole("form", { name: "并发配额" })).toBeTruthy();
     const multiInput = screen.getByLabelText("Multi-Agent 并发数") as HTMLInputElement;
     const subInput = screen.getByLabelText("Subagent 并发数") as HTMLInputElement;
     expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
@@ -388,6 +396,8 @@ describe("research workspace surfaces", () => {
     fireEvent.blur(subInput);
     await waitFor(() => expect(state.limits).toEqual({ maxMultiAgents: 2, maxSubagents: 1 }));
     await waitFor(() => expect(multiInput.disabled).toBe(false));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(board.getByRole("button", { name: "并发配额 2·1" })).toBeTruthy();
     fireEvent.click(board.getByRole("button", { name: "上一轮协作者" }));
     fireEvent.click(board.getByRole("button", { name: "解除协作关联" }));
     expect(screen.getByRole("group", { name: "确认移除节点" }).textContent).toContain("上一轮协作者");
@@ -489,7 +499,7 @@ describe("research workspace surfaces", () => {
     }));
 
     render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
-    await waitFor(() => expect(screen.getByTestId("research-open-queue-modal")).toBeTruthy());
+    fireEvent.click(await screen.findByRole("button", { name: "调度与视图" }));
     fireEvent.click(screen.getByTestId("research-open-queue-modal"));
     const modal = screen.getByTestId("research-dispatch-queue-modal");
     expect(within(modal).getByTestId("research-multi-agent-queue")).toBeTruthy();

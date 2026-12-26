@@ -24,6 +24,7 @@ import { usePopoverBoundary } from "../../lib/state/PopoverBoundaryContext.js";
 import { ImagePreviewStrip } from "../preview/ImagePreviewStrip.js";
 import { ModelSelector } from "../settings/ModelSelector.js";
 import { RolePickNoticeCallout } from "../settings/RolePickNotice.js";
+import { useOptionalThemeContext } from "../settings/ThemeProvider.js";
 import { ContextRing } from "../session/ContextRing.js";
 import type { ContextUsageValue } from "../session/ring-math.js";
 import { DELIVERY_ITEM_CLASS, DeliveryChip, type DeliveryMode, DeliveryRadioItems, useMenuKeys } from "./ComposerDeliveryMenu.js";
@@ -340,6 +341,8 @@ export function shouldWalkFileQuery(query: string): boolean {
 
 type StopState = "idle" | "aborting" | "killing";
 
+const SEND_BUTTON_CLASS = "focus-ring flex-none flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-[var(--accent-solid)] text-white enabled:hover:brightness-110 disabled:bg-[var(--bg-surface)] disabled:text-[var(--text-muted)] disabled:cursor-not-allowed";
+
 /** Delivery states move from the toolbar chip into `＋` below this composer width (26.25rem = 420 px at the default root). */
 const DELIVERY_FOLD_REM = 26.25;
 
@@ -360,6 +363,7 @@ function isBelowDeliveryFold(card: HTMLElement | null): boolean {
 
 export function CommandInput({ commands: externalCommands, allowImageOnlySend = true, onSend, onListFiles, fileResults, disabled, sessionStatus, retrying, onAbort, onForceKill, onStopAfterTurn, pendingPrompt, onCancelPending, sessionId, draft, onDraftChange, invalid, history, images, onImagesChange, currentCwd, onViewLocal, onOpenInlineTerminal, sessionMessages, model, models, favorites, onToggleFavorite, thinkingLevel, onSelectModel, onSelectThinkingLevel, onRefreshModels, onOpenProviderSettings, modelRefreshErrors, currentTool, streamingText, contextUsage, contextBreakdown, onOpenContextBreakdown, onCompact, commandsOrigin, sendLabel, modelTag, thinkingTag, unsetLabel, toolbarExtra, btw }: Props) {
   const { t } = useI18n();
+  const theme = useOptionalThemeContext();
   // One-shot `@role` pick for the model chip (resolves once; never follows later
   // role changes). See change: add-role-aware-model-refs.
   const rolePick = useRolePick({
@@ -1052,7 +1056,7 @@ export function CommandInput({ commands: externalCommands, allowImageOnlySend = 
       <button
         onClick={() => handleSend(deliveryMode === "queue" ? "followUp" : "steer")}
         disabled={disabled || pendingIdle || (!text.trim() && !(allowImageOnlySend && pendingImages.length > 0))}
-        className="focus-ring flex-none flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] hover:opacity-90 disabled:bg-[var(--bg-surface)] disabled:text-[var(--text-muted)] disabled:cursor-not-allowed"
+        className={SEND_BUTTON_CLASS}
         title={sendLabel ?? t("command.send", undefined, "Send")}
         aria-label={sendLabel ?? t("command.send", undefined, "Send")}
         data-testid="send-button"
@@ -1117,7 +1121,7 @@ export function CommandInput({ commands: externalCommands, allowImageOnlySend = 
       onMouseDown={(e) => e.preventDefault()}
       onClick={() => handleSend(deliveryMode === "queue" ? "followUp" : "steer")}
       disabled={disabled}
-      className="focus-ring flex-none ml-1.5 flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] hover:opacity-90"
+      className={`${SEND_BUTTON_CLASS} ml-1.5`}
       title={midTurnSendLabel}
       aria-label={midTurnSendLabel}
       data-testid="send-while-working"
@@ -1137,6 +1141,7 @@ export function CommandInput({ commands: externalCommands, allowImageOnlySend = 
     <div
       ref={composerRef}
       data-testid="composer-root"
+      data-workspace-palette={theme?.themeName}
       data-tour="L-composer"
       style={{ minHeight: `${CHAT_COMPOSER_BOUND}px` }}
       /* Height budget (fix-quota-widget-clipping, define-chat-pane-below-floor-allocation):
@@ -1146,7 +1151,7 @@ export function CommandInput({ commands: externalCommands, allowImageOnlySend = 
          An explicit min-height: 72px (CHAT_COMPOSER_BOUND) and shrink allow it to participate in
          below-floor allocation down to its bound.
          The scrolling is delegated to `composer-card` instead — flex-column + `min-h-0` there. */
-      className="border-t border-[var(--border-primary)] p-3 relative flex flex-col shrink min-h-0 max-h-[40%]"
+      className="mx-auto w-[calc(100%-1.5rem)] sm:w-[calc(100%-2rem)] pt-1.5 pb-3 relative flex flex-col shrink min-h-0 max-h-[40%]"
     >
       {/* Autocomplete dropdown — grouped by source with badges + arg hints.
           `left-3 right-3` pins BOTH composer edges, so it stays immune to the
@@ -1278,8 +1283,8 @@ export function CommandInput({ commands: externalCommands, allowImageOnlySend = 
         /* ONE focus indicator: the card border at full `--accent` (3:1 non-text
            contract); the textarea draws no ring of its own.
            See change: redesign-composer-session-strip (D7). */
-        className={`@container min-h-0 overflow-y-auto bg-[var(--bg-tertiary)] border rounded-xl px-2.5 pt-2 pb-1.5 transition-colors ${
-          invalid ? "border-[var(--severity-error-border)]" : focused ? "border-[var(--accent)]" : "border-[var(--border-secondary)]"
+        className={`chat-editorial-composer-card @container w-full min-h-0 overflow-y-auto bg-[var(--bg-tertiary)] border rounded-[15px] shadow-sm px-3 pt-2.5 pb-2 transition-colors ${
+          invalid ? "border-[var(--severity-error-border)]" : "border-[var(--border-primary)] focus-within:border-[var(--accent)]"
         }`}
       >
         {/* Pasted-image error banner + thumbnail strip (attachments row). */}

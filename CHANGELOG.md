@@ -1,5 +1,27 @@
 # Changelog
 
+## Lattice 0.50.0 — 2026-12-27
+
+`main` 启用全新 Web Workbench 和 Editorial Chat。上一版 `main`（Lattice 0.32.0）原样归档至 [`0.40` 分支](https://github.com/northkd/lattice/tree/0.40)。
+
+### 工作台与对话
+
+- Editorial Calm 提供暖炭夜纸（Warm Charcoal Dark）、晨雾纸感（Morning Mist Light）和纯黑（Pure Black OLED）三套主题。Editorial Motion 统一工作台的动效与过渡。
+- Editorial Chat 采用全宽无边框正文。多步执行时，进度归入「过程」，分割线标出「最终答复」。紧凑托盘集中显示执行步骤，「✦ 推理」自动生成摘要，长文件路径缩短显示。
+- 系统自动续跑提示默认折叠。回复底部常驻复制（Copy）和创建分支（Fork）入口，输入区（ComposerDock）与 Plan 条对齐。
+
+### 拓扑、黑板与通信
+
+- 拓扑顶栏收为两行，派发操作移入浮层，并发配额悬浮显示。四行节点卡片直接展示模型和实时费用。飞鸽沿曲线标出消息流向，点击 `⇄` 即可在节点旁查看双方对话。
+- 右侧栏分组收纳 Subagent，自动提取以动作开头的短标题，去除恢复会话时重复的提示语。
+- Style C 黑板以 40/60 分栏展示清单与正文，可从证据跳回拓扑节点。Style A 通信视图在左侧按会话双方分组，右侧展示消息线程。
+- 在 Files 中打开文件即可与对话 50:50 分屏。左下角新增 CPU/MEM 实时折线图，月报统一展示各模型的速度和费用。
+
+### 文档与安装
+
+- README 新增 [FlashSparse-MLA 128K 消融实验动图](doc/images/lattice-demo.gif)及明暗主题对照图。
+- 更新 Dashboard 0.12.1 的覆盖层清单 `config/dashboard-v020.json`，同步新版工作台文件及摘要。
+
 ## Lattice 0.32.0 — 2026-12-23
 
 - 默认安装的 Pi Research Dashboard 升级到 0.12.1，并基于固定上游提交 `14f53d25c0`（v0.12.1 之后的 develop 基线）重建 `patches/dashboard-v0.20/overlay/` 本地定制覆盖层（619 个文件）。

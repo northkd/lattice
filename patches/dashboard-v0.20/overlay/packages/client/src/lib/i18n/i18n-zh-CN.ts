@@ -2669,6 +2669,7 @@ export const zhCNCatalog: Record<string, string> = {
   "themes.github": "GitHub",
   "themes.gruvbox": "Gruvbox",
   "themes.nord": "Nord",
+  "themes.pureBlack": "纯黑",
   "themes.rosePine": "Rosé Pine",
   "themes.solarized": "Solarized",
   "themes.tokyoNight": "Tokyo Night",

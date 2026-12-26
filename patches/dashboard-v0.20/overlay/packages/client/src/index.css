@@ -108,36 +108,40 @@
   --z-toast: 60;
   --z-lightbox: 70;
 
-  /* Backgrounds — wider contrast gaps for dark mode */
-  --bg-primary: #0a0a0a;       /* page background */
-  --bg-secondary: #141414;     /* panels, sidebar, expanded areas */
-  --bg-tertiary: #1e1e1e;      /* cards, inputs, selected items */
-  --bg-surface: #2a2a2a;       /* badges, buttons, elevated surfaces */
-  --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-selected: #1e1e1e;
-  --bg-code: #1a1a1a;          /* code blocks, tool output */
-  --bg-canvas: #141414;        /* PDF viewer gutter (pdf-preview-continuous-scroll) */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --fluent-ease: var(--ease-out);
+  --radius-control: 7px;
+  --radius-surface: 12px;
+  --radius-dialog: 14px;
+
+  /* Backgrounds */
+  --bg-primary: #141311;       /* page background */
+  --bg-secondary: #191715;     /* panels, sidebar, expanded areas */
+  --bg-tertiary: #1f1d1a;      /* cards, inputs, selected items */
+  --bg-surface: #282521;       /* badges, buttons, elevated surfaces */
+  --bg-hover: rgba(243, 239, 230, 0.06);
+  --bg-selected: #24211d;
+  --bg-code: #181613;          /* code blocks, tool output */
+  --bg-canvas: #141311;        /* PDF viewer gutter (pdf-preview-continuous-scroll) */
   --bg-overlay: rgba(0, 0, 0, 0.6);
   --table-stripe: rgba(255, 255, 255, 0.045); /* markdown table zebra overlay */
 
   /* Text — clear hierarchy */
-  --text-primary: #e5e5e5;     /* headings, important text */
-  --text-secondary: #b0b0b0;   /* body text, descriptions */
+  --text-primary: #f1ede5;     /* headings, important text */
+  --text-secondary: #c1bebb;   /* body text, descriptions */
   /* --text-tertiary carries 10-11px body text: AA 4.5:1 on --bg-tertiary AND
      --bg-surface. Mirrors themes.ts baseDark exactly (parity is tested).
      See change: stop-discarding-known-session-state. */
-  --text-tertiary: #919191;    /* labels, secondary info */
-  --text-muted: #585858;       /* hints, disabled text */
-  --text-faint: #3a3a3a;       /* very subtle text */
+  --text-tertiary: #9a9590;    /* labels, secondary info */
+  --text-muted: #736c62;       /* hints, disabled text */
+  --text-faint: #49443e;       /* very subtle text */
 
   /* Borders */
-  --border-primary: #252525;   /* main borders */
-  --border-secondary: #333333; /* subtle dividers */
-  --border-subtle: rgba(255, 255, 255, 0.06);
-  /* Perceivable boundary for an overlay surface floating on --bg-primary.
-     Exists to satisfy WCAG 2.1 SC 1.4.11 (3:1 non-text contrast): measures
-     5.01:1 against --bg-primary. No other border token qualifies
-     (--border-secondary is 1.57:1). See change: fix-replay-pill-a11y-and-collision. */
+  --border-primary: #2a2723;   /* main borders */
+  --border-secondary: #38342e; /* subtle dividers */
+  --border-subtle: rgba(243, 239, 230, 0.08);
+  /* Overlay boundary, at least 3:1 against the page. */
   --border-strong: #808080;
 
   /* Sidebar directory rail: the gray vertical line that represents the folder
@@ -146,43 +150,27 @@
   --rail-directory: rgba(255, 255, 255, 0.22);
   --grip-dot: #7a7a7a;
 
-  /* Accents */
-  --accent-blue: #3b82f6;
-  --accent-green: #22c55e;
-  --accent-yellow: #eab308;
-  --accent-red: #ef4444;
-  --accent-purple: #a855f7;
-  --accent-orange: #f97316;
-  /* Accent-text role: same hue, AA 4.5:1 on surface/tertiary/primary/card fill.
-     --accent-<hue> stays the fill role. See change: remediate-accent-text-contrast. */
-  --accent-purple-text: #b56ff8;
-  --accent-blue-text: #508ff7;
-  --accent-green-text: #22c55e;
-  --accent-orange-text: #f97316;
-  --accent-red-text: #f26262;
-  --accent-yellow-text: #eab308;
-  --accent-primary: #3b82f6;
-  /* Stronger primary for white-text fills: white on #3b82f6 is 3.68:1 (under
-     the 4.5:1 text floor); white on #2563eb is 5.17:1. Component code
-     previously hardcoded bg-blue-600 to get this; the token names it.
-     See change: redesign-providers-settings-page. */
-  --accent-primary-strong: #2563eb;
-  --link: #60a5fa;
-  --link-hover: #93bbfd;
-
-  /* Accent RAMP — four role-scoped tokens, one contrast floor each.
-     Before this existed, `--accent` and `--accent-soft` were referenced by
-     component code but declared NOWHERE, so every `var(--accent-soft,#1d3a63)`
-     call site painted its dark-navy fallback literal in BOTH themes while the
-     text on top stayed theme-aware — 1.52:1 on the light Gateway Setup tab.
-     Roles are not interchangeable: `--accent` carries the 3:1 non-text
-     border/ring floor and is NOT a valid fill under white text (white on
-     #3b82f6 is 3.68:1 in BOTH themes), which is why `--accent-solid` is
-     #2563eb in dark mode too. See change: add-zrok-custom-reserved-name. */
-  --accent: #3b82f6;        /* border, ring, focus — 3:1 non-text */
-  --accent-soft: #1d3a63;   /* fill behind --text-primary — 9.07:1 */
-  --accent-solid: #2563eb;  /* fill behind white text — 5.17:1 */
-  --accent-text: #60a5fa;   /* link text on --bg-primary — 7.79:1 */
+  /* Fills for marks, -text for labels, solid for white text, accent for rings. */
+  --accent-blue: #638faf;
+  --accent-green: #5fb491;
+  --accent-yellow: #a78623;
+  --accent-red: #df7560;
+  --accent-purple: #9480bd;
+  --accent-orange: #d6a058;
+  --accent-purple-text: #a696c8;
+  --accent-blue-text: #769cb9;
+  --accent-green-text: #5fb491;
+  --accent-orange-text: #d6a058;
+  --accent-red-text: #df7560;
+  --accent-yellow-text: #dbb952;
+  --accent-primary: #e08666;
+  --accent-primary-strong: #ac492d;
+  --accent: #e08666;
+  --accent-soft: #392720;
+  --accent-solid: #ac492d;
+  --accent-text: #ed997b;
+  --link: #ed997b;
+  --link-hover: #ffb89e;
 
   /* Semantic session-status tokens (derive from accents; theme overrides via
      inline vars for non-base themes). See change:
@@ -266,7 +254,7 @@
   --warn-body: var(--text-secondary);
 
   /* Shadows */
-  --shadow-card: rgba(0, 0, 0, 0.4);
+  --shadow-card: rgba(0, 0, 0, 0.25);
 
   /* Panel-bevel inset top-highlight (dark mode). Theme-agnostic (white-based),
      not in CSS_VAR_KEYS so it survives named-theme application.
@@ -290,61 +278,61 @@
      See change: session-list-group-by. */
   --status-unread: #0891b2;
   /* Backgrounds */
-  --bg-primary: #ffffff;       /* page background */
-  --bg-secondary: #f6f8fb;     /* panels, sidebar */
-  --bg-tertiary: #f0f0f0;      /* cards, inputs */
-  --bg-surface: #e0e0e0;       /* badges, buttons */
-  --bg-hover: rgba(0, 0, 0, 0.04);
-  --bg-selected: #e8e8e8;
-  --bg-code: #f5f5f5;
-  --bg-canvas: #e9e9ec;        /* PDF viewer gutter (pdf-preview-continuous-scroll) */
-  --bg-overlay: rgba(0, 0, 0, 0.3);
+  --bg-primary: #faf8f4;       /* page background */
+  --bg-secondary: #f3efe8;     /* panels, sidebar */
+  --bg-tertiary: #ebe5dc;      /* cards, inputs */
+  --bg-surface: #e2dbd0;       /* badges, buttons */
+  --bg-hover: rgba(28, 25, 23, 0.05);
+  --bg-selected: #ece6dc;
+  --bg-code: #f5f1ea;
+  --bg-canvas: #f3efe8;        /* PDF viewer gutter (pdf-preview-continuous-scroll) */
+  --bg-overlay: rgba(28, 25, 23, 0.3);
   --table-stripe: rgba(0, 0, 0, 0.035); /* markdown table zebra overlay */
 
   /* Text */
-  --text-primary: #202b3c;
-  --text-secondary: #4e5c70;
+  --text-primary: #1c1917;
+  --text-secondary: #504942;
   /* Mirrors themes.ts baseLight (see the :root note above). */
-  --text-tertiary: #636363;
-  --text-muted: #aaaaaa;
-  --text-faint: #d0d0d0;
+  --text-tertiary: #635e5a;
+  --text-muted: #91887d;
+  --text-faint: #c7beb2;
 
   /* Borders */
-  --border-primary: #e3e7ed;
-  --border-secondary: #cccccc;
-  --border-subtle: rgba(0, 0, 0, 0.06);
-  /* WCAG 2.1 SC 1.4.11 overlay boundary — 4.48:1 against light --bg-primary.
+  --border-primary: #e3dcd1;
+  --border-secondary: #d2c9bc;
+  --border-subtle: rgba(28, 25, 23, 0.08);
+  /* WCAG 2.1 SC 1.4.11 overlay boundary against light --bg-primary.
      See change: fix-replay-pill-a11y-and-collision. */
   --border-strong: #777777;
   --rail-directory: rgba(0, 0, 0, 0.18);
   --grip-dot: #8a8a8a;
 
-  /* Accents stay the same */
-  --accent-primary: #2563eb;
-  --accent-primary-strong: #2563eb; /* same value in light — already clears 5.17:1 under white */
-  --link: #2563eb;
-  --link-hover: #1d4ed8;
+  /* Fills for marks, -text for labels, solid for white text, accent for rings. */
+  --accent-blue: #638faf;
+  --accent-green: #5fb491;
+  --accent-yellow: #a78623;
+  --accent-red: #df7560;
+  --accent-purple: #9480bd;
+  --accent-orange: #d6a058;
+  --accent-purple-text: #69519b;
+  --accent-blue-text: #40627d;
+  --accent-green-text: #2b6952;
+  --accent-orange-text: #80561f;
+  --accent-red-text: #a93822;
+  --accent-yellow-text: #735c18;
+  --accent-primary: #bf6043;
+  --accent-primary-strong: #a44729;
+  --accent: #bf6043;
+  --accent-soft: #f6e6dc;
+  --accent-solid: #a44729;
+  --accent-text: #99402a;
+  --link: #99402a;
+  --link-hover: #80331e;
 
-  /* Accent ramp — light scope. See the :root block for the role contract.
-     --accent-solid is #2563eb in BOTH themes on purpose: it is the only value
-     in the ramp that carries white text at AA. See change:
-     add-zrok-custom-reserved-name. */
-  --accent: #2563eb;        /* border, ring, focus — 3:1 non-text */
-  --accent-soft: #dbeafe;   /* fill behind --text-primary — 14.27:1 */
-  --accent-solid: #2563eb;  /* fill behind white text — 5.17:1 */
-  --accent-text: #1d4ed8;   /* link text on --bg-primary — 6.70:1 */
-  /* Accent-text role, light values — declared explicitly: the dark :root values
-     must NOT be inherited. See change: remediate-accent-text-contrast. */
-  --accent-purple-text: #8919f4;
-  --accent-blue-text: #0a5ade;
-  --accent-green-text: #147237;
-  --accent-orange-text: #a64704;
-  --accent-red-text: #c61111;
-  --accent-yellow-text: #7c5f04;
   --focus-ring: var(--accent-primary);
 
   /* Shadows */
-  --shadow-card: rgba(0, 0, 0, 0.08);
+  --shadow-card: rgba(67, 36, 7, 0.085);
 
   /* Panel-bevel inset top-highlight (light mode).
      See change: add-panel-elevation-system. */
@@ -448,6 +436,40 @@
 }
 
 /* @specimen-css:end */
+
+/* Animate surfaces, leaving the portal hosts and their layer utilities alone.
+   Opacity alone keeps fixed descendants anchored to the viewport. */
+@keyframes editorial-fade {
+  from { opacity: 0.5; }
+}
+@keyframes editorial-rise {
+  from { opacity: 0.5; transform: translateY(4px); }
+}
+@keyframes editorial-drawer {
+  from { opacity: 0.5; transform: translateX(18px); }
+}
+
+@layer components {
+  :where([role="menu"], .z-popover:not(.inset-0), .z-dialog > [role="dialog"], dialog[open]) {
+    animation: editorial-fade 180ms var(--ease-out);
+  }
+  :where([role="dialog"][data-placement], .workspace-terminal-menu[open] > .workspace-terminal-options) {
+    animation: editorial-rise 180ms var(--ease-out);
+  }
+  :where(.research-drawer, [data-testid="context-breakdown-drawer"]) {
+    animation: editorial-drawer 240ms var(--ease-out);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where([role="menu"], .z-popover, [role="dialog"], dialog, .workspace-terminal-options,
+    .research-drawer, [data-testid="context-breakdown-drawer"]) {
+    animation: none !important;
+  }
+  :where(button, input, select, textarea, [role="button"], .session-nav-shell *, .workspace-tools *) {
+    transition-duration: 0s !important;
+  }
+}
 
 html, body {
   height: 100%;
@@ -1433,90 +1455,27 @@ mark.markdown-search-highlight-active {
   .question-pill.arrive { animation: none; }
 }
 
-/* ── Fluent Design (Windows 11) ─────────────────────────────────
-   Token-level restyle: every page reads these variables, so the shell,
-   settings, chat, cards and plugin views share one design language without
-   rewriting 80+ components. Radii follow Fluent: 4px controls, 8px surfaces. */
-:root {
-  --bg-primary: #202020;
-  --bg-secondary: #272727;
-  --bg-tertiary: #2d2d2d;
-  --bg-surface: #323232;
-  --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-selected: #3a3a3a;
-  --bg-code: #1b1b1b;
+/* Named themes set their palette inline through useTheme. Keep the previous
+   shared chrome for roles outside their CSS_VAR_KEYS maps. */
+:root[style*="--bg-primary:"] {
   --bg-canvas: #272727;
-  --bg-overlay: rgba(0, 0, 0, 0.5);
-  --table-stripe: rgba(255, 255, 255, 0.04);
-
-  --text-primary: #ffffff;
-  --text-secondary: #d6d6d6;
-  --text-tertiary: #a8a8a8;
-  --text-muted: #7a7a7a;
-  --text-faint: #5a5a5a;
-
-  --border-primary: #3a3a3a;
-  --border-secondary: #464646;
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: #8a8a8a;
-
   --accent-primary: #60cdff;
   --accent-primary-strong: #0078d4;
   --accent: #60cdff;
   --accent-soft: #1b3a4d;
   --accent-solid: #0078d4;
   --accent-text: #60cdff;
-  --link: #60cdff;
-  --link-hover: #99ebff;
-  --focus-ring: #60cdff;
-  --accent-blue: #60cdff;
-  --accent-blue-text: #60cdff;
-
-  --shadow-card: rgba(0, 0, 0, 0.28);
-  --elevation-rim: rgba(255, 255, 255, 0.06);
-
-  --radius-control: 4px;
-  --radius-surface: 8px;
-  --radius-dialog: 8px;
-  --fluent-ease: cubic-bezier(0.33, 0, 0.67, 1);
-}
-
-[data-theme="light"] {
-  --bg-primary: #ffffff;
-  --bg-secondary: #f6f8fb;
-  --bg-tertiary: #ffffff;
-  --bg-surface: #f0f0f0;
-  --bg-hover: rgba(0, 0, 0, 0.04);
-  --bg-selected: #e5f1fb;
-  --bg-code: #f8f8f8;
-  --bg-canvas: #ededed;
-  --bg-overlay: rgba(0, 0, 0, 0.25);
-  --table-stripe: rgba(0, 0, 0, 0.03);
-
-  --text-primary: #202b3c;
-  --text-secondary: #4e5c70;
-  --text-tertiary: #5c5c5c;
-  --text-muted: #8a8a8a;
-  --text-faint: #c8c8c8;
-
-  --border-primary: #e3e7ed;
-  --border-secondary: #d6d6d6;
-  --border-subtle: rgba(0, 0, 0, 0.06);
   --border-strong: #8a8a8a;
-
+  --elevation-rim: rgba(255, 255, 255, 0.06);
+}
+:root[data-theme="light"][style*="--bg-primary:"] {
+  --bg-canvas: #ededed;
   --accent-primary: #0067c0;
   --accent-primary-strong: #005ba1;
   --accent: #0067c0;
   --accent-soft: #e5f1fb;
   --accent-solid: #0067c0;
   --accent-text: #005ba1;
-  --link: #005ba1;
-  --link-hover: #0078d4;
-  --focus-ring: #0067c0;
-  --accent-blue: #0067c0;
-  --accent-blue-text: #005ba1;
-
-  --shadow-card: rgba(0, 0, 0, 0.08);
   --elevation-rim: rgba(255, 255, 255, 0.9);
 }
 
@@ -1526,22 +1485,19 @@ html {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Fluent surfaces: Mica-like page tint and layered acrylic cards. */
 body {
   background-color: var(--bg-primary);
   color: var(--text-primary);
 }
 
-/* Controls: 4px corners, subtle 1px border, 150ms reveal. */
 button:not(.rounded-full), input, select, textarea, [role="button"]:not(.rounded-full) {
-  border-radius: var(--radius-control) !important;
+  border-radius: var(--radius-control);
   transition: background-color 150ms var(--fluent-ease),
     border-color 150ms var(--fluent-ease), box-shadow 150ms var(--fluent-ease);
 }
 
-/* Surfaces: cards, dialogs, popovers use the 8px Fluent radius. */
-.rounded-md, .rounded-lg, .rounded-xl, .rounded-2xl {
-  border-radius: var(--radius-surface) !important;
+:where(.rounded-lg, .rounded-xl, .rounded-2xl) {
+  border-radius: var(--radius-surface);
 }
 
 :focus-visible {
@@ -1549,12 +1505,10 @@ button:not(.rounded-full), input, select, textarea, [role="button"]:not(.rounded
   outline-offset: 2px;
 }
 
-/* Elevation: Fluent uses a soft ambient shadow, not a hard drop shadow. */
 .shadow-sm, .shadow, .shadow-md, .shadow-lg {
   box-shadow: 0 2px 8px var(--shadow-card) !important;
 }
 
-/* Sidebar/panel chrome reads as a Mica layer rather than a flat block. */
 [data-theme="light"] aside,
 [data-theme="light"] nav {
   background-color: var(--bg-secondary);
@@ -1748,3 +1702,63 @@ button:not(.rounded-full), input, select, textarea, [role="button"]:not(.rounded
 @media (prefers-reduced-motion: reduce) {
   .research-agent-canvas *, .research-agent-canvas *::before, .research-agent-canvas *::after { animation: none !important; transition: none !important; }
 }
+
+.chat-editorial-stream .markdown-content {
+  font-size: 14px;
+  line-height: 1.78;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.chat-editorial-user .markdown-content { line-height: 1.72; }
+.chat-editorial-stream [data-assistant-kind="intermediate"] .markdown-content {
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+.chat-editorial-reasoning .markdown-content {
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+.chat-editorial-stream .markdown-content p { margin: 0.65em 0; }
+.chat-editorial-stream .markdown-content :is(h1, h2, h3) {
+  font-weight: 600;
+  margin: 1.05em 0 0.45em;
+  letter-spacing: -0.015em;
+}
+.chat-editorial-stream .markdown-content blockquote {
+  border-left: 3px solid var(--accent-green-text);
+  background: color-mix(in srgb, var(--accent-green-text) 6%, var(--bg-secondary));
+  border-radius: 0 10px 10px 0;
+  padding: 10px 14px;
+  margin: 0.9em 0;
+  color: var(--text-primary);
+}
+.chat-editorial-stream .markdown-content code:not(pre code) {
+  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border-primary) 70%, transparent);
+  border-radius: 5px;
+  padding: 0.1em 0.38em;
+  font-size: 0.88em;
+}
+.chat-editorial-stream .markdown-content pre {
+  border-radius: 10px;
+  border: 1px solid var(--border-primary);
+  margin: 0.75em 0 !important; /* MarkdownContent sets inline margins. */
+}
+.chat-editorial-stream .markdown-content div:has(> table) { overflow-x: auto; }
+.chat-editorial-stream .markdown-content table {
+  border-radius: 10px;
+  border-color: var(--border-primary);
+  font-size: 13px;
+  /* Keep words intact and let the table wrapper scroll on narrow screens. */
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.chat-editorial-stream .markdown-content p:first-child { margin-top: 0; }
+.chat-editorial-stream .markdown-content p:last-child { margin-bottom: 0; }
+/* Preserve the same paragraph gaps when a live reply is split into parser blocks. */
+.chat-editorial-stream .markdown-split > .markdown-content:not(:first-child) > p:first-child { margin-top: 0.65em; }
+.chat-editorial-stream .markdown-split > .markdown-content:not(:last-child) > p:last-child { margin-bottom: 0.65em; }
+.chat-editorial-stream .chat-stream-live::before,
+.chat-editorial-stream .chat-stream-live::after { content: none; }
+.chat-editorial-composer-card { border-radius: 16px; }

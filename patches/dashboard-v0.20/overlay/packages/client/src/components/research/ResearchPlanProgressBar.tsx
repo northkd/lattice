@@ -43,6 +43,7 @@ export function ResearchMainPlanProgress({
   onSelectPlan,
   onOpenTodo,
   compact = false,
+  maxVisibleRows,
   testId = "research-main-plan-progress",
 }: {
   summary: PlansAggregateSummary;
@@ -51,6 +52,7 @@ export function ResearchMainPlanProgress({
   onSelectPlan?: (planId: string) => void;
   onOpenTodo?: (planId: string, taskId?: string) => void;
   compact?: boolean;
+  maxVisibleRows?: number;
   testId?: string;
 }) {
   if (compact) return <CaptainPlanProgress summary={summary} />;
@@ -74,6 +76,7 @@ export function ResearchMainPlanProgress({
       testId={testId}
       title={selected ? waveCode(waves.indexOf(selected)) : undefined}
       items={items}
+      maxVisibleRows={maxVisibleRows}
       emptyLabel={selected?.isCancelled ? "已取消" : undefined}
       defaultExpanded={waves.some(hasOpenTasks)}
       onSelectItem={selected && onOpenTodo ? item => onOpenTodo(selected.id, item.id) : undefined}
@@ -97,7 +100,7 @@ export function ResearchMainPlanProgress({
   );
 }
 
-export function ResearchSessionPlanStrip({ cwd, connectionGeneration }: { cwd: string; connectionGeneration: number }) {
+export function ResearchSessionPlanStrip({ cwd, connectionGeneration, maxVisibleRows }: { cwd: string; connectionGeneration: number; maxVisibleRows?: number }) {
   const { snapshot } = useResearchCollaboration(cwd, true, connectionGeneration, { poll: false });
   const sessionTitles = useMemo(() => collaborationSessionTitles(snapshot), [snapshot]);
   const summary = useMemo(() => {
@@ -110,5 +113,5 @@ export function ResearchSessionPlanStrip({ cwd, connectionGeneration }: { cwd: s
     return plans.length ? summarizePlansForScope(plans, { sessionTitles }) : null;
   }, [snapshot, sessionTitles]);
 
-  return summary && <ResearchMainPlanProgress summary={summary} sessionTitles={sessionTitles} testId="session-research-plan" />;
+  return summary && <ResearchMainPlanProgress summary={summary} sessionTitles={sessionTitles} maxVisibleRows={maxVisibleRows} testId="session-research-plan" />;
 }

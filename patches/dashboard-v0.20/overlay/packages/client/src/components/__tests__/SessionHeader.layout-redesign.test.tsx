@@ -63,6 +63,23 @@ const FOLLOWS = Node.DOCUMENT_POSITION_FOLLOWING;
 const openTitleMenu = () => fireEvent.click(screen.getByTestId("session-title-menu"));
 
 describe("SessionHeader layout (desktop)", () => {
+  it("switches light and dark modes from the trailing controls", async () => {
+    localStorage.setItem("dashboard:theme", "dark");
+    const SessionHeader = await loadDesktopHeader();
+    const { ThemeProvider } = await import("../settings/ThemeProvider.js");
+    await renderInProvider(
+      <ThemeProvider>
+        <SessionHeader session={makeSession()} state={createInitialState()} />
+      </ThemeProvider>,
+    );
+    const controls = within(screen.getByTestId("session-header-trailing"));
+    fireEvent.click(controls.getByRole("button", { name: "Light" }));
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+    fireEvent.click(controls.getByRole("button", { name: "Dark" }));
+    expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+    expect(localStorage.getItem("dashboard:theme")).toBe("dark");
+  });
+
   it("orders back → title → reveal → view switch in one row; secondary actions sit in the trailing zone", async () => {
     const SessionHeader = await loadDesktopHeader();
     await renderInProvider(

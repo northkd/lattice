@@ -4,8 +4,8 @@ import { ResearchFlowBoard } from "../ResearchFlowBoard.js";
 import { projectResearch, type ResearchExecution } from "../research-projection.js";
 import type { CollaborationSnapshot, SupervisionSnapshot } from "../use-research-collaboration.js";
 
-const headline = "已有端点可比性盘点与历史实验测量条件的详细复核";
-const fullTitle = `Na 掺杂空位 | ${headline}`;
+const headline = "已有端点可比性盘点";
+const fullTitle = `Na 掺杂空位 | ${headline}与历史实验测量条件的详细复核`;
 const snapshot: CollaborationSnapshot = {
   schema: "pi-research-collaboration.v1", cwd: "/project", adopted: true, revision: 1,
   currentMainSessionId: "main", currentTenureId: "current",
@@ -58,6 +58,10 @@ function renderBoard(data = snapshot, executions: ResearchExecution[] = []) {
 }
 
 const planTrigger = () => screen.getByTestId("research-flow-plan-trigger");
+function openSchedule() {
+  fireEvent.click(screen.getByRole("button", { name: "调度与视图" }));
+  return within(screen.getByRole("region", { name: "调度与视图" }));
+}
 function openPlans() {
   fireEvent.click(planTrigger());
   return within(screen.getByRole("region", { name: "轮次和任务" }));
@@ -74,18 +78,30 @@ afterEach(() => {
 });
 
 describe("ResearchFlowBoard", () => {
+  it("shows the main role once when the session title already includes it", () => {
+    const tenure = snapshot.tenures[0]!;
+    renderBoard({ ...snapshot, tenures: [{ ...tenure, snapshots: {
+      ...tenure.snapshots, main: { title: "主控 · 掺杂构型筛选" },
+    } }] });
+    expect(screen.getByRole("button", { name: "Plan2 · 主控 · 掺杂构型筛选" }).textContent).toBe("Plan2 · 主控 · 掺杂构型筛选");
+  });
+
   it("persists exactly three layouts and routes a single external Observer into every visible Plan", () => {
     const { container, unmount } = renderBoard();
     const board = screen.getByTestId("research-flow-board");
-    expect(board.dataset.layout).toBe("lr");
-    const layoutButtons = within(screen.getByRole("group", { name: "拓扑布局" }));
+    expect(board.dataset.layout).toBe("tb");
+    expect(screen.queryByRole("group", { name: "拓扑布局" })).toBeNull();
+    const layoutButtons = within(openSchedule().getByRole("group", { name: "拓扑布局" }));
     expect(layoutButtons.getAllByRole("button").map(button => button.textContent)).toEqual([
       "左→右 DAG", "上→下因果 DAG", "角色 × 阶段泳道",
     ]);
     expect(board.textContent).not.toContain("层级树");
     expect(container.querySelectorAll('[data-flow-edge="route"]')).toHaveLength(1);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "调度与视图" }));
     fireEvent.click(openPlans().getByRole("button", { name: "全部轮次全景" }));
     expect(planTrigger().textContent).toContain("全部轮次全景 (Plan1–2)");
+    openSchedule();
     for (const [mode, label] of [["lr", "左→右 DAG"], ["tb", "上→下因果 DAG"], ["lanes", "角色 × 阶段泳道"]] as const) {
       fireEvent.click(layoutButtons.getByRole("button", { name: label }));
       expect(board.dataset.layout).toBe(mode);
@@ -140,12 +156,14 @@ describe("ResearchFlowBoard", () => {
     const agent = card(taskName);
     const lines = Array.from(agent.querySelectorAll(".flow-card-line"), line => line.textContent);
     expect(lines).toEqual([
-      `${taskName}↗`, "代码审查running", "live-model¥2.87", expect.stringContaining("Multi-Agent"),
+      `${headline}running`, "Plan2.2 · 代码审查↗", "live-model¥2.87", expect.stringContaining("Multi-Agent"),
     ]);
     expect(card("Plan2.1 · 复核结论").querySelector(".flow-cost")?.textContent).toBe("—");
     expect(within(card("Plan2.3 · 补全样本记录")).getByText("¥0.00")).toBeTruthy();
-    const language = screen.getByRole("button", { name: "EN / 中文" });
+    const language = openSchedule().getByRole("button", { name: "EN / 中文" });
     fireEvent.click(language);
+    fireEvent.pointerDown(agent);
+    expect(screen.queryByRole("region", { name: "调度与视图" })).toBeNull();
     expect(within(agent).getByText("运行中")).toBeTruthy();
     const childToggle = within(agent).getByRole("button", { name: /\+1 下级/ });
     const childName = "Plan2.2.1 · 检查校准日志";
@@ -205,7 +223,7 @@ describe("ResearchFlowBoard", () => {
     fireEvent.click(main.getByRole("button", { name: "Plan2 · 主控 · 研究主线" }));
     expect(within(screen.getByRole("dialog")).getByText("+112 更多历史")).toBeTruthy();
     fireEvent.keyDown(document, { key: "Escape" });
-    fireEvent.click(screen.getByRole("button", { name: "显示 Subagent (122)" }));
+    fireEvent.click(openSchedule().getByRole("button", { name: "显示 Subagent (122)" }));
     expect(subCards()).toHaveLength(10);
     expect(subCards().some(text => text?.includes("协作者的子代理"))).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "隐藏 Subagent (122)" }));
@@ -219,16 +237,48 @@ describe("ResearchFlowBoard", () => {
       parentExecutionId: "session-main", role: "reviewer", prompt: "Task: 搜索仪器日志", status: "running", source: "observation", evidence: [],
       summary: "```md\n**error**: none", error: "error: none", output: "---\n```", recentOutput: ["**已找到** `仪器日志`。", "……", "```"],
     }]);
-    fireEvent.click(screen.getByRole("button", { name: "显示 Subagent (122)" }));
+    fireEvent.click(openSchedule().getByRole("button", { name: "显示 Subagent (122)" }));
+    fireEvent.keyDown(document, { key: "Escape" });
     const cards = [...container.querySelectorAll<HTMLElement>('article[data-kind="sub"]')];
     expect(cards).toHaveLength(10);
-    expect(cards.slice(0, 2).map(node => within(node).getByRole("button").textContent)).toEqual(["Plan2 · 搜索仪器日志", "Plan2 · 收集日志"]);
+    expect(cards.slice(0, 2).map(node => within(node).getByRole("button").textContent)).toEqual(["搜索仪器日志", "收集日志"]);
+    expect(cards.slice(0, 2).map(node => node.querySelector(".flow-role")?.textContent)).toEqual(["Plan2 · 代码审查", "Plan2 · 子代理"]);
     expect(screen.queryByRole("button", { name: /重复运行/ })).toBeNull();
     fireEvent.click(within(cards[0]!).getByRole("button"));
     expect(within(screen.getByRole("dialog")).getByText("已找到 仪器日志。")).toBeTruthy();
     fireEvent.keyDown(document, { key: "Escape" });
     fireEvent.click(within(cards[1]!).getByRole("button"));
     expect(within(screen.getByRole("dialog")).getByText("等待 Subagent 槽位")).toBeTruthy();
+  });
+
+  it("keeps readable numbered reviewer labels and the actual follow-up in the subagent rail", () => {
+    const tasks = [undefined, "", "只读，短答", "· 2", "3", "Task: 只读", ...Array<string>(9).fill("只读")];
+    const task = "You are reviving a previous subagent conversation.\nOriginal run: r1\nFollow-up:\n核对 0188 回信中的 107 个候选";
+    const { container } = renderBoard({ ...snapshot, nativeQueue: [
+      { id: "active", task, role: "reviewer", status: "running" },
+      ...tasks.map((task, i) => ({ id: String(i), task, role: "reviewer", status: "released" })),
+    ] });
+    fireEvent.click(container.querySelector(".flow-capsule")!);
+    const rows = [...container.querySelectorAll(".flow-sub-row strong")];
+    expect(rows.map(row => row.textContent)).toEqual(["核对 0188 回信中的 107 个候选", ...tasks.map((_, i) => `代码审查 #${i + 1}`)]);
+    expect(rows[0]?.getAttribute("title")).toBe(task);
+  });
+
+  it("uses the child session title when a queued prompt is only a revive wrapper", () => {
+    const { container } = renderBoard({ ...snapshot, nativeQueue: [
+      { id: "queued", childSessionId: "test", task: "You are reviving a previous subagent.", status: "queued" },
+    ] });
+    fireEvent.click(container.querySelector(".flow-capsule")!);
+    expect(container.querySelector(".flow-sub-row strong")?.textContent).toBe(headline);
+  });
+
+  it("uses a matching queued task ahead of an observed summary when the prompt is empty after cleaning", () => {
+    const { container } = renderBoard({ ...snapshot, nativeQueue: [
+      { requestId: "run1", task: "检查回信", role: "reviewer", status: "released" },
+    ] }, [{ id: "obs", nativeRunId: "run1", kind: "native-subagent", sessionId: "main", role: "reviewer",
+      prompt: "只读，短答", summary: "已完成复核", status: "completed", source: "observation", evidence: [] }]);
+    fireEvent.click(container.querySelector(".flow-capsule")!);
+    expect([...container.querySelectorAll(".flow-sub-row strong")].map(row => row.textContent)).toEqual(["检查回信"]);
   });
 
   it("collapses resumed runs sharing childSessionId into one subagent node without conflating parent-scoped observations", () => {
@@ -257,7 +307,8 @@ describe("ResearchFlowBoard", () => {
     ];
     const { container } = renderBoard({ ...snapshot, nativeQueue }, executions);
     expect(within(card("Plan2 · 主控 · 研究主线")).getByRole("button", { name: "subagent ×4" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "显示 Subagent (4)" }));
+    fireEvent.click(openSchedule().getByRole("button", { name: "显示 Subagent (4)" }));
+    fireEvent.keyDown(document, { key: "Escape" });
     const cards = [...container.querySelectorAll<HTMLElement>('article[data-kind="sub"]')];
     expect(cards).toHaveLength(4);
     const courierCard = cards.find(node => node.textContent?.includes("最新监听任务"))!;
@@ -307,10 +358,12 @@ describe("ResearchFlowBoard", () => {
     const pos = (name: string) => card(name).style;
     const parent = () => pos(taskName);
     const successor = () => pos("Plan2.1 · 复核结论");
+    fireEvent.click(openSchedule().getByRole("button", { name: "左→右 DAG" }));
     expect(parseFloat(successor().left)).toBeGreaterThan(parseFloat(parent().left));
     fireEvent.click(screen.getByRole("button", { name: "上→下因果 DAG" }));
     expect(parseFloat(successor().top)).toBeGreaterThan(parseFloat(parent().top));
     fireEvent.click(screen.getByRole("button", { name: "角色 × 阶段泳道" }));
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(parseFloat(successor().left)).toBeGreaterThan(parseFloat(parent().left));
     expect(pos("Plan2.3 · 补全样本记录").top).not.toBe(parent().top);
 
@@ -336,7 +389,7 @@ describe("ResearchFlowBoard", () => {
     expect(world.style.transform).not.toBe(fitted);
   });
 
-  it("highlights incident causal and peer edges and switches directly to the peer communication record", () => {
+  it("highlights incident causal and peer edges and opens the previewed pair in communications", () => {
     const { container, onOpenFile } = renderBoard();
     expect(screen.getAllByRole("tab").map(tab => tab.textContent)).toEqual(["拓扑", "黑板 1", "通信 1"]);
     const agent = card(taskName);
@@ -346,11 +399,17 @@ describe("ResearchFlowBoard", () => {
     expect(container.querySelector<HTMLElement>("[data-flow-router]")?.dataset.highlight).toBe("dim");
     fireEvent.mouseLeave(agent);
     expect(container.querySelector('[data-highlight="dim"]')).toBeNull();
-    const peer = screen.getByRole("button", { name: "⇄ 同级通信" });
+    const peer = openSchedule().getByRole("button", { name: "⇄ 同级通信" });
     fireEvent.click(peer);
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(container.querySelector('[data-flow-edge="peer"]')).toBeNull();
-    fireEvent.click(within(agent).getByRole("button", { name: "⇄1" }));
+    fireEvent.click(within(agent).getByRole("button", { name: "⇄ 1" }));
+    const preview = within(screen.getByRole("region", { name: "通信预览" }));
+    expect(preview.getByText("请查看曲线。")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(preview.getByRole("button", { name: "在通信面板打开 →" }));
     expect(screen.getByRole("tab", { name: "通信 1" }).getAttribute("aria-selected")).toBe("true");
+    expect(within(screen.getByRole("navigation", { name: "通信对话" })).getByRole("button", { current: true }).textContent).toContain("⇄");
     fireEvent.click(screen.getByRole("button", { name: "已筛选当前节点 · 查看全部 ×" }));
     expect(screen.queryByRole("button", { name: "已筛选当前节点 · 查看全部 ×" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "curve.csv" }));
@@ -530,7 +589,7 @@ describe("ResearchFlowBoard", () => {
     expect(screen.getByRole("tab", { name: "通信 1" })).toBeTruthy();
 
     // Switch to Current Main Agent complete dispatch history via quick toggle button.
-    const currentOnlyBtn = screen.getByRole("button", { name: "仅当前主控" });
+    const currentOnlyBtn = openSchedule().getByRole("button", { name: "仅当前主控" });
     fireEvent.click(currentOnlyBtn);
     expect(currentOnlyBtn.getAttribute("aria-pressed")).toBe("true");
     expect(planTrigger().textContent).toContain("当前主控全部分发 (Plan1–2)");
@@ -613,13 +672,14 @@ describe("ResearchFlowBoard", () => {
     const supCard = container.querySelector<HTMLElement>('article[data-kind="supervisor"]')!;
     expect(supCard).toBeTruthy();
     expect(supCard.closest("[data-flow-routing-zone]")).toBe(routerCard.closest("[data-flow-routing-zone]"));
+    expect(routerCard.closest("[data-flow-routing-zone]")?.querySelector(".flow-routing-label")?.textContent).toBe("全局路由 · 主线监督");
     expect(supCard.closest("[data-plan-frame]")).toBeNull();
     expect(container.querySelectorAll('[data-flow-edge="supervise"]')).toHaveLength(1);
     expect(supCard.dataset.status).toBe("hibernated");
     const lines = Array.from(supCard.querySelectorAll(".flow-card-line"), line => line.textContent);
     expect(lines).toEqual([
-      "监督 · 主线监督↗",
-      "主线监督冷休眠",
+      "监督 · 主线监督冷休眠",
+      "主线监督↗",
       "supervisor-model¥0.42",
       "主线监督",
     ]);
@@ -627,6 +687,7 @@ describe("ResearchFlowBoard", () => {
     expect(supCard.textContent).not.toContain("已结束");
 
     // Verify both TB and swimlane modes keep supervisor in the global routing zone outside Plan frames.
+    openSchedule();
     for (const label of ["上→下因果 DAG", "角色 × 阶段泳道"]) {
       fireEvent.click(screen.getByRole("button", { name: label }));
       const movedSup = container.querySelector<HTMLElement>('article[data-kind="supervisor"]')!;
@@ -904,7 +965,7 @@ describe("ResearchFlowBoard", () => {
     expect(container.querySelectorAll('[data-flow-edge="peer"]')).toHaveLength(1);
 
     // Switch to current-main: 2 plan frames, 1 supervisor node inside routing zone connecting to both frames, and all 4 current-tenure comms visible.
-    fireEvent.click(screen.getByRole("button", { name: "仅当前主控" }));
+    fireEvent.click(openSchedule().getByRole("button", { name: "仅当前主控" }));
     expect(container.querySelectorAll("[data-plan-frame]")).toHaveLength(2);
     expect(container.querySelectorAll('article[data-kind="supervisor"]')).toHaveLength(1);
     expect(container.querySelector<HTMLElement>('article[data-kind="supervisor"]')?.closest("[data-flow-routing-zone]")).toBeTruthy();

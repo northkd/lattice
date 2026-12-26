@@ -65,8 +65,10 @@ import { ImageLightbox } from "../preview/ImageLightbox.js";
 import { MarkdownContent } from "../preview/MarkdownContent.js";
 import { CopyButton } from "../primitives/CopyButton.js";
 import { ErrorBoundary } from "../primitives/ErrorBoundary.js";
+import { LatticeLogo } from "../primitives/PiLogo.js";
 import { Toast, useToast } from "../primitives/Toast.js";
 import { RetriedErrorBadge } from "../session/RetriedErrorBadge.js";
+import { useOptionalThemeContext } from "../settings/ThemeProvider.js";
 import { useOptionalSplitWorkspace } from "../split/SplitWorkspaceContext.js";
 import { ChatEnter } from "./ChatEnter.js";
 import { normalizeSteering, PendingSteerCard, PendingSteerClearAll } from "./PendingSteerCard.js";
@@ -302,7 +304,7 @@ function ImageAttachments({
               key={i}
               type="button"
               aria-label={`Zoom attachment ${i + 1}`}
-              className="p-0 border-0 bg-transparent cursor-pointer leading-none"
+              className="max-w-full p-0 border-0 bg-transparent cursor-pointer leading-none"
               onClick={() => {
                 // Zoom shows the ORIGINAL when one is recoverable; the inline
                 // image is only a 768 px display derivative. Falls back to that
@@ -323,7 +325,7 @@ function ImageAttachments({
                 // accessible name, so a described img would make AT announce
                 // the same control twice.
                 alt=""
-                className={`max-w-[300px] max-h-[300px] ${reserve} rounded border border-white/20 object-contain`}
+                className={`max-w-[min(300px,100%)] max-h-[300px] ${reserve} rounded border border-white/20 object-contain`}
                 onLoad={(e) => {
                   setLoaded((prev) => (prev.has(i) ? prev : new Set(prev).add(i)));
                   onImageLoad?.(e);
@@ -355,7 +357,7 @@ function StreamingBehaviorBadge({ behavior }: { behavior: "steer" | "followUp" }
   const isSteer = behavior === "steer";
   return (
     <span
-      className="inline-flex items-center self-end mb-1 rounded-full border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-blue-300/80"
+      className="inline-flex items-center self-end mb-1 rounded-full border border-[color-mix(in_srgb,var(--accent-primary)_30%,transparent)] bg-[color-mix(in_srgb,var(--accent-primary)_10%,transparent)] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[var(--accent-text)]"
       title={
         isSteer
           ? "Interrupted and steered the current turn"
@@ -367,9 +369,64 @@ function StreamingBehaviorBadge({ behavior }: { behavior: "steer" | "followUp" }
   );
 }
 
+// pi-subagents parent-wake and the older supervision wake. Match only the opening sentence.
+function isAutoResumePrompt(content: string) {
+  return /^(?:Inspect subagent updates above|Subagent updates above|Answer pending supervisor requests within your authority)\.(?:\s|$)/.test(content.trimStart());
+}
+
+type AssistantKind = "intermediate" | "final" | "simple";
+
+function classifyAssistantRoles(displayRows: readonly BurstItem[], isSessionStreaming: boolean) {
+  const roles: (AssistantKind | undefined)[] = [];
+  let hasSteps = false;
+  let lastAssistant: number | undefined;
+  for (const [index, row] of displayRows.entries()) {
+    const message = isBurst(row) || isGroup(row) ? null : row;
+    if (message?.role === "user" && !isAutoResumePrompt(message.content)) {
+      hasSteps = false;
+      lastAssistant = undefined;
+      continue;
+    }
+    if (message && message.role !== "assistant" && message.role !== "user" &&
+        message.role !== "thinking" && message.role !== "toolResult") continue;
+
+    // Further activity turns the previous reply into a progress note.
+    if (lastAssistant !== undefined) roles[lastAssistant] = "intermediate";
+    lastAssistant = message?.role === "assistant" ? index : undefined;
+    if (lastAssistant !== undefined) roles[lastAssistant] = hasSteps ? "final" : "simple";
+    hasSteps = true;
+  }
+  if (isSessionStreaming && lastAssistant !== undefined) roles[lastAssistant] = "intermediate";
+  return roles;
+}
+
+function AssistantHeader({ timestamp, kind = "simple" }: { timestamp?: number; kind?: AssistantKind }) {
+  // Streaming text has no persisted timestamp yet. Keep the first visible time across chunks.
+  const [firstSeen] = useState(() => timestamp ?? Date.now());
+  const intermediate = kind === "intermediate";
+  const final = kind === "final";
+  return (
+    <div className={`flex flex-wrap items-center gap-1.5 select-none text-[var(--text-tertiary)] ${intermediate ? "mb-1 text-[11.5px]" : "mb-2 text-[11px]"}`}>
+      <span aria-hidden="true"><LatticeLogo size={intermediate ? 14 : final ? 17 : 16} className={intermediate ? "opacity-70" : undefined} /></span>
+      <span className={intermediate ? "font-medium" : final
+        ? "font-semibold text-[13.5px] text-[var(--text-primary)]"
+        : "font-semibold text-[13px] text-[var(--text-primary)] tracking-[-0.01em]"}>Lattice</span>
+      {intermediate && <span>过程</span>}
+      {final && (
+        <span data-testid="final-reply-badge" className="inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium bg-[color-mix(in_srgb,var(--accent-green-text)_11%,transparent)] text-[var(--accent-green-text)] border border-[color-mix(in_srgb,var(--accent-green-text)_24%,transparent)]">
+          最终答复
+        </span>
+      )}
+      <span className="font-normal">{formatMessageTime(timestamp ?? firstSeen)}</span>
+    </div>
+  );
+}
+
 function MessageBubble({
   content,
-  className,
+  userBubble,
+  assistantKind = "simple",
+  children,
   timestamp,
   entryId,
   onFork,
@@ -380,7 +437,9 @@ function MessageBubble({
   undoError,
 }: {
   content: string;
-  className: string;
+  userBubble?: string;
+  assistantKind?: AssistantKind;
+  children?: React.ReactNode;
   timestamp?: number;
   entryId?: string;
   onFork?: (entryId: string) => void;
@@ -396,58 +455,94 @@ function MessageBubble({
     return contentRef.current?.innerText ?? content;
   }, [content]);
 
-  return (
-    <div className={`min-w-0 max-w-full overflow-hidden break-words ${className}`}>
-      {content ? (
-        <div ref={contentRef} className="min-w-0 max-w-full overflow-hidden break-words">
-          <MarkdownContent content={content} context={context} />
-        </div>
-      ) : null}
-      <div className="border-t border-[var(--border-secondary)] mt-2 pt-1.5 flex justify-end items-center gap-0.5 opacity-50 hover:opacity-100 focus-within:opacity-100 transition-opacity">
-        {timestamp != null && (
-          <span className="text-[10px] text-[var(--text-tertiary)] mr-auto">{formatMessageTime(timestamp)}</span>
-        )}
-        {undoError && (
-          <span role="alert" className="text-[11px] text-red-400 mr-1">{undoError}</span>
-        )}
-        {onUndoLast && (
-          <button
-            type="button"
-            onClick={() => {
-              if (!undoDisabled) onUndoLast();
-            }}
-            disabled={undoDisabled}
-            title={
-              undoPending
-                ? "正在撤销…"
-                : undoDisabled
-                ? "正在生成中，无法撤销"
-                : "撤销这条消息并从活动分支移除，原文回填输入框（原历史仍保留在会话文件中）"
-            }
-            aria-label="撤销并编辑"
-            className="p-0.5 px-1.5 rounded text-[11px] flex items-center gap-1 hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] disabled:opacity-40 disabled:cursor-not-allowed hover:disabled:bg-transparent focus-ring focus-visible:outline-none"
-          >
-            <Icon path={mdiUndo} size={0.5} />
-            <span>撤销并编辑</span>
-          </button>
-        )}
-        {content ? (
-          <>
-            <CopyButton getText={() => content} icon={<Icon path={mdiContentCopy} size={0.6} />} title={i18nT("common.copyAsMarkdown", undefined, "Copy as Markdown")} />
-            <CopyButton getText={getPlainText} icon={<Icon path={mdiTextBox} size={0.6} />} title={i18nT("common.copyAsPlainText", undefined, "Copy as plain text")} />
-          </>
-        ) : null}
-        {entryId && onFork && (
-          <button
-            onClick={() => onFork(entryId)}
-            title={i18nT("session.forkFromHere", undefined, "Fork from here")}
-            className="p-0.5 rounded hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] focus-ring focus-visible:outline-none"
-          >
-            <Icon path={mdiSourceFork} size={0.6} />
-          </button>
-        )}
-      </div>
+  const prose = content && (
+    <div ref={contentRef} className="min-w-0 max-w-full break-words">
+      <MarkdownContent content={content} context={context} />
     </div>
+  );
+  const actionStyle = userBubble
+    ? `mt-1 flex max-w-full flex-wrap items-center justify-end gap-1 text-[11px] transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 ${undoError || onUndoLast ? "" : "opacity-40"}`
+    : "mt-2 flex items-center gap-1 text-[var(--text-tertiary)] opacity-65 hover:opacity-100 focus-within:opacity-100 transition-opacity";
+  const actions = (
+    <div className={actionStyle}>
+      {userBubble && timestamp != null && (
+        <span className="text-[var(--text-tertiary)]">{formatMessageTime(timestamp)}</span>
+      )}
+      {undoError && (
+        <span role="alert" className="text-[11px] text-red-400 mr-1">{undoError}</span>
+      )}
+      {onUndoLast && (
+        <button
+          type="button"
+          onClick={() => {
+            if (!undoDisabled) onUndoLast();
+          }}
+          disabled={undoDisabled}
+          title={
+            undoPending
+              ? "正在撤销…"
+              : undoDisabled
+              ? "正在生成中，无法撤销"
+              : "撤销这条消息并从活动分支移除，原文回填输入框（原历史仍保留在会话文件中）"
+          }
+          aria-label="撤销并编辑"
+          className="p-0.5 px-1.5 rounded text-[11px] flex items-center gap-1 hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] disabled:opacity-40 disabled:cursor-not-allowed hover:disabled:bg-transparent focus-ring focus-visible:outline-none"
+        >
+          <Icon path={mdiUndo} size={0.5} />
+          <span>撤销并编辑</span>
+        </button>
+      )}
+      {content ? (
+        <>
+          <CopyButton getText={() => content} icon={<Icon path={mdiContentCopy} size={0.6} />} title={i18nT("common.copyAsMarkdown", undefined, "Copy as Markdown")} />
+          <CopyButton getText={getPlainText} icon={<Icon path={mdiTextBox} size={0.6} />} title={i18nT("common.copyAsPlainText", undefined, "Copy as plain text")} />
+        </>
+      ) : null}
+      {entryId && onFork && (
+        <button
+          type="button"
+          onClick={() => onFork(entryId)}
+          title={i18nT("session.forkFromHere", undefined, "Fork from here")}
+          className="p-0.5 rounded hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] focus-ring focus-visible:outline-none"
+        >
+          <Icon path={mdiSourceFork} size={0.6} />
+        </button>
+      )}
+    </div>
+  );
+  if (!userBubble) {
+    const spacing = assistantKind === "final"
+      ? "mt-5 mb-4 pt-4 border-t border-[color-mix(in_srgb,var(--border-primary)_85%,transparent)]"
+      : assistantKind === "intermediate" ? "my-2.5" : "my-4";
+    return (
+      <div data-assistant-kind={assistantKind} className={`group min-w-0 w-full ${spacing}`}>
+        <AssistantHeader timestamp={timestamp} kind={assistantKind} />
+        {prose}
+        {actions}
+      </div>
+    );
+  }
+  if (isAutoResumePrompt(content)) {
+    return (
+      <details className="chat-editorial-resume w-full min-w-0">
+        <summary className="chat-editorial-pill rounded-full list-none">
+          <span aria-hidden="true">↳</span>
+          <span className="truncate">自动续跑提示 · 复核子任务与主线监督更新</span>
+          <Icon path={mdiChevronDown} size={0.6} className="shrink-0" />
+        </summary>
+        <div className="mt-2 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3">
+          {children}
+          <div ref={contentRef} className="whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--text-secondary)]">{content}</div>
+        </div>
+        {actions}
+      </details>
+    );
+  }
+  return (
+    <>
+      <div className={userBubble}>{children}{prose}</div>
+      {actions}
+    </>
   );
 }
 
@@ -478,11 +573,6 @@ function InteractiveUiCard({ request, sessionId, onRespondToUi }: {
   ) : (
     card
   );
-}
-
-/** Check if markdown content contains a mermaid code block */
-function hasMermaid(content: string): boolean {
-  return /```mermaid\b/.test(content);
 }
 
 const SCROLL_THRESHOLD = 50;
@@ -1090,12 +1180,12 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
   }, [turnSummaries]);
   const prevSessionRef = useRef(sessionId);
   const isMobile = useMobile();
-  // Pause the streaming bubble's glow/shimmer when it scrolls off-screen.
+  const theme = useOptionalThemeContext();
+  // Pause the streaming cue when it scrolls off-screen.
   // See change: reduce-chat-render-cpu-umbrella (Phase 1, task 2.5).
   const streamFxRef = useFxVisibility<HTMLDivElement>();
-  const bubbleMax = isMobile ? "max-w-[95%] min-w-0 break-words" : "max-w-[80%] min-w-0 break-words";
-  /** Force wide when message contains a mermaid diagram */
-  const bubbleWide = isMobile ? "w-[95%] min-w-0 break-words" : "w-[95%] min-w-0 break-words";
+  const bubbleMax = isMobile ? "max-w-[94%] min-w-0 break-words" : "max-w-[84%] min-w-0 break-words";
+  const userBubble = `chat-editorial-user bg-[color-mix(in_srgb,var(--accent-primary)_11%,var(--bg-tertiary))] border border-[color-mix(in_srgb,var(--accent-primary)_20%,transparent)] rounded-[15px] rounded-br-[4px] px-4 py-2.5 text-[14px] leading-[1.72] ${bubbleMax}`;
 
   // Group consecutive repeated tool calls for cleaner display.
   // Also drop user messages flagged `retriedFrom` (manual Retry button
@@ -1884,6 +1974,8 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
   });
   streamingTextRef.current = revealedTail;
   const streamingTailText = frozenTailText ?? revealedTail;
+  const activeTail = isSessionStreaming || Boolean(streamingTailText);
+  const assistantRoles = useMemo(() => classifyAssistantRoles(displayRows, activeTail), [displayRows, activeTail]);
   // Soft trailing edge: only while the reveal is paced and unfrozen (no overlay
   // when inactive, scroll-locked, frozen on a selection, or ended).
   // Render-cost step 2 (D4): while motion is on, render the tail as parser-derived
@@ -2420,7 +2512,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
         flex: `${CHAT_TRANSCRIPT_WEIGHT} ${CHAT_TRANSCRIPT_WEIGHT} ${CHAT_TRANSCRIPT_FLOOR}px`,
         minHeight: `${CHAT_TRANSCRIPT_BOUND}px`,
       }}
-      className="relative overflow-hidden flex flex-col"
+      className="@container/transcript relative overflow-hidden flex flex-col"
     >
     {/* Keyed "selection too large / several transcripts" copy-decline toast. Local
         to ChatView so embedders (plugin chat primitive) get it without App's host. */}
@@ -2431,7 +2523,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
         `scroll-behavior: smooth` here or on an ancestor — smooth would animate
         each synchronous measurement correction and race the next, reintroducing
         the scroll-to-top drift. See change: fix-chat-scroll-to-top-estimate-drift. */}
-    <div ref={scrollRef} onScroll={handleScroll} onWheel={cancelDescent} onTouchMove={cancelDescent} style={{ overflowAnchor: "none" }} data-testid="chat-scroll-container" data-tour="I-transcript" data-selection-retain-cap={selectionCapRef.current} data-selection-copy-cap={copyCapRef.current} data-chat-motion-busy={motionBusy ? "" : undefined} className={`chat-cv h-full overflow-y-auto ${isMobile ? "p-2" : "p-4"}`}>
+    <div ref={scrollRef} onScroll={handleScroll} onWheel={cancelDescent} onTouchMove={cancelDescent} style={{ overflowAnchor: "none" }} data-testid="chat-scroll-container" data-tour="I-transcript" data-workspace-palette={theme?.themeName} data-selection-retain-cap={selectionCapRef.current} data-selection-copy-cap={copyCapRef.current} data-chat-motion-busy={motionBusy ? "" : undefined} className={`chat-cv chat-editorial-stream h-full overflow-y-auto ${isMobile ? "px-3 py-3" : "px-4 sm:px-6 py-5"}`}>
       {/* Windowed historical rows (TanStack Virtual): only viewport + overscan
           are mounted. The spacer reserves getTotalSize(); each row is absolutely
           positioned + re-measured on mount. chat-cv-skip keeps Step A's
@@ -2439,7 +2531,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           + scroll-lock stay on the DOM scroll machine (CR-1). See change:
           virtualize-chat-transcript-tanstack. */}
       <ChatMotionContext.Provider value={motionValueRef.current}>
-      <div className="chat-cv-skip" style={{ position: "relative", width: "100%", height: totalSize }}>
+      <div className="chat-cv-skip w-full" style={{ position: "relative", width: "100%", height: totalSize }}>
         {virtualItems.map((vi) => {
           const item: BurstItem = displayRows[vi.index];
           return (
@@ -2499,8 +2591,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
             <ChangeSummaryBlock summary={anchoredSummaries.get(msg.id)!} onOpenFile={openDiffFile} />
           ) : null;
           // Skill invocations render as a distinct collapsible card so chat
-          // doesn't show walls of expanded skill body. Plain user messages
-          // continue to render as the existing blue bubble.
+          // doesn't show walls of expanded skill body.
           // See change: render-skill-invocations-collapsibly.
           if (msg.skill) {
             return (
@@ -2551,24 +2642,23 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           return (
             <React.Fragment key={msg.id}>
             {changeBlock}
-            <div className="mt-4 mb-4 flex flex-col items-end" {...(msg.turnIndex != null ? { "data-turn": msg.turnIndex } : {})}>
+            <div className="group my-4 flex flex-col items-end" {...(msg.turnIndex != null ? { "data-turn": msg.turnIndex } : {})}>
               {msg.streamingBehavior && <StreamingBehaviorBadge behavior={msg.streamingBehavior} />}
-              <div className={`bg-blue-500/10 border border-blue-500/20 border-l-2 border-l-blue-400 rounded-xl shadow-md px-4 py-2 ${bubbleMax}`}>
+              <MessageBubble
+                content={msg.content || ""}
+                userBubble={userBubble}
+                timestamp={msg.timestamp}
+                entryId={msg.entryId}
+                onFork={onForkFromMessage}
+                onUndoLast={msg.id === lastUserMessageId && onUndoLast ? () => handleUndoClick(msg) : undefined}
+                undoDisabled={isSessionStreaming || isUndoPending}
+                undoPending={isUndoPending}
+                undoError={msg.id === lastUserMessageId ? undoError : null}
+              >
                 {msg.images && msg.images.length > 0 && (
                   <ImageAttachments images={msg.images} sessionId={sessionId} onImageLoad={(e) => requestRowMeasure(e.currentTarget)} />
                 )}
-                <MessageBubble
-                  content={msg.content || ""}
-                  className=""
-                  timestamp={msg.timestamp}
-                  entryId={msg.entryId}
-                  onFork={onForkFromMessage}
-                  onUndoLast={msg.id === lastUserMessageId && onUndoLast ? () => handleUndoClick(msg) : undefined}
-                  undoDisabled={isSessionStreaming || isUndoPending}
-                  undoPending={isUndoPending}
-                  undoError={msg.id === lastUserMessageId ? undoError : null}
-                />
-              </div>
+              </MessageBubble>
             </div>
             </React.Fragment>
           );
@@ -2792,18 +2882,16 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
         }
 
         // assistant
-        const bMax = hasMermaid(msg.content) ? bubbleWide : bubbleMax;
         return (
-          <div key={msg.id} className="mt-4 mb-4 flex justify-start">
-            <MessageBubble
-              content={msg.content}
-              className={`bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] rounded-xl shadow-md px-4 py-2 ${bMax}`}
-              timestamp={msg.timestamp}
-              entryId={msg.entryId}
-              onFork={onForkFromMessage}
-              context={toolContext}
-            />
-          </div>
+          <MessageBubble
+            key={msg.id}
+            assistantKind={assistantRoles[vi.index]}
+            content={msg.content}
+            timestamp={msg.timestamp}
+            entryId={msg.entryId}
+            onFork={onForkFromMessage}
+            context={toolContext}
+          />
         );
               })()}
             </div>
@@ -2816,7 +2904,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           content-visibility optimization so it is never skipped. See change:
           reduce-chat-render-cpu-umbrella (Phase 2, task 4.2). */}
       {state.streamingThinking && prefs.reasoning && (
-        <ChatEnter ref={thinkingContainerRef} entering={arrival.thinking} className="chat-cv-skip">
+        <ChatEnter ref={thinkingContainerRef} entering={arrival.thinking} className="chat-cv-skip w-full">
           <ThinkingBlock
             content={revealedThinking}
             onExpandedChange={setThinkingExpanded}
@@ -2829,15 +2917,14 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
         </ChatEnter>
       )}
 
-      {/* Streaming text — carries the same liveness cue as a running group
-          (edge-pulse glow + shimmer sweep) while the turn is alive. Settles
-          static the instant streaming ends. See change: enhance-tool-call-grouping.
+      {/* Streaming text — the cursor disappears the instant streaming ends.
           `streamingTailText` is the frozen snapshot while a tail selection is
           held (buffering chunks + surviving the message_end unmount), else the
           live streamingText. See change: preserve-streaming-tail-selection. */}
       {streamingTailText && (
-        <ChatEnter ref={tailContainerRef} entering={arrival.tail} className="flex justify-start chat-cv-skip">
-          <div ref={streamFxRef} className={`chat-stream-live bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] rounded-xl shadow-md px-4 py-2 ${hasMermaid(streamingTailText) ? bubbleWide : bubbleMax}`}>
+        <ChatEnter ref={tailContainerRef} entering={arrival.tail} className="chat-cv-skip w-full py-4">
+          <div ref={streamFxRef} className="chat-stream-live w-full min-w-0">
+            <AssistantHeader />
             {tailBlocks ? (
               <div className="markdown-split">
                 {tailBlocks.map((block, i) => (
@@ -2851,7 +2938,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
             )}
             {trailingEdgeOn && <TrailingEdge text={revealedTail} revealing={revealedTail.length < state.streamingText.length} />}
             {state.streamingText && (
-              <span className="inline-block w-1.5 h-4 bg-[var(--bg-surface)] animate-pulse ml-0.5" />
+              <span aria-hidden="true" className="inline-block w-0.5 h-4 bg-[var(--accent-primary)] motion-safe:animate-pulse ml-0.5" />
             )}
           </div>
         </ChatEnter>
@@ -2867,7 +2954,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           the final turn has no following user message to anchor above, so its
           block renders at the stream tail. */}
       {tailSummary && (
-        <div className="mx-4">
+        <div className="w-full">
           <ChangeSummaryBlock summary={tailSummary} onOpenFile={openDiffFile} />
         </div>
       )}
@@ -2879,7 +2966,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           user message. See change: honest-mid-turn-queue-surface,
           bridge-owned-cancellable-steer. */}
       {pendingSteers.map((steer, idx) => (
-        <ChatEnter key={`pending-steer-${steer.key}`} entering={arrival.steering[idx] ?? false} data-testid="pending-steer-card" className="mt-4 mb-4 flex justify-end chat-cv-skip">
+        <ChatEnter key={`pending-steer-${steer.key}`} entering={arrival.steering[idx] ?? false} data-testid="pending-steer-card" className="mt-4 mb-4 w-full flex justify-end chat-cv-skip">
           <PendingSteerCard steer={steer} maxWidthClass={bubbleMax} onCancel={onCancelSteer} />
         </ChatEnter>
       ))}
@@ -2900,8 +2987,8 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
           card can never co-exist with a mid-turn queue chip.
           See change: optimistic-prompt-progress. */}
       {state.pendingPrompt && (
-        <ChatEnter entering={arrival.pendingPrompt} data-testid="pending-prompt-card" data-status={state.pendingPrompt.status} className="mt-4 mb-4 flex justify-end">
-          <div className={`bg-blue-500/10 border border-blue-500/20 border-l-2 border-l-blue-400 rounded-xl shadow-md px-4 py-2 ${bubbleMax} ${state.pendingPrompt.status === "sending" ? "opacity-60 prompt-sending-fx prompt-edge-pulse" : ""}`}>
+        <ChatEnter entering={arrival.pendingPrompt} data-testid="pending-prompt-card" data-status={state.pendingPrompt.status} className="mt-4 mb-4 w-full flex justify-end">
+          <div className={`${userBubble} ${state.pendingPrompt.status === "sending" ? "opacity-60 prompt-sending-fx prompt-edge-pulse" : ""}`}>
             {state.pendingPrompt.images && state.pendingPrompt.images.length > 0 && (
               <ImageAttachments images={state.pendingPrompt.images} sessionId={sessionId} />
             )}
@@ -2912,8 +2999,8 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
               <div className="flex items-center gap-1.5 shrink-0 mt-0.5">
                 {state.pendingPrompt.status === "sending" ? (
                   <>
-                    <Icon path={mdiLoading} size={0.7} className="animate-spin text-blue-400" />
-                    <span className="text-[10px] text-blue-400/70 font-medium">sending</span>
+                    <Icon path={mdiLoading} size={0.7} className="animate-spin text-[var(--accent-text)]" />
+                    <span className="text-[10px] text-[var(--accent-text)] font-medium">sending</span>
                   </>
                 ) : state.pendingPrompt.status === "failed" ? (
                   /* Failed arm: the prompt text is preserved so the user can
@@ -3134,7 +3221,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
       <button
         data-testid="scroll-to-top"
         onClick={scrollToTop}
-        className="absolute top-4 left-1/2 -translate-x-1/2 z-10 bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] rounded-full p-2 shadow-lg hover:bg-[var(--bg-surface)] transition-colors"
+        className="absolute top-4 right-4 @max-xl/transcript:right-1 @max-xl/transcript:p-1.5 z-10 bg-[color-mix(in_srgb,var(--bg-secondary)_88%,transparent)] backdrop-blur-sm border border-[var(--border-primary)] rounded-full p-2 shadow-md hover:bg-[var(--bg-surface)] transition-colors"
         title={i18nT("common.scrollToTop", undefined, "Scroll to top")}
       >
         <Icon path={mdiChevronUp} size={0.8} className="text-[var(--text-secondary)]" />
@@ -3144,7 +3231,7 @@ const ChatViewInner = forwardRef<ChatViewHandle, Props>(function ChatView({ sess
       <button
         data-testid="scroll-to-bottom"
         onClick={scrollToBottom}
-        className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] rounded-full p-2 shadow-lg hover:bg-[var(--bg-surface)] transition-colors"
+        className="absolute bottom-4 right-4 @max-xl/transcript:right-1 @max-xl/transcript:p-1.5 z-10 bg-[color-mix(in_srgb,var(--bg-secondary)_88%,transparent)] backdrop-blur-sm border border-[var(--border-primary)] rounded-full p-2 shadow-md hover:bg-[var(--bg-surface)] transition-colors"
         title={i18nT("common.scrollToBottom", undefined, "Scroll to bottom")}
       >
         <Icon path={mdiChevronDown} size={0.8} className="text-[var(--text-secondary)]" />

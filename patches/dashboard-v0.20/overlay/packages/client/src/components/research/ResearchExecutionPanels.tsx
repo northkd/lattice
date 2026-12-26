@@ -22,6 +22,7 @@ import {
   type StageId,
 } from "./research-projection.js";
 import { executionRecordStatus, researchStatusLabel, roleLabel } from "./ResearchAgentDetail.js";
+import { shortResearchModel } from "./ResearchCommunicationFeed.js";
 import { CollapsibleSection } from "./CollapsibleSection.js";
 import { Dialog } from "@blackbelt-technology/pi-dashboard-client-utils/Dialog";
 
@@ -678,8 +679,8 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
                             <span className="rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-1.5 py-0.5">
                               {originText(row)} · {row.stage ? STAGE_LABELS[row.stage]?.name || row.stage : "阶段未登记"}
                             </span>
-                            <span className="truncate font-mono text-[var(--text-primary)]" title={row.observedModel ?? undefined}>
-                              {row.observedModel ?? "模型未记录"}
+                            <span className="truncate font-mono text-[var(--text-primary)] min-w-0" title={(row.observedModel ?? row.requestedModel) ?? undefined}>
+                              {(row.observedModel ?? row.requestedModel) ? shortResearchModel(row.observedModel ?? row.requestedModel) : "模型未记录"}
                             </span>
                             {parentRow && (
                               <span className="truncate font-medium text-[var(--accent-text)]">
@@ -715,7 +716,7 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
                 onClick={() => onAgent(roles.get(roleNameOf(row)) ?? { name: roleNameOf(row), skills: [] }, row)}
                 className="win11-btn flex w-full justify-between gap-3 px-3 py-2 text-xs">
                 <span>{roleNameOf(row)} · {row.workflowKey}</span>
-                {row.observedModel && <span>记录模型：{row.observedModel}</span>}
+                {row.observedModel && <span className="truncate min-w-0" title={row.observedModel}>记录模型：{shortResearchModel(row.observedModel)}</span>}
                 <span>{executionRecordStatus(row, stale)}</span>
               </button>
             ))}

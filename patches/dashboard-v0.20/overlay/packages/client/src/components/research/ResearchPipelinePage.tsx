@@ -284,6 +284,61 @@ export function ResearchPipelinePage({
     },
   ];
 
+  const heading = (
+    <header className="research-workspace-heading">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <p className="research-workspace-breadcrumb" title={cwd}>{cwd.split(/[\\/]/).filter(Boolean).slice(-2).join(" / ") || cwd}</p>
+        <h1>{surface === "agents" ? "Agent 协作" : "研究工作台"}</h1>
+      </div>
+      <div className="research-workspace-actions">
+        {surface === "workbench" && <button type="button" className="research-workspace-action primary" onClick={openIntake}>项目设置</button>}
+        <button type="button" className="research-workspace-action" aria-pressed={overviewOpen} onClick={() => setOverviewOpen(!overviewOpen)}>运行概览</button>
+        <button type="button" className="research-workspace-action" onClick={refresh} disabled={refreshing} aria-label="刷新状态"><Icon path={mdiRefresh} size={0.6} className={refreshing ? "animate-spin" : ""} /></button>
+        <span data-testid="research-sync-status" className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-tertiary)] whitespace-nowrap">
+          <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${refreshing ? "bg-[var(--accent-primary)] animate-pulse" : error || observationStale ? "bg-[var(--accent-orange)]" : "bg-[var(--accent-green)]"}`} />
+          {refreshing ? "同步中" : error ? "待同步" : observationStale ? "待同步" : "已同步"}
+        </span>
+      </div>
+    </header>
+  );
+  const executionControls = (
+    <div className="research-execution-controls shrink-0">
+      <ResearchMainAgentControls
+        key={mainAgent.scope}
+        controller={mainAgent}
+        cwd={cwd}
+        visible={visible}
+        connectionGeneration={connectionGeneration}
+        refreshSignal={refreshSignal}
+        onRebound={refresh}
+        accessSlot={<ResearchAccessControls cwd={cwd} connectionGeneration={connectionGeneration} />}
+        metaSlot={
+          collaboration.snapshot ? (
+            <ResearchCollaborationMetaControls
+              controller={collaboration}
+              queueOpen={queueOpen}
+              onToggleQueue={() => {
+                setQueuePlanId(null);
+                setQueueOpen(value => !value);
+              }}
+            />
+          ) : undefined
+        }
+        planSlot={
+          mainPlanSummary && !shows("teams") ? (
+            <ResearchMainPlanProgress
+              summary={mainPlanSummary}
+              sessionTitles={sessionTitles}
+              selectedPlanId={highlightedPlanId}
+              onSelectPlan={setHighlightedPlanId}
+              onOpenTodo={handleOpenTodo}
+            />
+          ) : undefined
+        }
+      />
+    </div>
+  );
+
   return (
     <div
       ref={workspaceRef}
@@ -291,21 +346,7 @@ export function ResearchPipelinePage({
       data-surface={surface}
       className={`${surface === "legacy" ? "win11-page" : "research-workspace"} @container flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden`}
     >
-      {surface !== "legacy" && <header className="research-workspace-heading">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <p className="research-workspace-breadcrumb" title={cwd}>{cwd.split(/[\\/]/).filter(Boolean).slice(-2).join(" / ") || cwd}</p>
-          <h1>{surface === "agents" ? "Agent 协作" : "研究工作台"}</h1>
-        </div>
-        <div className="research-workspace-actions">
-          {surface === "workbench" && <button type="button" className="research-workspace-action primary" onClick={openIntake}>项目设置</button>}
-          <button type="button" className="research-workspace-action" aria-pressed={overviewOpen} onClick={() => setOverviewOpen(!overviewOpen)}>运行概览</button>
-          <button type="button" className="research-workspace-action" onClick={refresh} disabled={refreshing} aria-label="刷新状态"><Icon path={mdiRefresh} size={0.6} className={refreshing ? "animate-spin" : ""} /></button>
-          <span data-testid="research-sync-status" className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-tertiary)] whitespace-nowrap">
-            <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${refreshing ? "bg-[var(--accent-primary)] animate-pulse" : error || observationStale ? "bg-[var(--accent-orange)]" : "bg-[var(--accent-green)]"}`} />
-            {refreshing ? "同步中" : error ? "待同步" : observationStale ? "待同步" : "已同步"}
-          </span>
-        </div>
-      </header>}
+      {surface === "workbench" && heading}
       {/* =========================================================================
           Windows 11 Command Bar Header (Acrylic Top Bar)
           ========================================================================= */}
@@ -480,41 +521,7 @@ export function ResearchPipelinePage({
       <div className={surface === "legacy"
         ? `min-h-0 min-w-0 flex-1 px-4 py-4 space-y-5 ${topologyOnly ? "flex flex-col overflow-hidden" : "overflow-y-auto overflow-x-hidden"}`
         : `research-workspace-main${topologyOnly ? " research-workspace-main--topology" : ""}`}>
-        <div className="research-execution-controls shrink-0">
-          <ResearchMainAgentControls
-            key={mainAgent.scope}
-            controller={mainAgent}
-            cwd={cwd}
-            visible={visible}
-            connectionGeneration={connectionGeneration}
-            refreshSignal={refreshSignal}
-            onRebound={refresh}
-            accessSlot={<ResearchAccessControls cwd={cwd} connectionGeneration={connectionGeneration} />}
-            metaSlot={
-              collaboration.snapshot ? (
-                <ResearchCollaborationMetaControls
-                  controller={collaboration}
-                  queueOpen={queueOpen}
-                  onToggleQueue={() => {
-                    setQueuePlanId(null);
-                    setQueueOpen(value => !value);
-                  }}
-                />
-              ) : undefined
-            }
-            planSlot={
-              mainPlanSummary && !shows("teams") ? (
-                <ResearchMainPlanProgress
-                  summary={mainPlanSummary}
-                  sessionTitles={sessionTitles}
-                  selectedPlanId={highlightedPlanId}
-                  onSelectPlan={setHighlightedPlanId}
-                  onOpenTodo={handleOpenTodo}
-                />
-              ) : undefined
-            }
-          />
-        </div>
+        {surface !== "agents" && executionControls}
         <ResearchDispatchQueueDrawer
           controller={collaboration}
           queueOpen={queueOpen}
@@ -546,6 +553,7 @@ export function ResearchPipelinePage({
               sessionCosts={sessionCosts ?? splitWorkspace?.sessionCosts}
               stale={observationStale}
               hideInlineToolbar
+              scheduleControls={surface === "agents" ? <>{heading}{executionControls}</> : undefined}
               highlightedPlanId={highlightedPlanId}
               onOpenQueue={openQueueModal}
               onOpenTodo={planId => setTodoTarget({ planId })}

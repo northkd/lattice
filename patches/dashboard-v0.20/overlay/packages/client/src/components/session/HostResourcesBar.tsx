@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { Popover } from "@blackbelt-technology/pi-dashboard-client-utils/Popover";
+import { useEffect, useId, useRef, useState } from "react";
 import { useApiBase } from "../../lib/api/api-context.js";
 
 export interface HostResourcesSnapshot {
@@ -19,6 +20,7 @@ interface FallbackHealthStats {
 
 const POLL_INTERVAL_MS = 3000;
 const FALLBACK_PROBE_MS = 15000;
+const SAMPLE_COUNT = 24;
 
 function formatGiB(bytes: number, trimWhole = false): string {
   const gib = bytes / (1024 ** 3);
@@ -42,15 +44,45 @@ function toneForPercent(percent: number | null, normalToken: string): string {
   return normalToken;
 }
 
+function appendSample(history: number[], value: number | null) {
+  if (value === null) return history;
+  // Extend the first reading to the left without inventing fluctuations.
+  return history.length ? [...history.slice(1), value] : Array<number>(SAMPLE_COUNT).fill(value);
+}
+
+function Sparkline({ samples, tone }: { samples: number[]; tone: string }) {
+  const id = useId();
+  const points = samples.map((v, i) => `${i * 3},${17 - Math.max(0, Math.min(100, v)) * 0.16}`).join(" ");
+  return (
+    <svg aria-hidden="true" viewBox="0 0 69 18" preserveAspectRatio="none" className="session-nav-resource-track">
+      {points && <>
+        <defs>
+          <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+            <stop stopColor={tone} stopOpacity="0.28" />
+            <stop offset="1" stopColor={tone} stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <polygon points={`0,18 ${points} 69,18`} fill={`url(#${id})`} />
+        <polyline points={points} fill="none" stroke={tone} strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+      </>}
+    </svg>
+  );
+}
+
 export function HostResourcesBar({ enabled = false }: { enabled?: boolean }) {
   const apiBase = useApiBase();
   const [resources, setResources] = useState<HostResourcesSnapshot | null>(null);
   const [fallback, setFallback] = useState<FallbackHealthStats | null>(null);
+  const [history, setHistory] = useState<{ cpu: number[]; mem: number[] }>({ cpu: [], mem: [] });
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const panelId = useId();
   const notFoundAtRef = useRef<number>(0);
 
   useEffect(() => {
     if (!enabled) return;
 
+    setHistory({ cpu: [], mem: [] });
+    notFoundAtRef.current = 0;
     let cancelled = false;
     let activeAbort: AbortController | null = null;
     let followUpTimer: number | undefined;
@@ -81,7 +113,7 @@ export function HostResourcesBar({ enabled = false }: { enabled?: boolean }) {
               const cpuUsedPercent = typeof raw.cpuUsedPercent === "number" ? raw.cpuUsedPercent : null;
               setFallback(null);
               setResources({
-                sampledAt: raw.sampledAt,
+                sampledAt: raw.sampledAt ?? new Date().toISOString(),
                 cpuCount: typeof raw.cpuCount === "number" ? raw.cpuCount : 1,
                 cpuUsedPercent,
                 loadAvg1m: typeof raw.loadAvg1m === "number" ? raw.loadAvg1m : null,
@@ -90,6 +122,10 @@ export function HostResourcesBar({ enabled = false }: { enabled?: boolean }) {
                 memoryUsed,
                 memoryUsedPercent,
               });
+              setHistory(prev => ({
+                cpu: appendSample(prev.cpu, cpuUsedPercent),
+                mem: appendSample(prev.mem, memoryUsedPercent),
+              }));
               if (allowCpuRetry && cpuUsedPercent === null) {
                 window.clearTimeout(followUpTimer);
                 followUpTimer = window.setTimeout(() => { void sampleOnce(false); }, 1000);
@@ -119,6 +155,7 @@ export function HostResourcesBar({ enabled = false }: { enabled?: boolean }) {
         const rssBytes = typeof health.server?.rss === "number" ? health.server.rss : 0;
         const loadAvg1m = typeof health.agents?.[0]?.loadAvg1m === "number" ? health.agents[0].loadAvg1m : null;
         if (rssBytes > 0 || loadAvg1m !== null) {
+          setResources(null);
           setFallback({ loadAvg1m, rssBytes });
         }
       } catch {
@@ -157,56 +194,56 @@ export function HostResourcesBar({ enabled = false }: { enabled?: boolean }) {
       ? "重启 dashboard 服务后显示完整宿主机 CPU/内存"
       : "宿主机内存使用情况";
 
-  const cpuWidth = cpuPct !== null ? `${Math.max(2, Math.min(100, cpuPct))}%` : "0%";
-  const memWidth = memPct !== null ? `${Math.max(2, Math.min(100, memPct))}%` : "0%";
-
+  const sampledAt = resources?.sampledAt;
   return (
-    <div
-      className="session-nav-host-resources border-t border-[var(--border-primary)] px-3 py-2"
-      data-testid="sidebar-host-resources"
-      aria-label="Host CPU and memory usage"
-    >
-      <div className="space-y-1.5">
-        <div className="space-y-0.5" title={cpuTitle}>
-          <div className="flex items-center justify-between gap-2 text-[10.5px] leading-tight">
-            <span className="font-medium tracking-wide text-[var(--text-secondary)]">
-              {resources ? "CPU" : fallback ? "LOAD" : "CPU"}
-            </span>
-            <span className="font-mono tabular-nums text-[var(--text-primary)]" data-testid="sidebar-host-cpu">
-              {resources
-                ? (cpuPct !== null ? `${cpuPct}%` : "—")
-                : fallback
-                  ? (fallback.loadAvg1m !== null ? `${fallback.loadAvg1m}` : "—")
-                  : "—"}
-            </span>
-          </div>
-          <div className="session-nav-resource-track">
-            <div
-              className="session-nav-resource-fill"
-              style={{ width: cpuWidth, backgroundColor: toneForPercent(cpuPct, "var(--accent-blue)") }}
-            />
-          </div>
-        </div>
-
-        <div className="space-y-0.5" title={memTitle}>
-          <div className="flex items-center justify-between gap-2 text-[10.5px] leading-tight">
-            <span className="font-medium tracking-wide text-[var(--text-secondary)]">MEM</span>
-            <span className="font-mono tabular-nums text-[var(--text-primary)]" data-testid="sidebar-host-mem">
-              {resources
-                ? `${formatGiB(resources.memoryUsed)}/${formatGiB(resources.memoryTotal, true)} · ${resources.memoryUsedPercent}%`
-                : fallback && fallback.rssBytes > 0
-                  ? `RSS ${formatCompactBytes(fallback.rssBytes)}`
-                  : "—"}
-            </span>
-          </div>
-          <div className="session-nav-resource-track">
-            <div
-              className="session-nav-resource-fill"
-              style={{ width: memWidth, backgroundColor: toneForPercent(memPct, "var(--accent-green)") }}
-            />
-          </div>
-        </div>
-      </div>
-    </div>
+    <>
+      <button
+        type="button"
+        className="session-nav-host-resources"
+        data-testid="sidebar-host-resources"
+        aria-label="Host CPU and memory usage"
+        aria-haspopup="dialog"
+        aria-expanded={!!anchor}
+        aria-controls={anchor ? panelId : undefined}
+        onClick={event => setAnchor(anchor ? null : event.currentTarget)}
+      >
+        <span className="session-nav-resource-row" title={cpuTitle}>
+          <span>{fallback ? "LOAD" : "CPU"}</span>
+          <Sparkline samples={resources ? history.cpu : []} tone={toneForPercent(cpuPct, "var(--accent-primary)")} />
+          <span className="font-mono tabular-nums" data-testid="sidebar-host-cpu">
+            {cpuPct !== null ? `${cpuPct}%` : fallback?.loadAvg1m ?? "—"}
+          </span>
+        </span>
+        <span className="session-nav-resource-row" title={memTitle}>
+          <span>MEM</span>
+          <Sparkline samples={resources ? history.mem : []} tone={toneForPercent(memPct, "var(--accent-green)")} />
+          <span className="font-mono tabular-nums" data-testid="sidebar-host-mem">
+            {resources
+              ? `${formatGiB(resources.memoryUsed)}/${formatGiB(resources.memoryTotal, true)} · ${memPct}%`
+              : fallback && fallback.rssBytes > 0 ? `RSS ${formatCompactBytes(fallback.rssBytes)}` : "—"}
+          </span>
+        </span>
+      </button>
+      {anchor && (
+        <Popover anchorEl={anchor} onDismiss={() => setAnchor(null)}>
+          <section id={panelId} aria-label="宿主机资源" className="session-nav-telemetry">
+            <h3>宿主机资源</h3>
+            {resources ? (
+              <dl>
+                <dt>CPU 核心</dt><dd>{resources.cpuCount}</dd>
+                <dt>1 分钟平均负载</dt><dd>{resources.loadAvg1m ?? "—"}</dd>
+                <dt>已用内存</dt><dd>{formatGiB(resources.memoryUsed)} GiB</dd>
+                <dt>可用内存</dt><dd>{formatGiB(resources.memoryAvailable)} GiB</dd>
+                <dt>总内存</dt><dd>{formatGiB(resources.memoryTotal)} GiB</dd>
+                <dt>采样时间</dt>
+                <dd><time dateTime={sampledAt}>{sampledAt && new Date(sampledAt).toLocaleString()}</time></dd>
+              </dl>
+            ) : (
+              <p>{fallback ? cpuTitle : "等待宿主机采样…"}</p>
+            )}
+          </section>
+        </Popover>
+      )}
+    </>
   );
 }

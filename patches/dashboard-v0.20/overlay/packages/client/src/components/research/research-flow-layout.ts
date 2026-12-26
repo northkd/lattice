@@ -3,9 +3,11 @@ import type { FlowAgent, FlowEdge, FlowPartition } from "./research-flow-graph.j
 export const FLOW_LAYOUTS = [["lr", "左→右 DAG"], ["tb", "上→下因果 DAG"], ["lanes", "角色 × 阶段泳道"]] as const;
 export type FlowLayoutMode = typeof FLOW_LAYOUTS[number][0];
 
-export const CARD_WIDTH = 224;
-export const CARD_HEIGHT = 86;
-const CARD_STEP = 99;
+export const CARD_WIDTH = 280;
+export const CARD_HEIGHT = 126;
+const CARD_STEP = CARD_HEIGHT + 13;
+const COLUMN_WIDTH = CARD_WIDTH + 28;
+const LANE_STEP = CARD_WIDTH + 16;
 const FRAME_GAP = 26;
 export const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 
@@ -64,7 +66,7 @@ function horizontal({ agents, partition }: FlowLayoutInput): PartitionLayout {
     const nested = families.flatMap(family => family.filter(agent => agent.id !== agent.familyId && !(agent.kind === "sub" && agent.parentId === agent.familyId)));
     const primaryHeight = primary.reduce((sum, family) => sum + family.length * CARD_STEP + 4, 0) - 17;
     return { primary, nested, primaryHeight, count: families.reduce((sum, family) => sum + family.length, 0),
-      width: nested.length ? 509 : 252, height: Math.max(primaryHeight, nested.length * CARD_STEP - 13, CARD_HEIGHT) };
+      width: nested.length ? CARD_WIDTH * 2 + 61 : COLUMN_WIDTH, height: Math.max(primaryHeight, nested.length * CARD_STEP - 13, CARD_HEIGHT) };
   });
   const height = Math.max(...stages.map(stage => stage.height)) + 111;
   let x = 15;
@@ -80,7 +82,7 @@ function horizontal({ agents, partition }: FlowLayoutInput): PartitionLayout {
     nested.forEach((agent, index) => {
       const ceiling = height - 25 - CARD_HEIGHT - (nested.length - index - 1) * CARD_STEP;
       const y = clamp(positions.get(agent.familyId)!.y, previous + CARD_STEP, ceiling);
-      positions.set(agent.id, { x: x + 271, y });
+      positions.set(agent.id, { x: x + CARD_WIDTH + 47, y });
       previous = y;
     });
     x += width + 18;
@@ -92,14 +94,14 @@ function vertical({ agents, partition }: FlowLayoutInput): PartitionLayout {
   const positions = new Map<string, Point>();
   const bands: Band[] = [];
   const stages = groupFamilies(agents, partition.edges);
-  const width = Math.max(...stages.map(group => group.length)) * 252 + 32;
+  const width = Math.max(...stages.map(group => group.length)) * COLUMN_WIDTH + 32;
   let y = 48;
   stages.forEach((families, layer) => {
     const height = Math.max(1, ...families.map(family => family.length)) * CARD_STEP + 32;
     bands.push({ kind: "stage", x: 14, y, width: width - 28, height, layer, count: families.reduce((sum, family) => sum + family.length, 0) });
-    const start = (width - families.length * 252) / 2 + 14;
+    const start = (width - families.length * COLUMN_WIDTH) / 2 + 14;
     families.forEach((family, column) => {
-      family.forEach((agent, row) => positions.set(agent.id, { x: start + column * 252 + (row ? 12 : 0), y: y + 36 + row * CARD_STEP }));
+      family.forEach((agent, row) => positions.set(agent.id, { x: start + column * COLUMN_WIDTH + (row ? 12 : 0), y: y + 36 + row * CARD_STEP }));
     });
     y += height + 20;
   });
@@ -137,7 +139,7 @@ function swimlanes({ agents }: FlowLayoutInput, view: Size): PartitionLayout {
   let bestFit = 0;
   for (const rowsPerCell of [5, 4, 3, 2]) {
     const candidate = maxPerStage.map(count => clamp(Math.ceil(count / rowsPerCell), 1, 4));
-    const neededWidth = 126 + candidate.reduce((sum, count) => sum + count * 240 + 18, 0);
+    const neededWidth = 126 + candidate.reduce((sum, count) => sum + count * LANE_STEP + 18, 0);
     const neededHeight = rowHeights(candidate).reduce((sum, height) => sum + height + 11, 85);
     const fit = Math.min(view.width / neededWidth, view.height / neededHeight);
     if (fit > bestFit) {
@@ -148,7 +150,7 @@ function swimlanes({ agents }: FlowLayoutInput, view: Size): PartitionLayout {
   let width = 126;
   const starts = columns.map(count => {
     const start = width;
-    width += count * 240 + 18;
+    width += count * LANE_STEP + 18;
     return start;
   });
   const heights = rowHeights(columns);
@@ -159,14 +161,14 @@ function swimlanes({ agents }: FlowLayoutInput, view: Size): PartitionLayout {
     cells.forEach((cell, stage) => cell.forEach((agent, index) => {
       const count = columns[stage]!;
       positions.set(agent.id, {
-        x: starts[stage]! + index % count * 240,
+        x: starts[stage]! + index % count * LANE_STEP,
         y: y + 10 + Math.floor(index / count) * CARD_STEP,
       });
     }));
     y += height + 11;
   });
   const height = y + 3;
-  columns.forEach((count, layer) => bands.push({ kind: "column", x: starts[layer]! - 11, y: 48, width: count * 240 + 5,
+  columns.forEach((count, layer) => bands.push({ kind: "column", x: starts[layer]! - 11, y: 48, width: count * LANE_STEP + 5,
     height: height - 64, layer, count: rows.reduce((sum, [, cells]) => sum + cells[layer]!.length, 0) }));
   return { width, height, positions, bands };
 }
@@ -234,7 +236,8 @@ export function flowEdgePath(edge: FlowEdge, from: Point, to: Point, index: numb
     const start = from.x + CARD_WIDTH;
     const turn = start + 28;
     const { x, y } = gutter;
-    return `M${start} ${fy} C${turn} ${fy},${turn} ${y},${turn + 8} ${y} H${x - 8} Q${x} ${y},${x} ${y + 8} V${ty - 8} Q${x} ${ty},${x + 8} ${ty} H${to.x}`;
+    const radius = 12;
+    return `M${start} ${fy} C${turn} ${fy},${turn} ${y},${turn + radius} ${y} H${x - radius} C${x} ${y},${x} ${y},${x} ${y + radius} C${x} ${y + radius * 2},${x} ${ty - radius * 2},${x} ${ty - radius} C${x} ${ty},${x} ${ty},${to.x} ${ty}`;
   }
   if (edge.kind === "peer") {
     const reach = 24 + index % 5 * 9;

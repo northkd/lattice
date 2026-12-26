@@ -1,7 +1,7 @@
 import type { DisplayCommItem } from "./ResearchCommunicationFeed.js";
-import { readableLabel, researchRoleLabel } from "./research-agent-labels.js";
+import { compactTaskDisplayTitle, readableLabel, researchRoleLabel } from "./research-agent-labels.js";
 import {
-  directSubagents, flowStatus, flowTenurePlans, isActiveSubagent, isSupervisorRole, memberFlowNode, researchWaves,
+  compactFlowTaskTitles, directSubagents, flowStatus, flowTenurePlans, isActiveSubagent, isSupervisorRole, memberFlowNode, researchWaves,
   shortTopicHeadline, supervisorFlowNode, taskFlowNode, taskKey, tenureTitles, waveSteps, type FlowNode, type ResearchWave,
 } from "./research-flow-data.js";
 import type { ResearchExecution } from "./research-projection.js";
@@ -120,17 +120,18 @@ export function buildFlowPartitions(snapshot: CollaborationSnapshot, executions:
     const mainExecution = mainSessionId ? executionFor(mainSessionId) : undefined;
     const member = mainSessionId ? tenure?.snapshots[mainSessionId] : undefined;
     const mainName = mainSessionId ? readableLabel(titles[mainSessionId]) || "研究主会话" : "等待绑定主会话";
+    const mainTopic = mainName.replace(/^(?:主控\s*(?:[·:：—-]\s*|$))+/, "");
     const tenureWaves = waves.filter(wave => wave.tenure.id === tenure?.id && !placedWaves.has(wave.plan.id));
     for (const wave of tenureWaves) placedWaves.add(wave.plan.id);
     const runsByParent = new Map<string, FlowNode[]>();
 
     return (tenureWaves.length ? tenureWaves : [undefined]).map((wave, waveIndex) => {
       const id = wave?.plan.id ?? `${tenure?.id ?? "current"}:unplanned`;
-      const title = wave ? shortTopicHeadline(wave.title) : tenure?.status === "historical" ? mainName : "待派发首轮研究计划";
+      const title = wave ? compactTaskDisplayTitle(shortTopicHeadline(wave.title)) : tenure?.status === "historical" ? mainName : "待派发首轮研究计划";
       const mainId = `main:${id}`;
       const main: FlowAgent = {
         id: mainId, familyId: mainId, layer: 0, code: wave?.code, kind: "main",
-        title: `主控 · ${mainName}`, sessionName: mainName,
+        title: mainTopic ? `主控 · ${mainTopic}` : "主控", sessionName: mainName,
         sessionId: mainSessionId, tenureId: tenure?.id, planId: wave?.plan.id,
         role: researchRoleLabel(member?.role || mainExecution?.role) || "主控协调",
         ...flowStatus(member?.status ?? (stale && mainExecution?.source === "observation" ? "stale" : mainExecution?.status ?? "unknown")),
@@ -143,6 +144,7 @@ export function buildFlowPartitions(snapshot: CollaborationSnapshot, executions:
       const agents = [main];
       const edges: FlowEdge[] = [];
       const expanded = new Set<string>();
+      const siblings = new Map<string, FlowAgent[]>();
 
       function addTasks(plan: CollaborationPlan, parent: FlowAgent, offset = 0) {
         const root = parent === main;
@@ -163,6 +165,7 @@ export function buildFlowPartitions(snapshot: CollaborationSnapshot, executions:
           };
           if (removed) Object.assign(agent, { sessionId: undefined, status: "已解除关联", tone: "idle" });
           agents.push(agent);
+          collect(siblings, parent.id, agent);
           const dependencies = (task.dependsOn ?? []).filter(key => key !== task.id && taskIds.has(key));
           if (dependencies.length) {
             for (const dependency of new Set(dependencies)) edges.push({ from: scopedTaskId(dependency), to: agent.id, kind: "causal" });
@@ -189,12 +192,13 @@ export function buildFlowPartitions(snapshot: CollaborationSnapshot, executions:
             layer: parent === main ? 1 : parent.layer,
           };
           agents.push(agent);
+          collect(siblings, parent.id, agent);
           edges.push({ from: parent.id, to: agent.id, kind: "branch" });
           addChildren(agent);
         }
         let subagents = runsByParent.get(sessionId);
         if (!subagents) {
-          subagents = directSubagents(snapshot, executions, tenure, sessionId, executionFor(sessionId));
+          subagents = directSubagents(snapshot, executions, tenure, sessionId, executionFor(sessionId), titles);
           runsByParent.set(sessionId, subagents);
         }
         for (const sub of subagents) {
@@ -207,6 +211,7 @@ export function buildFlowPartitions(snapshot: CollaborationSnapshot, executions:
       if (wave) addTasks(wave.plan, main);
       // The latest wave owns tenure-wide sessions without a recorded Plan.
       if (waveIndex === 0) addChildren(main, wave?.plan.tasks.length);
+      for (const group of siblings.values()) compactFlowTaskTitles(group);
       return { id, title, tenure, wave, main, agents, edges };
     });
   });
@@ -328,6 +333,10 @@ function buildEndpointIndex(partitions: readonly FlowPartition[], externalAgents
   for (const agent of externalAgents) {
     frames.set(agent.id, "__control__");
     if (agent.sessionId) collect(sessions, agent.sessionId, agent.id);
+    else if (agent.kind === "router") {
+      collect(sessions, agent.id, agent.id);
+      collect(sessions, "research-router", agent.id);
+    }
   }
   for (const partition of partitions) {
     for (const agent of partition.agents) {
@@ -379,19 +388,19 @@ export function flowCommunicationPairs(
   return { pairs, pendingPairs };
 }
 
-export function flowPeerLinks(partitions: readonly FlowPartition[], peers: readonly DisplayCommItem[],
+export function flowPeerLinks(partitions: readonly FlowPartition[], communications: readonly DisplayCommItem[],
   records: readonly CollaborationCommunicationItem[], externalAgents: readonly FlowAgent[] = []) {
   const { sessions, frames, endpoint } = buildEndpointIndex(partitions, externalAgents);
   const metadata = new Map(records.map(row => [row.id, row]));
   const edges = new Map<string, FlowEdge>();
   const related = new Map<string, DisplayCommItem[]>();
-  for (const row of peers) {
+  for (const row of communications) {
     const ref = metadata.get(row.id);
     const from = endpoint(ref?.sourcePlanId, ref?.sourceTaskId, row.fromId);
     const to = row.isBroadcast ? row.highlightIds.filter(id => id !== row.fromId).flatMap(id => sessions.get(id)?.slice(0, 1) ?? [])
       : endpoint(ref?.targetPlanId, ref?.targetTaskId, row.toId);
     for (const id of new Set([...from, ...to])) collect(related, id, row);
-    if (!from[0] || !to[0]) continue;
+    if (!row.isPeer || !from[0] || !to[0]) continue;
     const sourceFrames = new Set(from.map(id => frames.get(id)));
     const targets = row.isBroadcast ? to : [to.find(id => sourceFrames.has(frames.get(id))) ?? to[0]];
     for (const target of targets) {
@@ -418,6 +427,10 @@ export function filterCommunicationsForScope(
 
   for (const agent of externalAgents) {
     if (agent.sessionId) nonMainSessionIds.add(agent.sessionId);
+    else if (agent.kind === "router") {
+      nonMainSessionIds.add(agent.id);
+      nonMainSessionIds.add("research-router");
+    }
   }
 
   for (const partition of scope) {

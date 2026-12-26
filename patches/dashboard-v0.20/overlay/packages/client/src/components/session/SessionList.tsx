@@ -81,6 +81,7 @@ import { LatticeLogo } from "../primitives/PiLogo.js";
 import { Toast, useToast } from "../primitives/Toast.js";
 import { QuestionStack } from "../questions/QuestionStack.js";
 import { ThemePicker } from "../settings/ThemePicker.js";
+import { useOptionalThemeContext } from "../settings/ThemeProvider.js";
 import { ThemeToggle } from "../settings/ThemeToggle.js";
 import { allTagsInUse } from "../tags/all-tags.js";
 import { TagDeleteConfirmDialog } from "../tags/TagDeleteConfirmDialog.js";
@@ -402,6 +403,7 @@ export function folderIsGitRepo(
 
 export function SessionList({ sessions, selectedId, onSelect: onSelectProp, revealRequest, onSeekToCard, contextUsageMap, openspecMap, previewInitStatus, openspecOfferInitialization, openspecEnabled, folderGitMap, openspecGroupsMap, sessionOrderMap, onReorderSessions, onSendPrompt, onOpenSpecRefresh, onAttachProposal, onDetachProposal, onReplaceProposal, onBulkArchive, onReadArtifact, onOpenDirectorySettings, onRename, onShutdown, onStopSession, onStopSessionAfterTurn, onForceKillSession, onSetSessionTags, onResume, onResumeKeepPosition, onArchiveSession, onUnarchiveSession, archivedCountMap, archiveKeyPlatform, onSpawnSession, onRequestNewSession, connectionGeneration = 0, spawningCwds, addSpawningCwd, clearSpawningCwd, spawnResult, onSpawnResultSeen, pinnedDirectories, onPinDirectory, onOpenPinDialog, onUnpinDirectory, onReorderPinnedDirs, onReorderWorkspaces, onReorderWorkspaceFolders, onMoveFolderToWorkspace, workspaces, collapsedGroups, onSetFolderCollapsed, expandedGroups, onSetFolderExpanded, folderListMode: configuredFolderListMode, folderAttentionPeek = true, groupByPrefs, onSetFolderGroupBy, onSetLaneCollapsed, onCreateWorkspace, onRenameWorkspace, onDeleteWorkspace, onSetWorkspaceCollapsed, onAddFolderToWorkspace, onRemoveFolderFromWorkspace, onKillTerminal, onRenameTerminal, onCollapseSidebar, commandsMap, onKillProcess, onSetProcessDrawer, onRemoveTagGlobally, inflightBashMap, historyPhaseMap, onAbortTool, onOpenSpecs, onOpenArchive, onOpenBoard, onOpenResearch, headerExtra, errorSessionIds, retrySessionIds, retryAttemptMap, noticeSessionIds, spawnErrors, onDismissSpawnError, resumeErrors, onDismissResumeError, gitWorktreeEnabled: gitWorktreeEnabledProp, endedTotalsMap, pagedCount, lookupOnlyIds, pageReplyGen, pageExhausted, connected, onSessionsPage }: Props) {
   const { t } = useI18n();
+  const theme = useOptionalThemeContext();
   // UI preference flag, default-on. Gates folder `+Worktree` and per-change
   // `⥂2+` buttons. See change: openspec-worktree-spawn-button.
   const gitWorktreeEnabled = gitWorktreeEnabledProp ?? true;
@@ -2687,7 +2689,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
 
   return (
     <SessionMenuScopeContext.Provider value={menuScopeValue}>
-    <div className="session-nav-shell w-full border-r border-[var(--border-primary)] flex flex-col min-h-0 h-full" data-density={navigationPrefs.density}>
+    <div className="session-nav-shell w-full border-r border-[var(--border-primary)] flex flex-col min-h-0 h-full" data-density={navigationPrefs.density} data-workspace-palette={theme?.themeName}>
       <div className="border-b border-[var(--border-primary)]">
         <div
           {...yoloAppBar}
@@ -2727,7 +2729,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             value={workspaceFilter}
             onChange={(e) => setWorkspaceFilter(e.target.value)}
             placeholder={t("sessionList.folderPlaceholder", undefined, "Folder...")}
-            className="session-nav-folder-search focus-ring min-w-0 px-2 py-0.5 text-[11px] rounded-md bg-[var(--bg-primary)] border border-[var(--border-subtle)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            className="session-nav-folder-search focus-ring min-w-0 border text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             data-testid="workspace-filter-input"
             aria-label={t("sessionList.filterFolders", undefined, "Filter folders by path")}
           />
@@ -2736,13 +2738,13 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             value={sessionSearch}
             onChange={(e) => setSessionSearch(e.target.value)}
             placeholder={t("sessionList.sessionPlaceholder", undefined, "Session...")}
-            className="session-nav-session-search focus-ring min-w-0 px-2 py-0.5 text-[11px] rounded-md bg-[var(--bg-primary)] border border-[var(--border-subtle)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            className="session-nav-session-search focus-ring min-w-0 border text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             data-testid="session-search-input"
             aria-label={t("sessionList.searchSessions", undefined, "Search sessions across folders")}
           />
         </div>
         {onOpenPinDialog && (
-          <div className="px-3 pb-1.5">
+          <div className="session-nav-actions px-3 pb-1.5">
             <DashboardSpawnButtons
               onAddFolder={onOpenPinDialog}
               onNewWorkspace={onCreateWorkspace ? () => setNewWsOpen({ pendingFolder: null }) : undefined}

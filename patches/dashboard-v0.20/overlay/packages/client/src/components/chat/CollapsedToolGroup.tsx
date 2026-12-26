@@ -5,7 +5,7 @@
 
 import { useSlotClaimsVersion, useSlotRegistryOrNull } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { toolCallPrefKey } from "@blackbelt-technology/pi-dashboard-shared/display-prefs.js";
-import { mdiChevronDown, mdiChevronRight, mdiRepeat } from "@mdi/js";
+import { mdiChevronDown, mdiChevronUp, mdiRepeat } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import React, { useState } from "react";
 import { useDisplayPrefs } from "../../hooks/useDisplayPrefs.js";
@@ -58,13 +58,13 @@ export function CollapsedToolGroup({ group, toolContext, attentionOnly = false }
   const showAll = expanded && !attentionOnly;
 
   return (
-    <div className={`${isMobile ? "mx-2" : "mx-4"} border-l-2 border-[var(--border-secondary)] pl-3`}>
+    <div className="min-w-0">
       {!attentionOnly && <button
         type="button"
         onClick={() => setExpanded(!expanded)}
         aria-expanded={expanded}
         title={getSummary(group.toolName, firstArgs, registry)}
-        className={`flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] w-full text-left ${isMobile ? "min-h-[44px] py-2" : ""}`}
+        className={`chat-editorial-pill rounded-full ${isMobile ? "min-h-[44px]" : ""}`}
         data-testid="collapsed-group"
       >
         <span className="inline-flex text-[var(--text-muted)]">
@@ -75,11 +75,11 @@ export function CollapsedToolGroup({ group, toolContext, attentionOnly = false }
           ×{visibleMessages.length}
         </span>
         <span className="ml-auto text-[var(--text-muted)] inline-flex">
-          <Icon path={expanded ? mdiChevronDown : mdiChevronRight} size={0.6} />
+          <Icon path={expanded ? mdiChevronUp : mdiChevronDown} size={0.6} />
         </span>
       </button>}
       {(showAll || hasAttention) && (
-        <div key="records" className="mt-1 space-y-0.5">
+        <div key="records" className={attentionOnly ? "space-y-1.5" : "mt-2 pl-3 border-l border-[var(--border-primary)] space-y-1.5"}>
           {group.rendered.map((row) => {
             if (!showAll && !isAttentionTool(row)) return null;
             // Absorbed narration renders interleaved with its tool calls.

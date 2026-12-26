@@ -17,7 +17,10 @@ import type {
   SpeedStatsResponse,
   TurnCostBreakdown,
 } from "../types.js";
-import { deepseekMultiplier } from "./deepseek-pricing.js";
+import {
+  chongcheDeepseekFactors,
+  deepseekMultiplier,
+} from "./deepseek-pricing.js";
 
 const activeGenerations = new Map<
   string,
@@ -85,6 +88,26 @@ const HISTORICAL_ALIASES: Record<string, [string, string]> = {
     "deepseek-v4-flash-vision-exp",
   ],
   [rateKey("deepseek", "deepseek-v4-pro")]: ["cliproxy", "deepseek-v4-pro"],
+};
+// Retired models kept out of models.json so they do not clutter the picker.
+// Values match ChongChe 1x base pricing (verified 2026-12-26).
+const HISTORICAL_RATES: Record<string, ModelRateInfo> = {
+  [rateKey("cliproxy", "cc-glm-5.3-flash")]: {
+    input: 0.8,
+    output: 2.8,
+    cacheRead: 0.23,
+    cacheWrite: 0,
+    currency: "CNY",
+    unit: "tokens",
+  },
+  [rateKey("cliproxy", "oc-qwen3.8-flash")]: {
+    input: 0.8,
+    output: 2.7,
+    cacheRead: 0.1,
+    cacheWrite: 1.25,
+    currency: "CNY",
+    unit: "tokens",
+  },
 };
 
 let modelCache:
@@ -173,10 +196,11 @@ function getRate(
   provider: string,
   model: string,
 ) {
-  const exact = rates.get(rateKey(provider, model));
+  const key = rateKey(provider, model);
+  const exact = rates.get(key);
   if (exact) return exact;
-  const alias = HISTORICAL_ALIASES[rateKey(provider, model)];
-  return alias ? rates.get(rateKey(...alias)) : undefined;
+  const alias = HISTORICAL_ALIASES[key];
+  return alias ? rates.get(rateKey(...alias)) : HISTORICAL_RATES[key];
 }
 
 interface RawRecord extends Omit<SpeedRecord, "cost" | "costSource" | "rates"> {
@@ -683,9 +707,10 @@ async function sessionFiles(main: string) {
 
 function price(raw: RawRecord, rates: Map<string, ModelRateInfo>): SpeedRecord {
   const { recordedCost, pricingPeriod, failed, ...record } = raw;
+  const normalizedModel = cleanModel(raw.model);
   const multiplier = deepseekMultiplier(
     raw.provider,
-    cleanModel(raw.model),
+    normalizedModel,
     raw.timestamp,
     pricingPeriod,
   );
@@ -693,16 +718,34 @@ function price(raw: RawRecord, rates: Map<string, ModelRateInfo>): SpeedRecord {
     multiplier === undefined
       ? undefined
       : getRate(rates, raw.provider, raw.model);
-  const rate =
-    baseRate && multiplier !== undefined && multiplier !== 1
+  const periodFactors =
+    multiplier === undefined
+      ? undefined
+      : chongcheDeepseekFactors(
+          raw.provider,
+          normalizedModel,
+          raw.timestamp,
+          pricingPeriod,
+        );
+  const rate = !baseRate
+    ? undefined
+    : periodFactors
       ? {
           ...baseRate,
-          input: baseRate.input * multiplier,
-          output: baseRate.output * multiplier,
-          cacheRead: baseRate.cacheRead * multiplier,
-          cacheWrite: baseRate.cacheWrite * multiplier,
+          input: baseRate.input * periodFactors.input,
+          output: baseRate.output * periodFactors.output,
+          cacheRead: baseRate.cacheRead * periodFactors.cacheRead,
+          cacheWrite: baseRate.cacheWrite * periodFactors.cacheWrite,
         }
-      : baseRate;
+      : multiplier !== undefined && multiplier !== 1
+        ? {
+            ...baseRate,
+            input: baseRate.input * multiplier,
+            output: baseRate.output * multiplier,
+            cacheRead: baseRate.cacheRead * multiplier,
+            cacheWrite: baseRate.cacheWrite * multiplier,
+          }
+        : baseRate;
   let cost: TurnCostBreakdown | undefined;
   if (rate) {
     const input = (raw.inputTokens * rate.input) / 1e6;

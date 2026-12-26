@@ -6,10 +6,10 @@ import { useId, useRef } from "react";
 import { ResearchRouterDecisions, shortResearchModel, type DisplayCommItem } from "./ResearchCommunicationFeed.js";
 import { FlowEvidence, FlowTime } from "./ResearchFlowPanels.js";
 import { researchStatusLabel } from "./ResearchAgentDetail.js";
-import { isResearchEvidencePath, modelTierLabel, readableLabel } from "./research-agent-labels.js";
+import { isResearchEvidencePath, isSupervisionExternalWait, modelTierLabel, readableLabel } from "./research-agent-labels.js";
 import { blackboardForNode, type FlowNode } from "./research-flow-data.js";
 import { flowAgentLabel, type FlowAgent } from "./research-flow-graph.js";
-import type { Point } from "./research-flow-layout.js";
+import { CARD_HEIGHT, CARD_WIDTH, type Point } from "./research-flow-layout.js";
 import type { SupervisionDiagnosisCategory, SupervisionSnapshot } from "./use-research-collaboration.js";
 
 const typeLabels: Record<FlowNode["kind"], string> = {
@@ -40,60 +40,116 @@ type OpenFile = (path: string) => void;
 type OpenSession = (id: string) => void;
 export type FlowHighlight = "lit" | "dim" | undefined;
 
-function costLabel(cost?: number) {
+export function costLabel(cost?: number) {
   return cost != null && Number.isFinite(cost) ? `¥${cost.toFixed(2)}` : "—";
 }
 
 function StatusBadge({ agent, language }: { agent: FlowNode; language: StatusLanguage }) {
   const status = agent.statusKey ?? flowStatusKey[agent.tone];
   const label = agent.statusLabel ?? (language === "en" ? status : flowStatusText[flowStatusKey[agent.tone]][0]);
-  return <span className="flow-status" data-status={status} title={agent.status}>{label}</span>;
+  return <span className="flow-status" data-status={status} title={agent.status}><span className="flow-dot" aria-hidden="true" />{label}</span>;
 }
 
 function TypeTag({ kind }: { kind: FlowNode["kind"] }) {
   return <span className="flow-type" data-kind={kind}>{typeLabels[kind]}</span>;
 }
 
-export function FlowAgentCard({ agent, point, cost, billing, language, highlight, selected, childCount, childrenOpen,
-  subagentCount, subagentsOpen, peerCount, inspect, onOpenSession, onToggleChildren, onToggleSubagents, onOpenComms, onHover }: {
+export function FlowTaskTarget({ agent }: { agent: FlowNode }) {
+  return agent.target && !agent.title.includes(agent.target)
+    ? <code className="flow-model flow-ellipsis" style={{ maxWidth: "45%", fontSize: 11 }} title={agent.target}>{agent.target}</code>
+    : null;
+}
+
+export const subagentGroups = { failed: "失败", running: "运行中", pending: "等待", done: "已完成", cancelled: "已取消" } as const;
+export function subagentGroup(agent: FlowAgent): keyof typeof subagentGroups {
+  if (agent.tone === "failed") return "failed";
+  if (agent.tone === "in_progress") return "running";
+  if (agent.tone === "completed") return "done";
+  if (agent.tone === "cancelled") return "cancelled";
+  return "pending";
+}
+
+function SubagentCapsule({ runs, expanded, toggle }: { runs: FlowAgent[]; expanded: boolean; toggle: () => void }) {
+  const counts = { failed: 0, running: 0, pending: 0, done: 0, cancelled: 0 };
+  for (const run of runs) counts[subagentGroup(run)]++;
+  const activity = [counts.running && `${counts.running}跑`, counts.failed && `${counts.failed}错`].filter(Boolean).join(" ");
+  const label = `${runs.length} · ${activity || (counts.pending ? `${counts.pending}等` : counts.cancelled ? `${counts.cancelled}取消` : "完成")}`;
+  return <button type="button" className="flow-attached flow-capsule" aria-expanded={expanded}
+    aria-label={`子任务 ${label}`} title={`子任务 ${runs.length} · ${counts.running} 运行中 · ${counts.failed} 失败 · ${counts.pending} 等待`} onClick={toggle}>
+    <span className="flow-segments" aria-hidden="true">
+      {(["done", "pending", "running", "failed"] as const).map(key =>
+        <i key={key} data-status={key} style={{ flexGrow: counts[key], opacity: counts[key] ? 1 : 0.18 }} />)}
+    </span>
+    <span className="flow-ellipsis">{label}</span>
+  </button>;
+}
+
+export function FlowSummary({ agent, cost, billing, language, inspect, onOpenSession, onOpenSubs, onOpenComms }: {
+  agent: FlowAgent; cost?: number; billing?: BillingSummary; language: StatusLanguage;
+  inspect: (id: string) => void; onOpenSession: OpenSession; onOpenSubs?: () => void; onOpenComms?: () => void;
+}) {
+  const model = agent.model || agent.requestedModel;
+  const session = agent.sessionId || agent.childSessionId;
+  return <div className="flow-summary" role="group" aria-label="选中节点详情条">
+    <strong className="flow-ellipsis" title={agent.detail || flowAgentLabel(agent)}>{flowAgentLabel(agent)}</strong>
+    <span className="flow-model flow-ellipsis" title={model ?? undefined}>{model ? shortResearchModel(model) : "—"}</span>
+    <FlowTaskTarget agent={agent} />
+    <span className="flow-cost">{billing ? <SessionCost billing={billing} /> : costLabel(cost)}</span>
+    <StatusBadge agent={agent} language={language} />
+    <button type="button" className="flow-button" aria-haspopup="dialog" onClick={() => inspect(agent.id)}>详情</button>
+    {session && <button type="button" className="flow-button" onClick={() => onOpenSession(session)}>打开对话</button>}
+    {onOpenSubs && <button type="button" className="flow-button" onClick={onOpenSubs}>查看子任务</button>}
+    {onOpenComms && <button type="button" className="flow-button" onClick={onOpenComms}>查看通信</button>}
+  </div>;
+}
+
+export function FlowAgentCard({ agent, point, cost, billing, language, highlight, selected, onSelect, childCount, childrenOpen,
+  runs, subagentsOpen, railOpen, commsOpen, peerCount, inspect, onOpenSession, onToggleChildren, onToggleSubagents, onToggleRail, onOpenComms, onHover }: {
   agent: FlowAgent; point: Point; cost?: number; billing?: BillingSummary; language: StatusLanguage; highlight: FlowHighlight; selected: boolean;
-  childCount: number; childrenOpen: boolean; subagentCount: number; subagentsOpen: boolean; peerCount: number;
-  inspect: (id: string) => void; onOpenSession: OpenSession; onToggleChildren: (id: string) => void;
-  onToggleSubagents: (id: string) => void; onOpenComms: (id: string) => void; onHover: (id: string | undefined) => void;
+  childCount: number; childrenOpen: boolean; runs: FlowAgent[]; subagentsOpen: boolean; railOpen: boolean; commsOpen: boolean; peerCount: number;
+  inspect: (id: string) => void; onSelect: (id: string) => void; onOpenSession: OpenSession; onToggleChildren: (id: string) => void;
+  onToggleSubagents: (id: string) => void; onToggleRail: () => void; onOpenComms: (target: HTMLButtonElement) => void; onHover: (id: string | undefined) => void;
 }) {
   const { id, kind, code, title, sessionId } = agent;
   const model = agent.model || agent.requestedModel;
-  const fullTitle = flowAgentLabel(agent);
+  const separateCode = kind === "multi" || kind === "sub";
+  const calls = billing?.modelBreakdown?.reduce((sum, row) => sum + row.callCount, 0);
   const cardStatus = agent.statusKey ?? flowStatusKey[agent.tone];
   return <article className="flow-card" data-kind={kind} data-status={cardStatus} data-flow-node={id}
     data-flow-main={kind === "main" || undefined} data-flow-router={kind === "router" || undefined}
-    data-highlight={highlight} data-selected={selected || undefined} style={{ left: point.x, top: point.y }}
+    data-highlight={highlight} data-selected={selected || undefined} style={{ left: point.x, top: point.y, width: CARD_WIDTH, height: CARD_HEIGHT }}
     onMouseEnter={() => onHover(id)} onMouseLeave={() => onHover(undefined)}
-    onFocus={() => onHover(id)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) onHover(undefined); }}>
+    onClick={event => { if (!(event.target as Element).closest("button")) onSelect(id); }}>
     <div className="flow-card-line">
-      <span className="flow-dot" aria-hidden="true" />
-      <button type="button" className="flow-card-title flow-ellipsis" aria-haspopup="dialog" title={fullTitle} onClick={() => inspect(id)}>
-        {code && <><b>{code}</b> · </>}{title}
+      <button type="button" className="flow-card-title flow-ellipsis" aria-haspopup="dialog" title={agent.detail || flowAgentLabel(agent)}
+        aria-label={flowAgentLabel(agent)} onFocus={() => onSelect(id)} onClick={() => inspect(id)}>
+        {code && !separateCode && <><b>{code}</b> · </>}{title}
       </button>
-      {sessionId && <button type="button" className="flow-quick" title="进入会话 ↗" aria-label="进入会话 ↗" onClick={() => onOpenSession(sessionId)}>↗</button>}
-    </div>
-    <div className="flow-card-line">
-      <span className="flow-role flow-ellipsis" title={agent.role}>{agent.role}</span>
       <StatusBadge agent={agent} language={language} />
     </div>
     <div className="flow-card-line">
-      <span className="flow-model flow-ellipsis" title={model ?? undefined}>{model ? shortResearchModel(model) : "—"}</span>
-      <span className="flow-cost">{billing ? <SessionCost billing={billing} /> : costLabel(cost)}</span>
+      <span className="flow-role flow-ellipsis" title={agent.role}>{separateCode && code && <>{code} · </>}{agent.role}</span>
+      <FlowTaskTarget agent={agent} />
+      {sessionId && <button type="button" className="flow-quick" title="进入会话 ↗" aria-label="进入会话 ↗" onClick={() => onOpenSession(sessionId)}>↗</button>}
     </div>
     <div className="flow-card-line">
-      <TypeTag kind={kind} />
+      <span className="flow-model flow-ellipsis" title={model ?? undefined}>{model ? shortResearchModel(model) : "—"}</span>
+      <span className="flow-cost flow-ellipsis">{billing ? <SessionCost billing={billing} /> : costLabel(cost)}</span>
+    </div>
+    <div className="flow-card-line">
+      {runs.length ? <button type="button" className="flow-attached flow-inline-toggle" aria-expanded={subagentsOpen}
+        aria-label={`subagent ×${runs.length}`} title={`${subagentsOpen ? "收起" : "展开"}画布子任务`} onClick={() => onToggleSubagents(id)}>
+        <span className="flow-ellipsis">{kind === "multi" && childCount > 0 ? "子卡" : typeLabels[kind]}</span>{subagentsOpen ? "▾" : "▸"}
+      </button> : <TypeTag kind={kind} />}
+      {Boolean(calls) && !(runs.length && peerCount && childCount) && <span className="flow-ellipsis" title={`${calls} 次调用`}>{calls} 次</span>}
       <div className="flow-attached-controls">
         {kind === "sub" && agent.runCount && agent.runCount > 1 && (
           <span className="flow-type" title={`该子代理共复用运行 ${agent.runCount} 次`}>运行 {agent.runCount} 次</span>
         )}
         {childCount > 0 && <button type="button" className="flow-attached" aria-expanded={childrenOpen} onClick={() => onToggleChildren(id)}>+{childCount} 下级</button>}
-        {subagentCount > 0 && <button type="button" className="flow-attached" aria-expanded={subagentsOpen} onClick={() => onToggleSubagents(id)}>subagent ×{subagentCount}</button>}
-        {peerCount > 0 && <button type="button" className="flow-attached flow-peer-label" title="查看同级通信" onClick={() => onOpenComms(id)}>⇄{peerCount}</button>}
+        {peerCount > 0 && <button type="button" className="flow-attached flow-peer-label" aria-expanded={commsOpen}
+          title="查看通信" onClick={event => onOpenComms(event.currentTarget)}>⇄ {peerCount}</button>}
+        {runs.length > 0 && <SubagentCapsule runs={runs} expanded={railOpen} toggle={onToggleRail} />}
       </div>
     </div>
   </article>;
@@ -101,7 +157,7 @@ export function FlowAgentCard({ agent, point, cost, billing, language, highlight
 
 function DetailChildren({ agents, inspect }: { agents: FlowAgent[]; inspect: (id: string) => void }) {
   return <ul className="flow-detail-children">{agents.map(agent => <li key={agent.id}>
-    <button type="button" className="flow-detail-link" data-status={agent.statusKey ?? flowStatusKey[agent.tone]} onClick={() => inspect(agent.id)}>
+    <button type="button" className="flow-detail-link" title={agent.detail || flowAgentLabel(agent)} data-status={agent.statusKey ?? flowStatusKey[agent.tone]} onClick={() => inspect(agent.id)}>
       <span className="flow-dot" aria-hidden="true" />{flowAgentLabel(agent)}
     </button>
   </li>)}</ul>;
@@ -109,16 +165,17 @@ function DetailChildren({ agents, inspect }: { agents: FlowAgent[]; inspect: (id
 
 function SupervisionDetailSection({ supervision, summary }: { supervision: SupervisionSnapshot; summary: string }) {
   const { diagnosis } = supervision;
+  const externalWait = isSupervisionExternalWait(supervision);
   const categoryLabel = diagnosis?.category ? (supervisionDiagnosisLabels[diagnosis.category] ?? diagnosis.category) : null;
   const showDiagnosisSummary = Boolean(diagnosis?.summary?.trim() && diagnosis.summary.trim() !== summary.trim());
   return <section className="flow-detail-supervision">
     <h3>主线监督诊断</h3>
     <dl className="flow-metadata">
-      <dt>监督状态</dt><dd className="flow-metadata-prose">{researchStatusLabel(supervision.status)}</dd>
+      <dt>监督状态</dt><dd className="flow-metadata-prose">{researchStatusLabel(externalWait ? "waiting_external" : supervision.status)}</dd>
       {categoryLabel && <><dt>诊断分类</dt><dd className="flow-metadata-prose">{categoryLabel}</dd></>}
       {showDiagnosisSummary && <><dt>诊断摘要</dt><dd className="flow-metadata-prose">{diagnosis!.summary}</dd></>}
       {diagnosis?.nextAction && <><dt>建议动作</dt><dd className="flow-metadata-prose">{diagnosis.nextAction}</dd></>}
-      <dt>连续停滞</dt><dd>{supervision.stallRounds} 轮</dd>
+      <dt>连续停滞</dt><dd>{externalWait ? "不计（外部等待中）" : `${supervision.stallRounds} 轮`}</dd>
       {(supervision.fused || supervision.fusedReason) && <>
         <dt>熔断状态</dt>
         <dd className="flow-metadata-prose">{supervision.fusedReason ? `已熔断 · ${supervision.fusedReason}` : "已熔断"}</dd>
@@ -160,14 +217,17 @@ export function FlowDetail({ agent, cost, billing, language, close, children, su
           <StatusBadge agent={agent} language={language} />
           <TypeTag kind={agent.kind} />
         </div>
-        <h2 id={titleId}>{agent.title}</h2>
-        <p>{agent.role}{agent.sessionName && agent.sessionName !== agent.title && agent.kind !== "main" ? ` · ${agent.sessionName}` : ""}</p>
+        <h2 id={titleId} title={agent.detail || agent.title}>{agent.title}</h2>
+        <p>{agent.role} <FlowTaskTarget agent={agent} />
+          {agent.sessionName && agent.sessionName !== agent.title && agent.sessionName !== agent.detail && agent.kind !== "main" &&
+            <span className="flow-ellipsis" style={{ display: "block" }} title={agent.sessionName}>{agent.sessionName}</span>}
+        </p>
         <section><h3>核心产出与结论</h3><p>{agent.summary}</p>
           {conclusion && conclusion !== agent.summary && <p>{conclusion}</p>}
         </section>
         {files.length > 0 && <section><h3>证据文件</h3><FlowEvidence paths={files} onOpen={onOpenFile} /></section>}
         {agent.supervision && <SupervisionDetailSection supervision={agent.supervision} summary={agent.summary} />}
-        {agent.detail?.trim() && <section><h3>任务范围说明</h3><p>{agent.detail}</p></section>}
+        {agent.detail?.trim() && <section><details><summary>{agent.kind === "sub" ? "原始任务范围" : "任务范围说明"}</summary><p>{agent.detail}</p></details></section>}
         {agent.routerDecision && <ResearchRouterDecisions decisions={[agent.routerDecision]} />}
         {children.length > 0 && <section><h3>下级协作者 · {children.length}</h3><DetailChildren agents={children} inspect={inspect} /></section>}
         {subagents.length > 0 && <section>
@@ -175,11 +235,11 @@ export function FlowDetail({ agent, cost, billing, language, close, children, su
           {moreHistory > 0 && <p>+{moreHistory} 更多历史</p>}
         </section>}
         {related.length > 0 && <section>
-          <h3>同级通信 · {related.length}</h3>
+          <h3>通信 · {related.length}</h3>
           {related.slice(0, 3).map(row => <button type="button" className="flow-detail-link" onClick={() => onOpenComms(id)} key={row.id}>
             <span className="flow-peer-label" aria-hidden="true">⇄</span><span><strong>{row.fromLabel} ⇄ {row.toLabel}</strong><br />{row.brief}</span>
           </button>)}
-          {related.length > 3 && <button type="button" className="flow-detail-link" onClick={() => onOpenComms(id)}>查看全部同级通信</button>}
+          {related.length > 3 && <button type="button" className="flow-detail-link" onClick={() => onOpenComms(id)}>查看全部通信</button>}
         </section>}
         <section><h3>模型与会话</h3><dl className="flow-metadata">
           <dt>运行模型</dt><dd>{model || "—"}</dd>

@@ -1,8 +1,10 @@
 .claude-plan-strip {
   flex-shrink: 0;
   min-width: 0;
-  border-top: 1px solid var(--border-primary);
-  background: var(--bg-secondary);
+  width: 100%;
+  max-width: 760px;
+  margin-inline: auto;
+  background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.35;
@@ -18,9 +20,9 @@
   min-width: 0;
 }
 
-.claude-plan-strip__header { min-height: 31px; padding-inline: 8px; }
+.claude-plan-strip__header { padding: 3px 5px; }
 .claude-plan-strip__toggle { flex: 1; min-height: 30px; padding-inline: 4px; text-align: left; }
-.claude-plan-strip__toggle > svg { flex-shrink: 0; }
+.claude-plan-strip__toggle > svg { flex-shrink: 0; color: var(--accent-primary); }
 .claude-plan-strip__title,
 .claude-plan-strip__headline,
 .claude-plan-strip__text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -31,13 +33,14 @@
 
 .claude-plan-strip__meter {
   display: inline-flex;
-  flex: 0 0 clamp(18px, 6vw, 42px);
-  height: 3px;
+  flex: 0 1 clamp(24px, 20%, 140px);
+  min-width: 12px;
+  height: 4px;
   overflow: hidden;
   border-radius: 99px;
   background: var(--border-primary);
 }
-.claude-plan-strip__meter > span { background: var(--accent-green-text); transition: width 150ms ease-out; }
+.claude-plan-strip__meter > span { background: var(--accent-primary); transition: width 150ms ease-out; }
 
 .claude-plan-strip__controls { flex: 0 1 auto; max-width: 52%; }
 .claude-plan-strip__waves { display: flex; align-items: center; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
@@ -58,8 +61,11 @@
 .claude-plan-strip__list {
   max-height: min(12rem, 32dvh);
   overflow-y: auto;
-  margin: 0;
-  padding: 0 12px 6px 24px;
+  margin: 0 0 6px;
+  padding: 0 10px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 10px;
   list-style: none;
 }
 .claude-plan-strip__item { width: 100%; min-height: 24px; padding-inline: 4px; text-align: left; }

@@ -1,10 +1,11 @@
-import { mdiChevronDown, mdiChevronRight, mdiHeadLightbulb } from "@mdi/js";
+import { mdiChevronDown, mdiChevronUp } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import { useEffect, useRef, useState } from "react";
 import { useThinkingBlockTranslation } from "../../hooks/useThinkingTranslation.js";
 import { t as i18nT } from "../../lib/i18n/i18n.js";
 import { ElapsedBadge } from "../session/ElapsedBadge.js";
 import { MarkdownContent } from "../preview/MarkdownContent.js";
+import "./execution-records.css";
 
 interface Props {
   content: string;
@@ -59,6 +60,12 @@ interface Props {
   onExpandedChange?: (expanded: boolean) => void;
 }
 
+function reasoningPreview(content: string): string {
+  const line = content.match(/[^\s#*`].*/u)?.[0].replace(/[#*`]/g, "").trim() ?? "";
+  const chars = Array.from(line);
+  return chars.length > 42 ? chars.slice(0, 42).join("").trimEnd() + "…" : line;
+}
+
 export function ThinkingBlock({
   content,
   isStreaming,
@@ -78,6 +85,7 @@ export function ThinkingBlock({
   // Live blocks mount expanded (0 disables the TIMER, not the open state);
   // replayed blocks mount collapsed. The streaming block uses defaultExpanded.
   const [expanded, setExpanded] = useState(streamedLive ?? defaultExpanded);
+  const preview = expanded ? "" : reasoningPreview(displayedContent);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const touchedRef = useRef(false);
   // Per-block latch for the turn-scoped hold: set once this block collapses on
@@ -165,39 +173,33 @@ export function ThinkingBlock({
   };
 
   return (
-    <div className="mx-4 border-l-2 border-purple-500/30 pl-3" data-testid="reasoning-block">
+    <div className="min-w-0 py-1" data-testid="reasoning-block">
       <button
         type="button"
         onClick={onToggle}
-        className="flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] w-full text-left"
+        aria-expanded={expanded}
+        className="chat-editorial-pill rounded-full"
       >
-        <span className="inline-flex text-purple-400">
-          <Icon path={mdiHeadLightbulb} size={0.55} />
-        </span>
+        <span aria-hidden="true" className="text-[var(--accent-primary)]">✦</span>
         <span className="truncate">
           {i18nT("session.reasoning", undefined, "Reasoning")}
-          {isStreaming && <span className="ml-1 animate-pulse">…</span>}
+          {isStreaming && <span className="ml-1 motion-safe:animate-pulse">…</span>}
         </span>
+        {preview && <span className="truncate text-[var(--text-tertiary)]">{preview}</span>}
+        {(startedAt != null || duration != null) && <span aria-hidden="true">·</span>}
         <ElapsedBadge startedAt={startedAt} duration={duration} />
-        <span className="ml-auto text-[var(--text-muted)] inline-flex">
-          <Icon path={expanded ? mdiChevronDown : mdiChevronRight} size={0.6} />
+        <span className="shrink-0 text-[var(--text-muted)] inline-flex">
+          <Icon path={expanded ? mdiChevronUp : mdiChevronDown} size={0.6} />
         </span>
       </button>
       {expanded && (
         <div
           data-testid="reasoning-body"
-          className={
-            // inlineFlow swaps the HEIGHT cap for an uncapped block; every
-            // other class is shared so the two modes differ by height only
-            // (D6). overflow-x-auto is kept in BOTH modes for long lines.
-            inlineFlow
-              ? "mt-1 ml-4 p-2 bg-purple-500/5 rounded-xl shadow-md border border-purple-500/10 text-xs text-[var(--text-secondary)] overflow-x-auto"
-              : "mt-1 ml-4 p-2 bg-purple-500/5 rounded-xl shadow-md border border-purple-500/10 text-xs text-[var(--text-secondary)] overflow-x-auto max-h-[400px] overflow-y-auto"
-          }
+          className={`chat-editorial-reasoning mt-2 p-3 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-primary)] text-[12.5px] leading-[1.7] text-[var(--text-secondary)] overflow-x-auto ${inlineFlow ? "" : "max-h-[400px] overflow-y-auto"}`}
         >
           <MarkdownContent content={displayedContent} />
           {isStreaming && (
-            <span className="inline-block w-1.5 h-3 bg-purple-400/50 animate-pulse ml-0.5" />
+            <span aria-hidden="true" className="inline-block w-0.5 h-3 bg-[var(--accent-primary)] motion-safe:animate-pulse ml-0.5" />
           )}
         </div>
       )}

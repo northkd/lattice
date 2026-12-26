@@ -10,8 +10,18 @@ const css = readFileSync(join(import.meta.dirname, "..", "..", "index.css"), "ut
  * @structural-pin scans every client .tsx for token usage against the declared theme tables and index.css; usage in source text is the subject
  */
 describe("themes", () => {
-  it("has 9 themes", () => {
-    expect(THEMES.length).toBe(9);
+  it("has 10 themes", () => {
+    expect(THEMES.length).toBe(10);
+  });
+
+  it("places Pure Black immediately after Base with OLED dark and paper light surfaces", () => {
+    expect(THEMES.slice(0, 2).map((theme) => theme.id)).toEqual(["base", "pure-black"]);
+    expect(getTheme("pure-black")).toMatchObject({
+      dark: { "--bg-primary": "#000000", "--bg-secondary": "#070707", "--bg-tertiary": "#111111", "--bg-surface": "#1a1a1a" },
+      light: { "--bg-primary": "#ffffff", "--bg-secondary": "#f6f6f6", "--bg-tertiary": "#eeeeee", "--bg-surface": "#e3e3e3" },
+      syntaxDark: "oneDark",
+      syntaxLight: "oneLight",
+    });
   });
 
   it("all themes define all CSS variable keys (dark)", () => {
@@ -32,29 +42,27 @@ describe("themes", () => {
 
   it("Base dark matches known CSS root values", () => {
     const base = getTheme("base")!;
-    expect(base.dark["--bg-primary"]).toBe("#0a0a0a");
-    expect(base.dark["--text-primary"]).toBe("#e5e5e5");
-    expect(base.dark["--accent-blue"]).toBe("#3b82f6");
+    expect(base.dark["--bg-primary"]).toBe("#141311");
+    expect(base.dark["--text-primary"]).toBe("#f1ede5");
+    expect(base.dark["--accent-blue"]).toBe("#638faf");
   });
 
   it("Base light matches known CSS light values", () => {
     const base = getTheme("base")!;
-    expect(base.light["--bg-primary"]).toBe("#ffffff");
-    expect(base.light["--text-primary"]).toBe("#202b3c");
+    expect(base.light["--bg-primary"]).toBe("#faf8f4");
+    expect(base.light["--text-primary"]).toBe("#1c1917");
   });
 
   it("research workspace light tokens match the effective CSS cascade", () => {
     const base = getTheme("base")!;
     const palette = {
-      "--bg-primary": "#ffffff",
-      "--bg-secondary": "#f6f8fb",
-      "--text-primary": "#202b3c",
-      "--text-secondary": "#4e5c70",
-      "--border-primary": "#e3e7ed",
+      "--bg-primary": "#faf8f4",
+      "--bg-secondary": "#f3efe8",
+      "--text-primary": "#1c1917",
+      "--text-secondary": "#504942",
+      "--border-primary": "#e3dcd1",
     };
-    // A later Fluent block overrides the original light block. Checking only
-    // the first declaration would miss a drift between the UI and Monaco's
-    // theme manifest, even while every original parity test stayed green.
+    // Compare the last declaration with Monaco's theme manifest.
     const lightBlocks = [...css.matchAll(/\[data-theme="light"\]\s*\{([^}]+)\}/g)].map(match => match[1]);
     for (const [token, expected] of Object.entries(palette)) {
       const declarations = lightBlocks.flatMap(block => {

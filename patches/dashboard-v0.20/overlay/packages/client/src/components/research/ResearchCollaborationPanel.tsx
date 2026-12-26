@@ -1,6 +1,6 @@
 import { Icon } from "@mdi/react";
 import { mdiClose } from "@mdi/js";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { DialogPortal } from "@blackbelt-technology/pi-dashboard-client-utils/DialogPortal";
 import { LayerHostProvider } from "@blackbelt-technology/pi-dashboard-client-utils/LayerPortal";
 import { useEscapeDismiss } from "@blackbelt-technology/pi-dashboard-client-utils/escape-stack";
@@ -825,6 +825,7 @@ export function ResearchCollaborationPanel({
   stale,
   visible,
   hideInlineToolbar = false,
+  scheduleControls,
   highlightedPlanId = null,
   onOpenQueue,
   onOpenTodo,
@@ -839,6 +840,7 @@ export function ResearchCollaborationPanel({
   stale: boolean;
   visible: boolean;
   hideInlineToolbar?: boolean;
+  scheduleControls?: ReactNode;
   highlightedPlanId?: string | null;
   onOpenQueue?: (planId?: string) => void;
   onOpenTodo?: (planId: string) => void;
@@ -863,33 +865,21 @@ export function ResearchCollaborationPanel({
 
   return <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-2.5" data-testid="research-agent-topology">
     {error && <p role="alert" className="research-warning shrink-0 text-xs">状态异常 · {error}</p>}
-    {!snapshot ? <p className="text-xs text-[var(--text-secondary)]">{error ? "等待同步协作状态。" : "加载协作状态…"}</p> : <>
+    {!snapshot ? <>
+      {scheduleControls}
+      <p className="text-xs text-[var(--text-secondary)]">{error ? "等待同步协作状态。" : "加载协作状态…"}</p>
+    </> : <>
       {!hideInlineToolbar && (
-        <>
-          <div className="research-collab-toolbar shrink-0">
-            <Limits key={controller.scope} controller={controller} snapshot={snapshot} />
-            <DispatchQueueSummary
-              multiCount={multiQueuedCount}
-              nativeCount={nativeQueued.length}
-              incompleteCount={incompleteCount}
-              open={localQueueOpen}
-              onToggle={() => {
-                setLocalFocusedPlanId(null);
-                setLocalQueueOpen(value => !value);
-              }}
-            />
-          </div>
-          <DispatchQueueModal
-            open={localQueueOpen}
-            onClose={() => setLocalQueueOpen(false)}
-            controller={controller}
-            snapshot={snapshot}
-            multiPlans={multiPlans}
-            nativeQueued={nativeQueued}
-            focusedPlanId={localFocusedPlanId}
-            onClearFocusPlan={() => setLocalFocusedPlanId(null)}
-          />
-        </>
+        <DispatchQueueModal
+          open={localQueueOpen}
+          onClose={() => setLocalQueueOpen(false)}
+          controller={controller}
+          snapshot={snapshot}
+          multiPlans={multiPlans}
+          nativeQueued={nativeQueued}
+          focusedPlanId={localFocusedPlanId}
+          onClearFocusPlan={() => setLocalFocusedPlanId(null)}
+        />
       )}
       {removing && <div role="group" aria-label="确认移除节点" className="win11-card-subtle flex shrink-0 flex-wrap items-center gap-2 p-2.5 text-xs">
         <span>从本批次移除「{removing.name}」及下级节点？（原会话与聊天记录会保留）</span>
@@ -907,6 +897,21 @@ export function ResearchCollaborationPanel({
         sessionCosts={sessionCosts}
         onOpenSession={onOpenSession}
         onOpenFile={onOpenEvidence}
+        scheduleControls={hideInlineToolbar ? scheduleControls : (
+          <div className="research-collab-toolbar shrink-0">
+            <Limits key={controller.scope} controller={controller} snapshot={snapshot} />
+            <DispatchQueueSummary
+              multiCount={multiQueuedCount}
+              nativeCount={nativeQueued.length}
+              incompleteCount={incompleteCount}
+              open={localQueueOpen}
+              onToggle={() => {
+                setLocalFocusedPlanId(null);
+                setLocalQueueOpen(value => !value);
+              }}
+            />
+          </div>
+        )}
         onOpenQueue={onOpenQueue || !hideInlineToolbar ? handleOpenQueue : undefined}
         onOpenTodo={onOpenTodo}
         onRemoveSession={(tenureId, sessionId, name) => setRemoving({ tenureId, sessionId, name })}

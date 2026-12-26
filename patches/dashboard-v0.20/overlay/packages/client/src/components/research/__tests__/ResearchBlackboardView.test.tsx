@@ -33,6 +33,57 @@ const taskCodes = new Map([[JSON.stringify([planId, taskId]), "Plan4.1"]]);
 afterEach(cleanup);
 
 describe("ResearchBlackboardView", () => {
+  it("compacts the inline author link and keeps the full session title on hover", () => {
+    const raw = "Plan1.1 · 只读复核 research/tasks/NASICON-Fig1-v13/build.py 的 PDF 裁剪与导出风险，不改不联网，简短建议";
+    render(<ResearchBlackboardView entries={entries} agentLabels={{ sessionTitles: { [authorSessionId]: raw } }} onOpenSession={vi.fn()} />);
+    const reader = within(screen.getByRole("region", { name: "黑板正文" }));
+    expect(reader.getByRole("button", { name: "Plan1.1 · PDF 裁剪与导出风险 ↗" }).title).toBe(raw);
+  });
+
+  it("reads the first visible row inline, switches entries and resets on filtering", () => {
+    const onOpenFile = vi.fn();
+    const onOpenSession = vi.fn();
+    const onLocateSession = vi.fn();
+    render(<ResearchBlackboardView {...{ entries, agentLabels, onOpenFile, onOpenSession, onLocateSession }} />);
+    const reader = () => within(screen.getByRole("region", { name: "黑板正文" }));
+    expect(reader().getByRole("heading", { name: "界面电阻已下降" })).toBeTruthy();
+    expect(reader().getByText("冻结")).toBeTruthy();
+    expect(reader().getByText(/两个温区/).textContent).toBe(summary);
+    fireEvent.click(reader().getByRole("button", { name: "interface.csv" }));
+    expect(onOpenFile).toHaveBeenCalledWith("results/interface.csv");
+    fireEvent.click(reader().getByRole("button", { name: /界面拟合专员/ }));
+    expect(onOpenSession).toHaveBeenCalledWith(authorSessionId);
+    fireEvent.click(reader().getByRole("button", { name: "在拓扑中定位节点" }));
+    expect(onLocateSession).toHaveBeenCalledWith(authorSessionId, planId, taskId);
+
+    const pick = screen.getByRole("button", { name: "阅读 绝对误差在阈值内" });
+    fireEvent.click(pick);
+    expect(pick.getAttribute("aria-current")).toBe("true");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(reader().getByText("两次标定一致。")).toBeTruthy();
+    expect(reader().queryByRole("button", { name: "在拓扑中定位节点" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "研究结论 (2)" }));
+    expect(reader().getByRole("heading", { name: "界面电阻已下降" })).toBeTruthy();
+    const search = screen.getByRole("searchbox", { name: "搜索黑板" });
+    fireEvent.change(search, { target: { value: "标定" } });
+    expect(reader().getByText("两次标定一致。")).toBeTruthy();
+    fireEvent.change(search, { target: { value: "无匹配" } });
+    expect(screen.queryByRole("region", { name: "黑板正文" })).toBeNull();
+  });
+
+  it("keeps code literal and opens filtered-out lifecycle references without losing the current row", () => {
+    const revision = { ...entries[1]!, supersedes: "finding", summary: "核对 `delta`。\n```python\nassert delta < 1\n```" };
+    render(<ResearchBlackboardView entries={[revision, entries[0]!]} />);
+    fireEvent.click(screen.getByRole("button", { name: "研究结论 (1)" }));
+    const reader = within(screen.getByRole("region", { name: "黑板正文" }));
+    expect(reader.getByText("delta").tagName).toBe("CODE");
+    expect(reader.getByText("assert delta < 1").closest("pre")).toBeTruthy();
+    fireEvent.click(reader.getByRole("button", { name: /查看原条目/ }));
+    expect(screen.getByRole("dialog", { name: "对照样品复现" })).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(reader.getByRole("heading", { name: revision.title })).toBeTruthy();
+  });
+
   it("shows live counts for all five categories and puts conclusions before other groups", () => {
     render(<ResearchBlackboardView entries={entries} />);
     const filters = within(screen.getByRole("group", { name: "黑板分类" }));

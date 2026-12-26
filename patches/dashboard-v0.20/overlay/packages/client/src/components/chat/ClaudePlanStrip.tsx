@@ -1,7 +1,7 @@
 import { mdiFormatListChecks } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import { useId, useState, type ReactNode } from "react";
-import type { PlanItem, PlanStatus } from "../../lib/chat/session-plan.js";
+import { type PlanItem, type PlanStatus, planCurrentItem, planHeadline, planItemHeadline } from "../../lib/chat/session-plan.js";
 import "./claude-plan-strip.css";
 
 const statusDisplay: Record<PlanStatus, { mark: string; label: string }> = {
@@ -14,9 +14,8 @@ const statusDisplay: Record<PlanStatus, { mark: string; label: string }> = {
   cancelled: { mark: "—", label: "已取消" },
 };
 
-function itemHeadline(item: PlanItem): string {
-  return item.status === "in_progress" ? item.activeForm || item.content : item.content;
-}
+/** One checklist row's height in px (`claude-plan-strip__item` min-height). */
+const PLAN_ROW_PX = 24;
 
 export function ClaudePlanStrip({
   title = "计划",
@@ -26,6 +25,7 @@ export function ClaudePlanStrip({
   defaultExpanded,
   expansionKey,
   onSelectItem,
+  maxVisibleRows,
   testId = "claude-plan-strip",
 }: {
   title?: string;
@@ -35,6 +35,8 @@ export function ClaudePlanStrip({
   defaultExpanded?: boolean;
   expansionKey?: string;
   onSelectItem?: (item: PlanItem) => void;
+  /** Cap the checklist to this many visible rows; the rest scrolls vertically. */
+  maxVisibleRows?: number;
   testId?: string;
 }) {
   const listId = useId();
@@ -43,11 +45,8 @@ export function ClaudePlanStrip({
   const cancelled = items.filter(item => item.status === "cancelled").length;
   const total = items.length - cancelled;
   const percent = total > 0 ? Math.round(completed / total * 100) : 0;
-  const current = items.find(item => item.status === "in_progress")
-    ?? items.find(item => item.status === "blocked" || item.status === "failed")
-    ?? items.find(item => item.status === "pending" || item.status === "queued");
-  const headline = current ? itemHeadline(current) : items.length === 0 ? emptyLabel
-    : total === 0 ? "已取消" : cancelled > 0 ? "计划已结束" : "全部步骤已完成";
+  const headline = planHeadline(items, emptyLabel);
+  const current = planCurrentItem(items);
   const manualExpanded = expandedChoice?.key === expansionKey ? expandedChoice?.expanded : undefined;
   const expanded = items.length > 0 && (manualExpanded ?? defaultExpanded ?? !!current);
 
@@ -72,11 +71,19 @@ export function ClaudePlanStrip({
         )}
         {controls && <div className="claude-plan-strip__controls">{controls}</div>}
       </div>
-      <ul key={expansionKey} id={listId} role="list" className="claude-plan-strip__list" hidden={!expanded}>
+      <ul
+        key={expansionKey}
+        id={listId}
+        role="list"
+        className="claude-plan-strip__list"
+        data-max-rows={maxVisibleRows}
+        hidden={!expanded}
+        style={maxVisibleRows !== undefined ? { maxHeight: `${maxVisibleRows * PLAN_ROW_PX}px` } : undefined}
+      >
         {expanded && items.map(item => {
           const { label, mark } = statusDisplay[item.status];
           const pill = item.status === "blocked" || item.status === "failed";
-          const text = itemHeadline(item);
+          const text = planItemHeadline(item);
           const line = <>
             <span className="claude-plan-strip__marker" aria-hidden="true">{mark}</span>
             <span className="claude-plan-strip__text" title={text}>{text}</span>

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { DisplayCommItem } from "./ResearchCommunicationFeed.js";
 import { FlowBadge, FlowEvidence, FlowFilterPill, FlowSearch, FlowTime } from "./ResearchFlowPanels.js";
+import { isSupervisorRole } from "./research-flow-data.js";
 
 interface Props {
   rows: readonly DisplayCommItem[];
@@ -20,7 +21,9 @@ const filters = [
 type Filter = typeof filters[number]["key"];
 const scopeBadges = {
   cross: { label: "跨计划", tone: "violet" },
-  peer: { label: "同级", tone: "blue" },
+  peer: { label: "同级协作", tone: "blue" },
+  router: { label: "路由", tone: "green" },
+  supervisor: { label: "监督", tone: "violet" },
   other: { label: "任务往来", tone: "muted" },
 } as const;
 
@@ -41,12 +44,17 @@ function participant(id: string, label: string, fullLabel: string): Participant 
   return { key: id ? `session:${id}` : `label:${fullLabel || label}`, label, fullLabel, sessionId: id || undefined };
 }
 
+function endpoints(row: DisplayCommItem): [Participant, Participant] {
+  const from = participant(row.fromId, row.fromLabel, row.fromFullLabel);
+  const to = row.isBroadcast ? { key: "broadcast", label: row.toLabel, fullLabel: row.toFullLabel }
+    : participant(row.toId, row.toLabel, row.toFullLabel);
+  return [from, to];
+}
+
 function groupThreads(rows: readonly DisplayCommItem[]) {
   const threads = new Map<string, Thread>();
   for (const row of rows) {
-    const from = participant(row.fromId, row.fromLabel, row.fromFullLabel);
-    const to: Participant = row.isBroadcast ? { key: "broadcast", label: row.toLabel, fullLabel: row.toFullLabel }
-      : participant(row.toId, row.toLabel, row.toFullLabel);
+    const [from, to] = endpoints(row);
     const pair: Thread["participants"] = from.key <= to.key ? [from, to] : [to, from];
     const key = JSON.stringify(pair.map(agent => agent.key));
     const thread = threads.get(key);
@@ -57,11 +65,15 @@ function groupThreads(rows: readonly DisplayCommItem[]) {
 }
 
 function messageScope(row: DisplayCommItem) {
-  return row.crossPlan ? "cross" : row.isPeer ? "peer" : "other";
+  if (row.crossPlan) return "cross";
+  if (row.isPeer) return "peer";
+  if ([row.fromRole, row.toRole, row.fromId, row.toId].some(value => value === "router" || value === "research-router")) return "router";
+  if (isSupervisorRole(row.fromRole) || isSupervisorRole(row.toRole)) return "supervisor";
+  return "other";
 }
 
 function scopeCounts(rows: readonly DisplayCommItem[]) {
-  const counts = { all: rows.length, peer: 0, cross: 0, pending: 0, other: 0 };
+  const counts = { all: rows.length, peer: 0, cross: 0, pending: 0, router: 0, supervisor: 0, other: 0 };
   for (const row of rows) {
     counts[messageScope(row)]++;
     counts.pending += Number(row.pendingRequest);
@@ -84,24 +96,44 @@ function ParticipantActions({ agent, side, onOpenSession, onLocateNode, topology
   </div>;
 }
 
-function DialogueMessage({ row, direction, onOpenFile }: { row: DisplayCommItem; direction: "a" | "b"; onOpenFile?: Props["onOpenFile"] }) {
+function DialogueMessage({ row, onOpenFile, onOpenSession, onLocateNode, topologySessionIds }: {
+  row: DisplayCommItem;
+} & Pick<Props, "onOpenFile" | "onOpenSession" | "onLocateNode" | "topologySessionIds">) {
+  const [from, to] = endpoints(row);
+  const channel = scopeBadges[messageScope(row)];
+  const canLocate = row.fromId && onLocateNode && (!topologySessionIds || topologySessionIds.has(row.fromId));
   const summary = row.fullSummary.trim();
-  const hasFullSummary = summary && summary !== row.brief;
+  const body = summary.startsWith(row.brief) ? summary.slice(row.brief.length).trim() : summary;
   const tag = row.pendingRequest ? row.tagLabel.replace(/\s*·\s*待回复$/, "") : row.tagLabel;
-  return <article className="flow-comm-message" data-direction={direction}>
+  return <article className="flow-comm-message" data-direction={from.key <= to.key ? "a" : "b"}>
     <div className="flow-comm-message-meta">
       <span className="flow-comm-sender"><span title={row.fromFullLabel}>{row.fromLabel}</span> → <span title={row.toFullLabel}>{row.toLabel}</span></span>
+      <FlowBadge tone={channel.tone}>{channel.label}</FlowBadge>
       <FlowBadge tone={row.pendingRequest ? "muted" : row.tone}>{tag}</FlowBadge>
       {row.pendingRequest && <FlowBadge tone="amber">待回复</FlowBadge>}
       <FlowTime value={row.createdAt} />
     </div>
     <h3>{row.brief}</h3>
-    {hasFullSummary && (summary.length > 160
+    {body && (summary.length > 160
       ? <details className="flow-comm-disclosure">
         <summary><span>展开全文</span><span>收起</span></summary>
         <p>{summary}</p>
-      </details> : <p>{summary}</p>)}
-    <FlowEvidence paths={row.evidence} onOpen={onOpenFile} />
+      </details> : <p>{body}</p>)}
+    <details className="flow-comm-disclosure">
+      <summary><span>展开技术细节</span><span>收起技术细节</span></summary>
+      <dl>
+        <dt>意图</dt><dd>{row.intentLabel}</dd>
+        <dt>类型</dt><dd><code>{row.kind}</code></dd>
+        {row.status && <><dt>状态</dt><dd><code>{row.status}</code></dd></>}
+        <dt>消息 ID</dt><dd><code>{row.id}</code></dd>
+      </dl>
+    </details>
+    <div className="flow-comm-actions">
+      <FlowEvidence paths={row.evidence} onOpen={onOpenFile} />
+      {canLocate && <button type="button" title={row.fromFullLabel} onClick={() => onLocateNode(row.fromId)}>定位节点</button>}
+      {row.fromId && onOpenSession && <button type="button" title={row.fromFullLabel}
+        onClick={() => onOpenSession(row.fromId)}>进入会话 ↗</button>}
+    </div>
   </article>;
 }
 
@@ -126,13 +158,13 @@ export function ResearchCommExplorer({ rows, onOpenFile, onOpenSession, onLocate
     <div className="flow-panel-controls">
       <div className="flow-panel-filters" role="group" aria-label="通信范围">
         {filters.map(({ key, label, tone }) => <FlowFilterPill key={key} label={label} count={counts[key]}
-          tone={tone} active={filter === key} onClick={() => setFilter(key)} />)}
+          tone={tone} active={filter === key} onClick={() => { setFilter(key); setSelectedPair(undefined); }} />)}
       </div>
       {clearFilter && <button type="button" className="flow-node-filter" onClick={() => {
         setSelectedPair(undefined);
         clearFilter();
       }}>已筛选当前节点 · 查看全部 ×</button>}
-      <FlowSearch label="搜索通信" value={query} onChange={setQuery} />
+      <FlowSearch label="搜索通信" value={query} onChange={value => { setQuery(value); setSelectedPair(undefined); }} />
     </div>
     <div className="flow-comm-layout">
       <nav className="flow-comm-rail flow-panel-scroll" aria-label="通信对话">
@@ -141,19 +173,18 @@ export function ResearchCommExplorer({ rows, onOpenFile, onOpenSession, onLocate
         </button>
         {threads.map(({ key, participants: [a, b], messages: pairMessages }) => {
           const latest = pairMessages[0]!;
-          const sizes = scopeCounts(pairMessages);
-          const badge = scopeBadges[sizes.cross ? "cross" : sizes.peer ? "peer" : "other"];
+          const pending = pairMessages.some(message => message.pendingRequest);
           return <button type="button" key={key} className="flow-comm-thread" aria-current={thread?.key === key}
             title={`${a.fullLabel} ⇄ ${b.fullLabel}`} onClick={() => setSelectedPair(key)}>
             <span className="flow-comm-thread-line">
+              {pending && <span className="flow-semantic-dot" data-tone="amber" title="待回复" role="img" aria-label="待回复" />}
               <strong className="flow-comm-pair"><span className="flow-ellipsis">{a.label}</span> ⇄ <span className="flow-ellipsis">{b.label}</span></strong>
-              <span className="flow-count">{sizes.all}</span>
+              <span className="flow-count">{pairMessages.length}</span>
             </span>
-            <span className="flow-comm-thread-line"><FlowBadge tone={badge.tone}><span className="flow-semantic-dot" aria-hidden="true" />{badge.label}</FlowBadge>
-              {sizes.pending > 0 && <FlowBadge tone="amber"><span className="flow-semantic-dot" aria-hidden="true" />待回复</FlowBadge>}
+            <span className="flow-comm-thread-line">
               <FlowTime value={latest.createdAt} />
+              <span className="flow-comm-thread-preview flow-ellipsis">{latest.brief}</span>
             </span>
-            <span className="flow-comm-thread-preview flow-ellipsis">{latest.brief}</span>
           </button>;
         })}
       </nav>
@@ -166,7 +197,7 @@ export function ResearchCommExplorer({ rows, onOpenFile, onOpenSession, onLocate
           </div> : <h2>全部时间流</h2>}
           <div className="flow-comm-thread-summary">
             <span>{summary.all} 条消息</span>
-            {(["peer", "cross", "other"] as const).map(key => summary[key] > 0 &&
+            {(["peer", "cross", "router", "supervisor", "other"] as const).map(key => summary[key] > 0 &&
               <FlowBadge key={key} tone={scopeBadges[key].tone}>{scopeBadges[key].label} {summary[key]}</FlowBadge>)}
             {summary.pending > 0 && <FlowBadge tone="amber">待回复 {summary.pending}</FlowBadge>}
           </div>
@@ -175,8 +206,7 @@ export function ResearchCommExplorer({ rows, onOpenFile, onOpenSession, onLocate
           {messages.length === 0 ? <p className="flow-panel-empty" role="status">
             {rows.length || clearFilter ? "没有符合条件的通信。" : "暂无协作通信。"}
           </p> : <div className="flow-comm-messages" data-threaded={Boolean(thread)}>
-            {messages.map(row => <DialogueMessage key={row.id} row={row} onOpenFile={onOpenFile}
-              direction={thread && participant(row.fromId, row.fromLabel, row.fromFullLabel).key !== thread.participants[0].key ? "b" : "a"} />)}
+            {messages.map(row => <DialogueMessage key={row.id} row={row} {...{ onOpenFile, onOpenSession, onLocateNode, topologySessionIds }} />)}
           </div>}
         </section>
       </div>

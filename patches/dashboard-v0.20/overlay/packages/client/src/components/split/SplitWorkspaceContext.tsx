@@ -314,13 +314,13 @@ export function SplitWorkspaceProvider({
   // so `cwd` is "" for a moment. A digest with no cwd is a guaranteed 400 -> null
   // baseline -> a false banner on the next touch; hold detection off until it lands.
   const changeDetection = changeDetectionRequested && cwd !== "";
-  const [split, updateSplit] = useSplitState(sessionId, defaultMode);
   const [paneState, dispatch] = useEditorPaneState(sessionId);
+  const currentFile = paneState.openFiles[paneState.activeIndex];
+  const [split, updateSplit] = useSplitState(sessionId, defaultMode, currentFile?.path === RESEARCH_TAB_PATH ? "research" : "files");
   const scope = `${sessionId}\0${cwd}`;
   const [surfaceState, setSurfaceState] = useState(() => ({ scope, value: loadResearchSurface(scope) }));
   const researchSurface = surfaceState.scope === scope ? surfaceState.value : loadResearchSurface(scope);
   const lastFile = useRef(new Map<string, string>());
-  const currentFile = paneState.openFiles[paneState.activeIndex];
   useEffect(() => {
     if (currentFile && currentFile.path !== RESEARCH_TAB_PATH) {
       lastFile.current.set(scope, currentFile.path);

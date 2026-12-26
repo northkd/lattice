@@ -3,7 +3,7 @@ import { Icon } from "@mdi/react";
 import { mdiArrowDown, mdiClose, mdiCrosshairsGps, mdiForumOutline, mdiOpenInNew } from "@mdi/js";
 import type { CollaborationCommunicationItem, CollaborationRouterDecision } from "./use-research-collaboration.js";
 import type { ResearchBlackboardEntry, ResearchBlackboardSnapshot, ResearchRouterDecisionLink } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
-import { isResearchEvidencePath, replaceSessionIds, resolveAgentLabel, type AgentLabelLookups } from "./research-agent-labels.js";
+import { compactTaskDisplayTitle, isResearchEvidencePath, replaceSessionIds, resolveAgentLabel, type AgentLabelLookups } from "./research-agent-labels.js";
 
 export type CommFeedFilter = "all" | "requests" | "peer" | "cross-plan" | "decisions";
 export type ResearchRouterDecision = CollaborationRouterDecision;
@@ -106,12 +106,21 @@ export function routerRouteLabel(route: ResearchRouterDecisionLink["route"]): st
   return { direct: "直接执行", subagent_fanout: "轻量批处理", subagent_parallel: "轻量批处理", research_dispatch: "多智能体队列" }[route];
 }
 
+const planPrefix = /^(Plan\d+(?:\.\d+)*)\s*[·:：—-]/i;
+
+export function compactAgentLabel(label: string): string {
+  const code = label.match(planPrefix)?.[1];
+  const topic = compactTaskDisplayTitle(label);
+  return code && topic ? `${code} · ${topic}` : topic || code || label;
+}
+
 function shortReadableLabel(label: string, other = ""): string {
+  if (planPrefix.test(label)) return label;
   const [head, ...tail] = label.split(/[｜|：:]/);
   const commonHead = label !== other && head?.trim() === other.split(/[｜|：:]/, 1)[0]?.trim();
   const short = (commonHead && tail.join(" ").trim()) || head?.trim() || label;
   const chars = Array.from(short);
-  return chars.length <= 16 ? short : `${chars.slice(0, 9).join("")}…${chars.slice(-6).join("")}`;
+  return chars.length <= 16 ? short : `${chars.slice(0, 15).join("")}…`;
 }
 
 function classifyCommItem(item: CollaborationCommunicationItem): {
@@ -183,13 +192,15 @@ export function buildDisplayCommunications(
       ...context, sessionId: item.to, taskId: item.targetTaskId, role: item.targetRole,
     });
     const toFullLabel = isBroadcast ? "全组" : recipient;
-    const fromLabel = shortReadableLabel(fromFullLabel, toFullLabel);
-    const toLabel = shortReadableLabel(toFullLabel, fromFullLabel);
+    const from = compactAgentLabel(fromFullLabel);
+    const to = compactAgentLabel(toFullLabel);
+    const fromLabel = shortReadableLabel(from, to);
+    const toLabel = shortReadableLabel(to, from);
     const fullSummary = replaceSessionIds((item.summary ?? "").trim(), id => {
       const canonical = id.toLowerCase();
       if (canonical === item.from.toLowerCase()) return fromLabel;
-      if (canonical === item.to?.toLowerCase()) return shortReadableLabel(recipient, fromFullLabel);
-      return shortReadableLabel(resolveAgentLabel(options, { ...context, sessionId: canonical }));
+      if (canonical === item.to?.toLowerCase()) return isBroadcast ? shortReadableLabel(compactAgentLabel(recipient), from) : toLabel;
+      return shortReadableLabel(compactAgentLabel(resolveAgentLabel(options, { ...context, sessionId: canonical })));
     });
     const { tagLabel, tone, pendingRequest } = classifyCommItem(item);
     const highlightIds = [...new Set([item.from, ...targetIds].filter(Boolean))];

@@ -36,7 +36,7 @@
 
 import { useSlotClaimsVersion, useSlotRegistryOrNull } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { toolCallPrefKey } from "@blackbelt-technology/pi-dashboard-shared/display-prefs.js";
-import { mdiAlertCircleOutline, mdiCheck, mdiChevronDown, mdiChevronRight, mdiConsoleLine, mdiLoading, mdiMinusCircleOutline } from "@mdi/js";
+import { mdiAlertCircleOutline, mdiCheck, mdiChevronDown, mdiChevronUp, mdiConsoleLine, mdiLoading, mdiMinusCircleOutline } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useDisplayPrefs } from "../../hooks/useDisplayPrefs.js";
@@ -147,7 +147,7 @@ function GroupFrame({
   return (
     <div
       ref={isRunning ? fxRef : undefined}
-      className={`research-execution-group ${isMobile ? "mx-2" : "mx-4"} border-l-2 border-[var(--border-secondary)] pl-3${entering ? ` ${CHAT_ENTER_CLASS}` : ""}`}
+      className={`research-execution-group min-w-0 py-1 border-l-2 border-none${entering ? ` ${CHAT_ENTER_CLASS}` : ""}`}
       data-testid="tool-burst-group"
       data-running={isRunning ? "true" : "false"}
     >
@@ -156,20 +156,24 @@ function GroupFrame({
         type="button"
         onClick={onToggle}
         aria-expanded={expanded}
-        className={`flex-1 min-w-0 flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] text-left rounded ${motionClass} ${isMobile ? "min-h-[44px] py-2" : ""}`}
+        className={`chat-editorial-pill rounded-full ${motionClass} ${isMobile ? "min-h-[44px]" : ""}`}
         data-testid="tool-burst-header"
       >
         {leftGlyph}
         {title}
         {meta}
         <span className="ml-auto text-[var(--text-muted)] inline-flex shrink-0">
-          <Icon path={expanded ? mdiChevronDown : mdiChevronRight} size={0.6} />
+          <Icon path={expanded ? mdiChevronUp : mdiChevronDown} size={0.6} />
         </span>
       </button>
       {stopSlot}
       </div>
       {(expanded || hasAttention) && (
-        <div className="mt-1 space-y-0.5" data-testid="tool-burst-body" data-attention-only={!expanded ? "true" : undefined}>
+        <div
+          className="mt-1.5 rounded-xl bg-[color-mix(in_srgb,var(--bg-secondary)_72%,transparent)] border border-[var(--border-primary)] px-2.5 py-2 space-y-0.5"
+          data-testid="tool-burst-body"
+          data-attention-only={!expanded ? "true" : undefined}
+        >
           {children}
         </div>
       )}
@@ -498,7 +502,7 @@ function headerSlots(p: {
       ),
       meta: (
         <>
-          {p.durationMs > 0 && <span className="ml-1.5 text-[var(--text-muted)]">{formatDuration(p.durationMs)}</span>}
+          {p.durationMs > 0 && <span className="whitespace-nowrap text-[var(--text-muted)]">· {formatDuration(p.durationMs)}</span>}
           {p.failedCount > 0 && <FailedBadge n={p.failedCount} />}
         </>
       ),

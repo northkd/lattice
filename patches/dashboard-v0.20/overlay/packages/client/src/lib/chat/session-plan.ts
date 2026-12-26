@@ -57,3 +57,34 @@ export function extractSessionTodoPlan(messages: readonly ChatMessage[]): Sessio
   }
   return null;
 }
+
+/** Row text of one plan item: the active form while in progress, else its content. */
+export function planItemHeadline(item: PlanItem): string {
+  return item.status === "in_progress" ? item.activeForm || item.content : item.content;
+}
+
+/** The plan item the header focuses: in progress, else blocked/failed, else next pending. */
+export function planCurrentItem(items: readonly PlanItem[]): PlanItem | undefined {
+  return items.find(item => item.status === "in_progress")
+    ?? items.find(item => item.status === "blocked" || item.status === "failed")
+    ?? items.find(item => item.status === "pending" || item.status === "queued");
+}
+
+/** Plan strip header headline: the active item, else a status sentence. */
+export function planHeadline(items: readonly PlanItem[], emptyLabel = "等待制定计划"): string {
+  const cancelled = items.filter(item => item.status === "cancelled").length;
+  const total = items.length - cancelled;
+  const current = planCurrentItem(items);
+  return current ? planItemHeadline(current) : items.length === 0 ? emptyLabel
+    : total === 0 ? "已取消" : cancelled > 0 ? "计划已结束" : "全部步骤已完成";
+}
+
+/** One-line plan summary for the collapsed dock bar: `<title> <headline> <completed>/<total>`. */
+export function planSummaryText(plan: SessionTodoPlan): string | undefined {
+  if (plan.items.length === 0) return undefined;
+  const cancelled = plan.items.filter(item => item.status === "cancelled").length;
+  const completed = plan.items.filter(item => item.status === "completed").length;
+  const total = plan.items.length - cancelled;
+  const count = total > 0 ? ` ${completed}/${total}` : "";
+  return `${plan.title ?? "计划"} ${planHeadline(plan.items)}${count}`;
+}

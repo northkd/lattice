@@ -10,6 +10,11 @@ const mapWidth = 157, mapHeight = 86;
 const moves: Record<string, Point> = { ArrowLeft: { x: 45, y: 0 }, ArrowRight: { x: -45, y: 0 }, ArrowUp: { x: 0, y: 45 }, ArrowDown: { x: 0, y: -45 } };
 const rectStyle = ({ x, y, width, height }: Rect) => ({ left: x, top: y, width, height });
 type RenderAgent = (agent: FlowAgent, point: Point, highlight: FlowHighlight) => ReactNode;
+interface WireActions {
+  wireLabel: (edge: FlowEdge) => string;
+  onInspect: (edge: FlowEdge) => void;
+  onHover: (id: string | undefined) => void;
+}
 export interface FlowFocusRequest { id: string }
 
 function zoomAt(camera: Camera, zoom: number, x: number, y: number): Camera {
@@ -31,7 +36,8 @@ function fitCamera(geometry: FlowGeometry, view: Size, map: Point, animate: bool
   return left.zoom >= above.zoom ? left : above;
 }
 
-const FlowWorld = memo(function FlowWorld({ geometry, mode, router, supervisors, wires, focusId, visible, renderAgent }: {
+const FlowWorld = memo(function FlowWorld({ geometry, mode, router, supervisors, wires, focusId, visible, renderAgent, wireActions }: {
+  wireActions: WireActions;
   geometry: FlowGeometry; mode: FlowLayoutMode; router: FlowAgent; supervisors: readonly FlowAgent[]; wires: FlowEdge[]; focusId?: string; visible: boolean; renderAgent: RenderAgent;
 }) {
   const focused = focusId && geometry.positions.has(focusId) ? focusId : undefined;
@@ -42,7 +48,7 @@ const FlowWorld = memo(function FlowWorld({ geometry, mode, router, supervisors,
   const positionedWires = useMemo(() => buildFlowWires(geometry, wires, mode), [geometry, wires, mode]);
   const highlight = (agent: FlowAgent): FlowHighlight => agent.id === focused ? "lit" : focused && !related.has(agent.id) ? "dim" : undefined;
   return <>
-    <ResearchFlowWires geometry={geometry} wires={positionedWires} focusId={focused} />
+    <ResearchFlowWires geometry={geometry} wires={positionedWires} focusId={focused} {...wireActions} />
     <div className="flow-routing-zone" data-flow-routing-zone style={rectStyle(geometry.routing)}>
       <span className="flow-routing-label">{supervisors.length ? "全局路由 · 主线监督" : "全局路由"}</span>
       {renderAgent(router, geometry.positions.get(router.id)!, highlight(router))}
@@ -51,12 +57,12 @@ const FlowWorld = memo(function FlowWorld({ geometry, mode, router, supervisors,
     {geometry.frames.map(frame => {
       const { partition, bands, positions, agents } = frame;
       return <section key={partition.id} data-plan-frame={partition.id} className="flow-plan-frame" aria-label={partition.wave?.code ?? partition.title} style={rectStyle(frame)}>
-        <h3 className="flow-frame-heading">
+        {mode === "lanes" && <h3 className="flow-frame-heading">
           {partition.wave && <span className="flow-plan-code">{partition.wave.code}</span>}
           <span className="flow-ellipsis">{partition.title}</span>
           {partition.tenure?.status === "historical" && <small>历史批次 {partition.tenure.ordinal}</small>}
-        </h3>
-        {bands.map((band, index) => <div className="flow-band" data-band={band.kind} key={index} style={rectStyle(band)}>
+        </h3>}
+        {mode === "lanes" && bands.map((band, index) => <div className="flow-band" data-band={band.kind} key={index} style={rectStyle(band)}>
           {band.layer !== undefined
             ? <div className="flow-stage-heading"><b>S{band.layer}</b><span>{band.layer === 0 ? "调度" : `第 ${band.layer} 步`}</span><small>{band.count}</small></div>
             : <div className="flow-lane-label" title={band.label}>{band.label}</div>}
@@ -68,7 +74,10 @@ const FlowWorld = memo(function FlowWorld({ geometry, mode, router, supervisors,
   </>;
 });
 
-export function ResearchFlowCanvas({ inputs, mode, router, supervisors = [], edges, focusId, focusRequest, visible, renderAgent }: {
+export function ResearchFlowCanvas({ inputs, mode, router, supervisors = [], edges, focusId, focusRequest, visible, renderAgent, wireActions, preview, quota }: {
+  quota?: ReactNode;
+  wireActions: WireActions;
+  preview?: { id: string; render: (card: Rect, view: Size) => ReactNode };
   inputs: FlowLayoutInput[]; mode: FlowLayoutMode; router: FlowAgent; supervisors?: readonly FlowAgent[]; edges: FlowEdge[]; focusId?: string; focusRequest?: FlowFocusRequest;
   visible: boolean; renderAgent: RenderAgent;
 }) {
@@ -169,6 +178,7 @@ export function ResearchFlowCanvas({ inputs, mode, router, supervisors = [], edg
 
   const mapAgents = useMemo(() => [router, ...supervisors, ...inputs.flatMap(input => input.agents)], [inputs, router, supervisors]);
   const percent = `${Math.round(camera.zoom * 100)}%`;
+  const anchor = preview && geometry.positions.get(preview.id);
   return <>
     <div className="flow-canvas">
       <div ref={viewport} className="flow-viewport" data-testid="research-flow-viewport" data-dragging={dragging || undefined}
@@ -196,9 +206,13 @@ export function ResearchFlowCanvas({ inputs, mode, router, supervisors = [], edg
         }}>
         <div className="flow-world" data-animate={camera.animate || undefined}
           style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`, width: geometry.width, height: geometry.height }}>
-          <FlowWorld geometry={geometry} mode={mode} router={router} supervisors={supervisors} wires={wires} focusId={focusId} visible={visible} renderAgent={renderAgent} />
+          <FlowWorld geometry={geometry} mode={mode} router={router} supervisors={supervisors} wires={wires} focusId={focusId} visible={visible} renderAgent={renderAgent} wireActions={wireActions} />
         </div>
       </div>
+      {preview && anchor && preview.render({
+        x: camera.x + anchor.x * camera.zoom, y: camera.y + anchor.y * camera.zoom,
+        width: CARD_WIDTH * camera.zoom, height: CARD_HEIGHT * camera.zoom,
+      }, view)}
       <div ref={minimap} className="flow-minimap-panel">
         <div className="flow-minimap-label"><span>缩略图</span><span>{percent}</span></div>
         <svg className="flow-minimap" viewBox={`0 0 ${mapWidth} ${mapHeight}`} role="button" tabIndex={0} aria-label="缩略图"
@@ -224,19 +238,14 @@ export function ResearchFlowCanvas({ inputs, mode, router, supervisors = [], edg
             width={view.width / camera.zoom * scale} height={view.height / camera.zoom * scale} rx="2" />
         </svg>
       </div>
-    </div>
-    <footer className="flow-canvas-footer">
-      <div className="flow-legend" aria-label="连线图例">
-        <span><i />因果依赖</span><span><i data-kind="branch" />派发分支</span><span><i data-kind="plan-live" />运行中 Plan</span><span><i data-kind="route" />旁观路由</span>
-        {supervisors.length > 0 && <span><i data-kind="supervise" />主线监督</span>}
-        <span><i data-kind="peer" /><LegendPigeon />Agent 通信</span>
-      </div>
+      <div className="flow-legend"><LegendPigeon />消息往来</div>
+      {quota}
       <div className="flow-zoom" role="group" aria-label="画布缩放">
         <button type="button" className="flow-button" aria-label="缩小" onClick={() => zoomFromCenter(zoom => zoom / 1.2)}>−</button>
         <button type="button" className="flow-button" aria-label="还原为 100%" onClick={() => zoomFromCenter(() => 1)}>{percent}</button>
         <button type="button" className="flow-button" aria-label="放大" onClick={() => zoomFromCenter(zoom => zoom * 1.2)}>+</button>
         <button type="button" className="flow-button" aria-label="适配全图" onClick={fitAll}>Fit</button>
       </div>
-    </footer>
+    </div>
   </>;
 }

@@ -149,12 +149,18 @@ describe("compact session navigation", () => {
     for (const id of [
       "new-session", "new-worktree", "folder-home", "research", "openspec-panel",
       "openspec-specs", "openspec-archive", "project-tools", "directory-settings",
-      "project-setup", "manage-worktrees", "billing", "pin", "remove-folder", "refresh-folder",
+      "project-setup", "manage-worktrees", "billing", "pin", "remove-folder",
     ]) {
       expect(within(folderMenu()).getByTestId(`folder-menu-item-${id}`)).toBeTruthy();
     }
     expect(within(folderMenu()).getByText("¥133.92")).toBeTruthy();
     expect(within(folderMenu()).getByRole("menuitem", { name: "Folder plugin tool" })).toBeTruthy();
+    // Maintenance actions now live in Folder settings.
+    expect(within(folderMenu()).queryByTestId("folder-menu-item-refresh-folder")).toBeNull();
+    expect(within(folderMenu()).queryByTestId("folder-menu-group-maintenance")).toBeNull();
+    fireEvent.click(within(folderMenu()).getByTestId("folder-menu-item-directory-settings"));
+    expect(onOpenDirectorySettings).toHaveBeenCalledWith(cwd);
+    open();
     fireEvent.click(within(folderMenu()).getByTestId("folder-menu-item-new-session"));
     expect(onSpawnSession).toHaveBeenCalledWith(cwd);
     open();

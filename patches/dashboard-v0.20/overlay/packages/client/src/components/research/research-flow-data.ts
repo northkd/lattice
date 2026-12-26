@@ -1,7 +1,7 @@
 import type { ResearchBlackboardEntry, ResearchRouterState } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import type { ResearchModelTier } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
 import { routerChannelLabel, routerRouteLabel, type ResearchRouterDecision } from "./ResearchCommunicationFeed.js";
-import { cleanTaskHeadline, readableLabel, researchQueueWaitReasons, researchRoleLabel, resolveAgentLabel } from "./research-agent-labels.js";
+import { cleanTaskHeadline, compactSiblingTaskParts, isSupervisionExternalWait, readableLabel, researchQueueWaitReasons, researchRoleLabel, resolveAgentLabel, taskText } from "./research-agent-labels.js";
 import { planTaskStatusMeta, summarizePlan, tenurePlans } from "./research-plan-topology.js";
 import type { ResearchExecution } from "./research-projection.js";
 import type { CollaborationPlan, CollaborationPlanTask, CollaborationSnapshot, CollaborationTenure, SupervisionSnapshot, SupervisionStatus } from "./use-research-collaboration.js";
@@ -11,6 +11,7 @@ export interface FlowNode {
   id: string;
   kind: "main" | "router" | "multi" | "sub" | "supervisor";
   title: string;
+  target?: string;
   role: string;
   status: string;
   statusKey?: string;
@@ -27,6 +28,8 @@ export interface FlowNode {
   sessionId?: string;
   childSessionId?: string;
   runCount?: number;
+  startedAt?: string;
+  endedAt?: string;
   planId?: string;
   taskId?: string;
   tenureId?: string;
@@ -142,8 +145,8 @@ export function isSupervisionStatus(status?: string | null): status is Supervisi
   return Boolean(status && Object.hasOwn(SUPERVISION_STATUS_TONES, status));
 }
 
-export function supervisionFlowStatus(status: SupervisionStatus) {
-  const label = researchStatusLabel(status);
+export function supervisionFlowStatus(status: SupervisionStatus, externalWait = false) {
+  const label = researchStatusLabel(externalWait ? "waiting_external" : status);
   return {
     status: label,
     statusKey: status,
@@ -165,15 +168,26 @@ export function flowStatus(status: string, error?: string): Pick<FlowNode, "stat
 
 export const taskKey = (planId: string, taskId: string) => JSON.stringify([planId, taskId]);
 
+export function compactFlowTaskTitles(nodes: FlowNode[]) {
+  const labels = compactSiblingTaskParts(nodes);
+  nodes.forEach((node, i) => {
+    const { title, target } = labels[i]!;
+    node.title = title || node.role;
+    node.target = target;
+  });
+}
+
 export function taskFlowNode(plan: CollaborationPlan, task: CollaborationPlanTask, titles: Readonly<Record<string, string>>,
   execution?: ResearchExecution, member?: CollaborationTenure["snapshots"][string]): FlowNode {
   const role = researchRoleLabel(task.role) || "协作者";
   const status = flowStatus(task.status, task.error);
+  const detail = task.task || execution?.prompt;
   return {
-    id: taskKey(plan.id, task.id), kind: "multi", role, title: shortTopicHeadline(cleanTaskHeadline(task, titles)) || role, ...status,
+    id: taskKey(plan.id, task.id), kind: "multi", role,
+    title: shortTopicHeadline(cleanTaskHeadline({ task: detail, sessionId: task.sessionId }, titles)) || role, ...status,
     summary: task.resultSummary?.trim() || task.summary?.trim() || task.error || (task.waitingReason && (researchQueueWaitReasons[task.waitingReason] ?? task.waitingReason))
       || execution?.summary || execution?.error || execution?.output || status.status,
-    detail: task.task, model: execution?.observedModel || member?.model,
+    detail, model: execution?.observedModel || member?.model,
     requestedModel: task.requestedModel || member?.requestedModel || execution?.requestedModel,
     tier: task.modelTier ?? member?.modelTier ?? execution?.modelTier,
     sessionId: task.sessionId, planId: plan.id, taskId: task.id, tenureId: plan.tenureId,
@@ -185,12 +199,13 @@ export function memberFlowNode(sessionId: string, tenure: CollaborationTenure, t
   execution?: ResearchExecution): FlowNode {
   const member = tenure.snapshots[sessionId];
   const role = researchRoleLabel(member?.role ?? execution?.role) || "协作者";
-  const taskTitle = cleanTaskHeadline({ task: member?.task, sessionId }, titles);
+  const detail = member?.task || execution?.prompt;
+  const taskTitle = cleanTaskHeadline({ task: detail, sessionId }, titles);
   const status = flowStatus(member?.status ?? execution?.status ?? "unknown");
   return {
     id: `member:${sessionId}`, kind: "multi", role, sessionId, tenureId: tenure.id,
     title: shortTopicHeadline(taskTitle || resolveAgentLabel({ sessionTitles: titles }, { sessionId, taskId: member?.taskId, role: member?.role })),
-    ...status, summary: execution?.summary || execution?.error || status.status, detail: member?.task,
+    ...status, summary: execution?.summary || execution?.error || status.status, detail,
     model: execution?.observedModel || member?.model, requestedModel: member?.requestedModel || execution?.requestedModel,
     tier: member?.modelTier ?? execution?.modelTier, evidence: execution?.evidence,
   };
@@ -208,7 +223,7 @@ export function supervisorFlowNode(
   const explicitTitle = readableLabel(titles[sessionId]);
   const title = explicitTitle ? shortTopicHeadline(explicitTitle) : "主线监督";
   const status = supervision
-    ? supervisionFlowStatus(supervision.status)
+    ? supervisionFlowStatus(supervision.status, isSupervisionExternalWait(supervision))
     : flowStatus(member?.status ?? execution?.status ?? (tenure?.status === "historical" ? "retired" : "standby"));
   const summary = supervision?.diagnosis?.summary?.trim()
     || (supervision?.status === "stalled" ? supervision.fusedReason?.trim() : undefined)
@@ -282,22 +297,43 @@ function subagentTakeaway(sources: readonly (string | undefined)[]) {
   }
 }
 
+// Some producers supply richer task metadata than the bounded workbench observation.
+interface SubagentExecution extends ResearchExecution {
+  childSessionId?: string;
+  agent?: string;
+  task?: string;
+  title?: string;
+  label?: string;
+  description?: string;
+  resultSummary?: string;
+  lastMessage?: string;
+  provenance?: { task?: string; prompt?: string; summary?: string };
+}
+
 interface SubagentRunEntry {
   node: FlowNode;
+  tasks: (string | undefined)[];
+  summaries: (string | undefined)[];
   ids: string[];
   observed: boolean;
   childSessionId?: string;
   at: number;
 }
 
-function observedChildSessionId(row: ResearchExecution, parentId: string): string | undefined {
-  if (!row.parentExecutionId || !row.sessionId || row.sessionId === parentId) return undefined;
-  const trimmed = row.sessionId.trim();
-  return trimmed || undefined;
+function subagentTitle(role: string, sources: readonly (string | undefined)[]) {
+  let fallback = role;
+  for (const source of sources) {
+    if (typeof source !== "string" || !source.trim()) continue;
+    const title = shortTopicHeadline(taskText(source));
+    if (title === "续跑子任务") fallback = title;
+    else if (/\p{L}/u.test(title) && researchRoleLabel(title) !== role && !/^error\s*[:：]\s*none$/i.test(title)) return title;
+  }
+  return fallback;
 }
 
-export function directSubagents(snapshot: CollaborationSnapshot | null, executions: readonly ResearchExecution[],
-  tenure: CollaborationTenure | undefined, parentId: string, parentExecution?: ResearchExecution): FlowNode[] {
+export function directSubagents(snapshot: CollaborationSnapshot | null, executions: readonly SubagentExecution[],
+  tenure: CollaborationTenure | undefined, parentId: string, parentExecution?: ResearchExecution,
+  sessionTitles: Readonly<Record<string, string>> = {}): FlowNode[] {
   const observed = executions.filter(row => row.kind === "native-subagent"
     && (row.parentExecutionId ? [parentExecution?.id, `session-${parentId}`, parentId].includes(row.parentExecutionId) : row.sessionId === parentId)
     && (!row.startedAt || !tenure || (dated(row.startedAt) >= dated(tenure.startedAt) && (!tenure.endedAt || dated(row.startedAt) < dated(tenure.endedAt))))
@@ -307,26 +343,36 @@ export function directSubagents(snapshot: CollaborationSnapshot | null, executio
     && (row.parentSessionId || tenure?.mainSessionId || snapshot?.currentMainSessionId) === parentId);
   const runs: SubagentRunEntry[] = [
     ...observed.map(row => {
-      const role = researchRoleLabel(row.role) || "子代理";
+      const role = researchRoleLabel(row.role) || researchRoleLabel(row.agent) || "子代理";
       const status = flowStatus(row.status, row.error);
-      const childSessionId = observedChildSessionId(row, parentId);
+      const sessionId = row.sessionId?.trim();
+      const childSessionId = [row.childSessionId?.trim(), sessionId].find(id => id && id !== parentId);
+      const tasks = [row.prompt, row.task, row.provenance?.task, row.provenance?.prompt];
+      const recent = row.recentOutput?.slice().reverse() ?? [];
+      const linkedTitle = sessionId && sessionId !== parentId && sessionId !== childSessionId ? sessionTitles[sessionId] : undefined;
+      const summaries = [linkedTitle, row.summary, row.resultSummary, row.provenance?.summary, row.lastMessage, row.output, ...recent];
       const node: FlowNode = { id: `native:${row.id}`, kind: "sub", role, ...status,
-        title: shortTopicHeadline(cleanTaskHeadline({ task: cleanSubagentText(row.prompt ?? "") })) || role,
-        summary: subagentTakeaway([row.summary, row.error, row.output, ...(row.recentOutput?.slice().reverse() ?? [])]) || status.status,
-        detail: row.prompt, model: row.observedModel, requestedModel: row.requestedModel, tier: row.modelTier, evidence: row.evidence,
+        title: role,
+        summary: subagentTakeaway([row.summary, row.error, row.output, ...recent]) || status.status,
+        detail: tasks.find(value => typeof value === "string" && value.trim()),
+        model: row.observedModel, requestedModel: row.requestedModel, tier: row.modelTier, evidence: row.evidence,
+        startedAt: row.startedAt, endedAt: row.endedAt,
         ...(childSessionId ? { childSessionId } : {}) };
-      return { node, ids: nativeIds(row), observed: true, childSessionId, at: dated(row.endedAt) || dated(row.lastActivityAt) || dated(row.startedAt) };
+      return { node, tasks: [...tasks, row.title, row.label, row.description], summaries, ids: nativeIds(row),
+        observed: true, childSessionId, at: dated(row.endedAt) || dated(row.lastActivityAt) || dated(row.startedAt) };
     }),
     ...queued.map((row, index) => {
       const role = researchRoleLabel(row.role) || "子代理";
       const status = flowStatus(row.status);
       const childSessionId = row.childSessionId?.trim() || undefined;
       const node: FlowNode = { id: `native-queue:${row.id ?? row.requestId ?? row.nativeRunId ?? index}`, kind: "sub", role, ...status,
-        title: shortTopicHeadline(cleanTaskHeadline({ task: cleanSubagentText(row.task ?? "") })) || role,
+        title: role,
         summary: subagentTakeaway([row.queueReason]) || status.status,
         detail: row.task, model: row.model,
+        startedAt: row.startedAt, endedAt: row.finishedAt ?? row.releasedAt,
         ...(childSessionId ? { childSessionId } : {}) };
-      return { node, ids: nativeIds(row), observed: false, childSessionId, at: dated(row.finishedAt) || dated(row.releasedAt) || dated(row.updatedAt) || dated(row.startedAt) || dated(row.createdAt) };
+      return { node, tasks: [row.task], summaries: [], ids: nativeIds(row), observed: false, childSessionId,
+        at: dated(row.finishedAt) || dated(row.releasedAt) || dated(row.updatedAt) || dated(row.startedAt) || dated(row.createdAt) };
     }),
   ];
 
@@ -336,12 +382,16 @@ export function directSubagents(snapshot: CollaborationSnapshot | null, executio
   for (const entry of runs.sort((a, b) => Number(b.observed) - Number(a.observed) || b.at - a.at)) {
     const existing = entry.ids.map(id => byRunId.get(id)).find((item): item is SubagentRunEntry => Boolean(item));
     if (existing) {
+      existing.tasks.push(...entry.tasks);
+      existing.summaries.push(...entry.summaries);
       if (!existing.childSessionId && entry.childSessionId) {
         existing.childSessionId = entry.childSessionId;
         existing.node.childSessionId = entry.childSessionId;
       }
       if (!existing.node.model && entry.node.model) existing.node.model = entry.node.model;
       if (!existing.node.detail && entry.node.detail) existing.node.detail = entry.node.detail;
+      existing.node.startedAt ??= entry.node.startedAt;
+      existing.node.endedAt ??= entry.node.endedAt;
       existing.at = Math.max(existing.at, entry.at);
       for (const id of entry.ids) byRunId.set(id, existing);
       continue;
@@ -363,31 +413,37 @@ export function directSubagents(snapshot: CollaborationSnapshot | null, executio
     groupedByChild.set(entry.childSessionId, group);
   }
 
-  const collapsed: Array<{ node: FlowNode; at: number }> = ungrouped.map(entry => ({ node: entry.node, at: entry.at }));
-  for (const [childSessionId, group] of groupedByChild) {
+  const collapsed = [...ungrouped.map(entry => [entry]), ...groupedByChild.values()].map(group => {
     group.sort((a, b) => Number(isActiveSubagent(b.node)) - Number(isActiveSubagent(a.node))
       || b.at - a.at
       || Number(b.observed) - Number(a.observed));
     const primary = group[0]!;
+    const childSessionId = primary.childSessionId;
+    const childTitle = childSessionId && childSessionId !== parentId ? sessionTitles[childSessionId] : undefined;
+    const title = subagentTitle(primary.node.role, [
+      ...group.flatMap(item => item.tasks), childTitle, ...group.flatMap(item => item.summaries),
+      ...group.flatMap(item => item.node.evidence ?? []),
+    ]);
     const latestAt = group.reduce((max, item) => Math.max(max, item.at), 0);
     const model = primary.node.model || group.find(item => item.node.model)?.node.model;
     const detail = primary.node.detail || group.find(item => item.node.detail)?.node.detail;
-    collapsed.push({
+    return {
       at: latestAt,
       node: {
         ...primary.node,
-        id: `native-session:${childSessionId}`,
-        childSessionId,
-        runCount: group.length,
+        title,
+        ...(childSessionId ? { id: `native-session:${childSessionId}`, childSessionId, runCount: group.length } : {}),
         ...(model ? { model } : {}),
         ...(detail ? { detail } : {}),
       },
-    });
-  }
+    };
+  });
 
-  return collapsed
+  const nodes = collapsed
     .sort((a, b) => Number(isActiveSubagent(b.node)) - Number(isActiveSubagent(a.node)) || b.at - a.at)
     .map(({ node }) => node);
+  compactFlowTaskTitles(nodes);
+  return nodes;
 }
 
 export function blackboardForNode(node: FlowNode, blackboard: readonly ResearchBlackboardEntry[]) {

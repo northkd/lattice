@@ -1866,8 +1866,9 @@ describe("CommandInput — action cluster (F23, F24, 7.5)", () => {
 
   it("7.5: send / stop / force / killing / after-turn paint from tokens, not raw palette classes", () => {
     const send = renderInput({ draft: "x", onDraftChange: vi.fn() });
-    expect(send.getByTestId("send-button").className).toContain("--text-primary");
-    expect(send.getByTestId("send-button").className).toContain("--bg-primary");
+    expect(send.getByTestId("send-button").className).toContain("bg-[var(--accent-solid)]");
+    expect(send.getByTestId("send-button").className).toContain("text-white");
+    expect(send.getByTestId("send-button").className).toContain("hover:brightness-110");
     expect(send.getByTestId("send-button").className).toContain("disabled:bg-[var(--bg-surface)]");
     expect(send.getByTestId("send-button").className).toContain("disabled:text-[var(--text-muted)]");
     expect(send.getByTestId("send-button").className).not.toMatch(RAW_PALETTE);
@@ -2177,6 +2178,7 @@ describe("CommandInput — Send beside Stop while working (mobile-enter-newline)
       fireEvent.change(empty.textarea, { target: { value: "hi" } });
       const btn = midSend(empty.container);
       expect(btn).not.toBeNull();
+      expect(btn!.className).toContain("bg-[var(--accent-solid)]");
       expect(btn!.previousElementSibling?.getAttribute("data-testid") === "stop-split" || btn!.previousElementSibling?.getAttribute("data-testid") === "stop-button").toBe(true);
       expect(empty.container.querySelector('[data-testid="send-button"]')).toBeNull();
       cleanup();

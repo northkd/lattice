@@ -1,5 +1,5 @@
 import type { CommandInfo, DashboardSession, ImageContent, OpenSpecChange } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import { mdiArrowLeft, mdiDockLeft, mdiFileCompare, mdiPlayCircleOutline, mdiSourceFork, mdiViewGridOutline } from "@mdi/js";
+import { mdiArrowLeft, mdiDockLeft, mdiFileCompare, mdiPlayCircleOutline, mdiSourceFork, mdiViewGridOutline, mdiWeatherNight, mdiWeatherSunny } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
@@ -12,6 +12,7 @@ import { YoloSessionBar } from "../access-grant/YoloSessionPill.js";
 import { useOptionalSessionDiff } from "../diff/SessionDiffContext.js";
 import { FooterSegmentSlot } from "../extension-ui/FooterSegmentSlot.js";
 import { InlineRenameInput } from "../primitives/InlineRenameInput.js";
+import { useOptionalThemeContext } from "../settings/ThemeProvider.js";
 // FlowLaunchDialog removed: flow launching is owned entirely by
 // flows-plugin's command-route claims (/flows, /flows:new, etc.) and
 // SessionFlowActionsClaim. See change: pluginize-flows-via-registry.
@@ -163,6 +164,8 @@ function MobileHeader({ session, showBack, onBack, isRenaming, onConfirmRename, 
 /** Type for mobile action props to keep interface clean */
 type SessionHeaderMobileActions = NonNullable<Props["mobileActions"]>;
 
+const META_PILL = "whitespace-nowrap shrink-0 rounded-full border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-2 py-0.5 text-[11px] tabular-nums text-[var(--text-tertiary)]";
+
 export function SessionHeader({ hideLayoutSwitch = false, session, state, onRename, showBack, onBack, mobileActions, hasFileChanges, onOpenDiffView, onRefresh, onOpenExtensionModulePicker, onResume, allTags, onSetTags, onSeekToCard, contextUsage, showContextRing = true, renderViewMenu }: Props) {
   const [isRenaming, setIsRenaming] = useState(false);
   const [tagEditSignal, setTagEditSignal] = useState(0);
@@ -170,6 +173,7 @@ export function SessionHeader({ hideLayoutSwitch = false, session, state, onRena
   const restoreFocusRef = useRef(false);
   const wasRenamingRef = useRef(false);
   const isMobile = useMobile();
+  const theme = useOptionalThemeContext();
   // Flow launcher button + dialogs removed: flow management is owned by
   // flows-plugin's command-route claims and SessionFlowActionsClaim.
   // See change: pluginize-flows-via-registry.
@@ -246,12 +250,14 @@ export function SessionHeader({ hideLayoutSwitch = false, session, state, onRena
   }
 
   const displayName = getSessionDisplayName(session);
+  const dark = theme?.resolved === "dark";
+  const themeLabel = dark ? i18nT("common.themeLight", undefined, "Light") : i18nT("common.themeDark", undefined, "Dark");
 
   // Desktop: restore the original single-row header. Back → title → view
   // switch (Chat / Research workbench / Agents / Files) → reveal → pi version
   // → footer segments → vault → tags, with compact secondary controls trailing.
   return (
-    <div className="@container workspace-session-header relative z-popover border-b border-[var(--border-primary)] flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2 text-sm" onKeyDown={onHeaderKeyDown} data-testid="session-header" data-tour="G-session-header">
+    <div className="@container workspace-session-header relative z-popover border-b border-[var(--border-primary)] flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2 text-sm" onKeyDown={onHeaderKeyDown} data-testid="session-header" data-tour="G-session-header" data-workspace-palette={theme?.themeName}>
       <YoloSessionBar cwd={session.cwd} />
       {showBack && onBack && (
         <button
@@ -304,7 +310,7 @@ export function SessionHeader({ hideLayoutSwitch = false, session, state, onRena
         </span>
       ) : (
         session.piVersion && (
-          <span className="whitespace-nowrap shrink-0 text-[var(--text-muted)]" title="pi version" data-testid="session-header-pi-version">
+          <span className={META_PILL} title="pi version" data-testid="session-header-pi-version">
             pi {session.piVersion}
           </span>
         )
@@ -319,8 +325,7 @@ export function SessionHeader({ hideLayoutSwitch = false, session, state, onRena
           {session.openspecPhase && <TagChip label={session.openspecPhase} variant="exec" />}
         </>
       )}
-      <span className="flex-1 min-w-0" />
-      <div className="flex flex-wrap items-center gap-2 shrink-0" data-testid="session-header-trailing">
+      <div className="ml-auto flex flex-wrap items-center gap-1.5 shrink-0 max-w-full" data-testid="session-header-trailing">
         {(session.uiModules?.length ?? 0) > 0 && onOpenExtensionModulePicker && (
           <button
             type="button"
@@ -364,11 +369,22 @@ export function SessionHeader({ hideLayoutSwitch = false, session, state, onRena
             startedAt={session.startedAt}
             lastActivityAt={session.lastActivityAt}
             ended={session.status === "ended"}
-            className="whitespace-nowrap shrink-0 text-[var(--text-muted)]"
+            className={META_PILL}
           />
         )}
         <WorkspaceBillingControls sessionId={session.id} sessionStatus={session.status} />
         {renderViewMenu?.({ iconOnly: false })}
+        {theme && (
+          <button
+            type="button"
+            className="focus-ring inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-text)]"
+            title={themeLabel}
+            aria-label={themeLabel}
+            onClick={() => theme.setPreference(dark ? "light" : "dark")}
+          >
+            <Icon path={dark ? mdiWeatherSunny : mdiWeatherNight} size={0.7} />
+          </button>
+        )}
       </div>
       {/* Flow picker + launch dialog removed; owned by flows-plugin
           command-route claims (/flows, /flows:new, /flows:edit,

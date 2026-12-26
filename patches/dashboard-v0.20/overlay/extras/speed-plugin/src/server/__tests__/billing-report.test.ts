@@ -303,4 +303,76 @@ describe("monthly billing report", () => {
     );
     expect(read).not.toHaveBeenCalled();
   });
+  it("applies ChongChe peak/off-peak factors and retired 2026-12 fallback rates", async () => {
+    await fs.writeFile(
+      path.join(home, ".pi/agent/models.json"),
+      JSON.stringify({
+        providers: {
+          cliproxy: {
+            models: [
+              {
+                id: "cc-deepseek-v4.1-flash-1214[1m]",
+                cost: { input: 0.2, output: 0.8, cacheRead: 0.01, cacheWrite: 0 },
+              },
+            ],
+          },
+        },
+      }),
+    );
+    const usageTurn = (
+      id: string,
+      timestamp: string,
+      model: string,
+      usage: { input: number; output: number; cacheRead: number; cacheWrite: number },
+    ) => ({
+      type: "message",
+      id,
+      timestamp,
+      message: {
+        role: "assistant",
+        provider: "cliproxy",
+        model,
+        timestamp: Date.parse(timestamp) - 1000,
+        usage,
+      },
+    });
+    await save("work/2026_cc.jsonl", "cc", "/project", [
+      usageTurn("peak", "2026-12-25T10:00:00+08:00", "cc-deepseek-v4.1-flash-1214[1m]", {
+        input: 1_000_000,
+        output: 1_000_000,
+        cacheRead: 1_000_000,
+        cacheWrite: 0,
+      }),
+      usageTurn("off", "2026-12-25T20:00:00+08:00", "cc-deepseek-v4.1-flash-1214[1m]", {
+        input: 1_000_000,
+        output: 1_000_000,
+        cacheRead: 1_000_000,
+        cacheWrite: 0,
+      }),
+      usageTurn("glm", "2026-12-25T10:00:00+08:00", "cc-glm-5.3-flash[1m]", {
+        input: 1_000_000,
+        output: 1_000_000,
+        cacheRead: 1_000_000,
+        cacheWrite: 0,
+      }),
+      usageTurn("qwen", "2026-12-25T10:00:00+08:00", "OC-qwen3.8-flash[1m]", {
+        input: 1_000_000,
+        output: 1_000_000,
+        cacheRead: 1_000_000,
+        cacheWrite: 1_000_000,
+      }),
+    ]);
+    const report = await reader.getBillingReport("2026-12");
+    expect(report.billing.complete).toBe(true);
+    expect(report.billing.unpricedTurns).toBe(0);
+    const byModel = new Map(
+      report.billing.modelBreakdown.map((m) => [m.model, m.cost]),
+    );
+    // peak (0.2+0.8+0.01=1.01) + offPeak (0.1+0.4+0.002=0.502) = 1.512
+    expect(byModel.get("cc-deepseek-v4.1-flash-1214")).toBeCloseTo(1.512, 10);
+    // glm-5.3-flash 1x: 0.8+2.8+0.23 = 3.83
+    expect(byModel.get("cc-glm-5.3-flash")).toBeCloseTo(3.83, 10);
+    // qwen3.8-flash 1x: 0.8+2.7+0.1+1.25 = 4.85
+    expect(byModel.get("oc-qwen3.8-flash")).toBeCloseTo(4.85, 10);
+  });
 });

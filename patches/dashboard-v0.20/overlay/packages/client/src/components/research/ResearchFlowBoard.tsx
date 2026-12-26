@@ -1,21 +1,21 @@
 import { useEscapeDismiss } from "@blackbelt-technology/pi-dashboard-client-utils/escape-stack";
 import { useSessionStatsSnapshots, type BillingSummary, type SessionStatsTarget } from "@blackbelt-technology/pi-dashboard-speed-plugin";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { researchStatusLabel } from "./ResearchAgentDetail.js";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { formatDuration, researchStatusLabel } from "./ResearchAgentDetail.js";
 import { ResearchBlackboardView } from "./ResearchBlackboardView.js";
 import { ResearchCommExplorer } from "./ResearchCommExplorer.js";
-import { buildDisplayCommunications } from "./ResearchCommunicationFeed.js";
+import { buildDisplayCommunications, shortResearchModel, type DisplayCommItem } from "./ResearchCommunicationFeed.js";
 import { ResearchFlowCanvas, type FlowFocusRequest } from "./ResearchFlowCanvas.js";
-import { FlowAgentCard, FlowDetail, flowStatusKey, flowStatusText, type FlowHighlight } from "./ResearchFlowCards.js";
-import { FlowTime } from "./ResearchFlowPanels.js";
-import { buildPlanLabelLookups, cleanTaskHeadline, readableLabel } from "./research-agent-labels.js";
+import { costLabel, FlowAgentCard, FlowDetail, FlowSummary, FlowTaskTarget, flowStatusKey, flowStatusText, subagentGroup, subagentGroups, type FlowHighlight } from "./ResearchFlowCards.js";
+import { FlowEvidence, FlowTime } from "./ResearchFlowPanels.js";
+import { buildPlanLabelLookups, cleanTaskHeadline, isSupervisionExternalWait, readableLabel } from "./research-agent-labels.js";
 import { isSupervisorRole, routerFlowNode, taskKey } from "./research-flow-data.js";
 import {
   buildFlowPartitions, filterCommunicationsForScope, flowAgentLabel, flowAttachments, flowCommunicationPairs,
   flowEdgePairKey, flowPeerLinks, flowSupervisors, isFlowAgentExited, isFlowAgentRunning, isFlowPartitionActive,
   recentFlowSubagents, scopeFlowPartitions, type FlowAgent, type FlowEdge, type FlowPartition,
 } from "./research-flow-graph.js";
-import { FLOW_LAYOUTS, type FlowLayoutMode, type Point } from "./research-flow-layout.js";
+import { clamp, FLOW_LAYOUTS, type FlowLayoutMode, type Point, type Rect, type Size } from "./research-flow-layout.js";
 import type { ResearchProjection } from "./research-projection.js";
 import type { CollaborationSnapshot } from "./use-research-collaboration.js";
 import "./research-flow-board.css";
@@ -30,6 +30,7 @@ interface Props {
   onOpenFile?: (path: string) => void;
   onOpenTodo?: (planId: string) => void;
   onOpenQueue?: () => void;
+  scheduleControls?: ReactNode;
   onRemoveSession?: (tenureId: string, sessionId: string, title: string) => void;
   highlightedPlanId?: string | null;
   stale?: boolean;
@@ -47,9 +48,9 @@ const panorama = "panorama";
 function loadLayout(): FlowLayoutMode {
   try {
     const mode = localStorage.getItem(layoutKey);
-    if (mode === "tb" || mode === "lanes") return mode;
+    if (mode === "lr" || mode === "tb" || mode === "lanes") return mode;
   } catch { /* The layout still works when storage is unavailable. */ }
-  return "lr";
+  return "tb";
 }
 
 function planChoice(partition: FlowPartition) {
@@ -57,15 +58,43 @@ function planChoice(partition: FlowPartition) {
   return partition.tenure?.status === "historical" ? `历史批次 ${partition.tenure.ordinal} · ${title}` : title;
 }
 
-function PlanDropdown({ partitions, currentMainPartitions, scope, selected, visible, language, onSelect, focusTask, onOpenTodo }: {
-  partitions: FlowPartition[]; currentMainPartitions: FlowPartition[]; scope: FlowPartition[]; selected: string; visible: boolean; language: "en" | "zh";
-  onSelect: (id: string) => void; focusTask: (agent: FlowAgent) => void; onOpenTodo?: Props["onOpenTodo"];
-}) {
+function useFlowPopover(visible: boolean) {
   const id = useId();
   const anchor = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const expanded = visible && open;
+  const shortcut = useRef<HTMLButtonElement>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  useEscapeDismiss(expanded, () => { setOpen(false); (opener.current ?? trigger.current)?.focus(); });
+  useEffect(() => { if (!visible) setOpen(false); }, [visible]);
+  useEffect(() => {
+    if (!expanded) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !anchor.current?.contains(event.target) && !shortcut.current?.contains(event.target)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [expanded]);
+
+  useLayoutEffect(() => {
+    if (expanded && shortcut.current && opener.current === shortcut.current) {
+      anchor.current?.querySelector<HTMLInputElement>(".research-quota-input")?.focus();
+    }
+  }, [expanded]);
+
+  function toggle(button: HTMLButtonElement) {
+    opener.current = button;
+    setOpen(value => !value);
+  }
+  return { id, anchor, trigger, shortcut, expanded, setOpen, toggle };
+}
+
+function PlanDropdown({ partitions, currentMainPartitions, scope, selected, visible, language, onSelect, focusTask, onOpenTodo }: {
+  partitions: FlowPartition[]; currentMainPartitions: FlowPartition[]; scope: FlowPartition[]; selected: string; visible: boolean; language: "en" | "zh";
+  onSelect: (id: string) => void; focusTask: (agent: FlowAgent) => void; onOpenTodo?: Props["onOpenTodo"];
+}) {
+  const { id, anchor, trigger, expanded, setOpen } = useFlowPopover(visible);
   const all = selected === panorama;
   const currentOnly = selected === currentMain;
   const multi = all || currentOnly;
@@ -76,23 +105,12 @@ function PlanDropdown({ partitions, currentMainPartitions, scope, selected, visi
     ? `当前主控全部分发${currentTotal ? ` (Plan1${currentTotal > 1 ? `–${currentTotal}` : ""})` : ""}`
     : all ? `全部轮次全景${total ? ` (Plan1${total > 1 ? `–${total}` : ""})` : ""}`
       : current.wave ? `${planChoice(current)} (${current.wave.completed}/${current.wave.effectiveTotal})`
-        : current.tenure?.status === "historical" ? planChoice(current) : "选择轮次";
+        : planChoice(current);
   const todoPlanId = scope.find(partition => partition.wave)?.wave?.plan.id;
   const tasks = scope.flatMap(partition => {
     const agents = partition.agents.filter(agent => agent.taskId);
     return agents.length ? [{ partition, agents }] : [];
   });
-  useEscapeDismiss(expanded, () => { setOpen(false); trigger.current?.focus(); });
-  useEffect(() => { if (!visible) setOpen(false); }, [visible]);
-  useEffect(() => {
-    if (!expanded) return;
-    const dismiss = (event: PointerEvent) => {
-      if (event.target instanceof Node && !anchor.current?.contains(event.target)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", dismiss);
-    return () => document.removeEventListener("pointerdown", dismiss);
-  }, [expanded]);
-
   function choose(next: string) {
     setOpen(false);
     onSelect(next);
@@ -130,7 +148,7 @@ function PlanDropdown({ partitions, currentMainPartitions, scope, selected, visi
             const text = flowAgentLabel(agent);
             return <li key={agent.id}>
               {multi && index === 0 && <div className="flow-task-group">{planChoice(partition)}</div>}
-              <button type="button" className="flow-task-option" data-status={status} title={text} aria-label={text}
+              <button type="button" className="flow-task-option" data-status={status} title={agent.detail || text} aria-label={text}
                 style={{ paddingInlineStart: 8 + 9 * Math.min(4, Math.max(0, (agent.code?.split(".").length ?? 2) - 2)) }}
                 onClick={() => { setOpen(false); focusTask(agent); }}>
                 <span className="flow-task-symbol" aria-hidden="true">{flowStatusText[status][1]}</span>
@@ -145,21 +163,157 @@ function PlanDropdown({ partitions, currentMainPartitions, scope, selected, visi
   </div>;
 }
 
+function messagePair(row: DisplayCommItem) {
+  return flowEdgePairKey(row.fromId || row.fromFullLabel, row.isBroadcast ? "broadcast" : row.toId || row.toFullLabel);
+}
+
+function CommunicationPreview({ agent, rows, trigger, card, view, close, open, onOpenFile }: {
+  agent: FlowAgent; rows: DisplayCommItem[]; trigger: HTMLButtonElement; card: Rect; view: Size;
+  close: () => void; open: (pair: string) => void; onOpenFile?: Props["onOpenFile"];
+}) {
+  const panel = useRef<HTMLElement>(null);
+  const [choice, setChoice] = useState(() => messagePair(rows[0]!));
+  const pairs = new Map<string, DisplayCommItem[]>();
+  for (const row of rows) {
+    const key = messagePair(row);
+    if (!pairs.has(key)) pairs.set(key, []);
+    pairs.get(key)!.push(row);
+  }
+  const pair = pairs.has(choice) ? choice : messagePair(rows[0]!);
+  const messages = pairs.get(pair)!.reverse();
+  const self = agent.sessionId ?? agent.id;
+  const shortName = (id: string, fallback: string) => {
+    if (id === "router" || id === "research-router") return "路由";
+    if (id === self) return agent.kind === "main" ? "主控" : agent.code || agent.title;
+    return fallback;
+  };
+  const before = card.x - 8, after = card.x + card.width + 8;
+  const left = before > view.width - after;
+  const width = Math.min(306, Math.max(224, Math.max(before, view.width - after) - 6), Math.max(0, view.width - 12));
+  const height = Math.min(320, Math.max(0, view.height - 12));
+  function dismiss() {
+    close();
+    trigger.focus({ preventScroll: true });
+  }
+  useEscapeDismiss(true, dismiss);
+  useEffect(() => {
+    panel.current?.focus({ preventScroll: true });
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !panel.current?.contains(event.target) && !trigger.contains(event.target)) close();
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [trigger, close]);
+  return <section className="flow-preview z-popover" aria-label="通信预览" ref={panel} tabIndex={-1}
+    style={{ width, height, left: clamp(left ? before - width : after, 6, view.width - width - 6),
+      top: clamp(card.y, 6, view.height - height - 6), transformOrigin: left ? "right top" : "left top" }}>
+    <header><strong className="flow-ellipsis">{flowAgentLabel(agent)} · 对话</strong>
+      <button type="button" aria-label="关闭对话" onClick={dismiss}>×</button>
+    </header>
+    {pairs.size > 1 && <div className="flow-pair-options" role="group" aria-label="切换对话">
+      {[...pairs].map(([key, items]) => {
+        const first = items[0]!;
+        return <button type="button" className="flow-ellipsis" key={key} aria-pressed={key === pair}
+          title={`${first.fromFullLabel} ⇄ ${first.toFullLabel}`} onClick={() => setChoice(key)}>
+          {shortName(first.fromId, first.fromLabel)} ⇄ {first.isBroadcast ? first.toLabel : shortName(first.toId, first.toLabel)}
+        </button>;
+      })}
+    </div>}
+    <div className="flow-preview-stream" key={pair}>
+      {messages.map(row => <div key={row.id} data-outgoing={row.fromId === self}>
+        <small><FlowTime value={row.createdAt} /> · {shortName(row.fromId, row.fromLabel)} → {row.isBroadcast ? row.toLabel : shortName(row.toId, row.toLabel)}</small>
+        <p title={row.fullSummary}>{row.brief}</p>
+        <FlowEvidence paths={row.evidence} onOpen={onOpenFile} />
+      </div>)}
+    </div>
+    <button type="button" className="flow-preview-open" onClick={() => open(pair)}>在通信面板打开 →</button>
+  </section>;
+}
+
+const SubagentRail = memo(function SubagentRail({ subagents, agents, parent, setParent, close, sessionCosts, onOpenSession, inert }: {
+  inert: boolean;
+  subagents: Map<string, FlowAgent[]>; agents: Map<string, FlowAgent>; parent: string; setParent: (value: string) => void;
+  close: () => void; sessionCosts?: Props["sessionCosts"]; onOpenSession: Props["onOpenSession"];
+}) {
+  const [status, setStatus] = useState("");
+  const all = [...subagents.values()].flat();
+  const runs = (subagents.get(parent) ?? all).filter(run => !status || subagentGroup(run) === status);
+  const now = new Date().toISOString();
+  useEscapeDismiss(true, close);
+  return <aside className="flow-sub-rail" aria-label="子任务" inert={inert}>
+    <header><strong>子任务 · {runs.length} / {all.length}</strong>
+      <button type="button" aria-label="关闭子任务" onClick={close}>×</button>
+    </header>
+    <div className="flow-sub-filters">
+      <select aria-label="父节点" value={parent} onChange={event => setParent(event.target.value)}>
+        <option value="">全部父节点</option>
+        {[...subagents.keys()].map(id => <option key={id} value={id}>{flowAgentLabel(agents.get(id)!)}</option>)}
+      </select>
+      <select aria-label="任务状态" value={status} onChange={event => setStatus(event.target.value)}>
+        <option value="">全部状态</option>
+        {Object.entries(subagentGroups).map(([key, name]) => key === "cancelled" && !all.some(run => run.tone === "cancelled")
+          ? null : <option key={key} value={key}>{name}</option>)}
+      </select>
+    </div>
+    <div className="flow-sub-list" key={JSON.stringify([parent, status])}>
+      {!runs.length && <p className="flow-empty">没有符合条件的子任务。</p>}
+      {Object.entries(subagentGroups).map(([key, name]) => {
+        const group = runs.filter(run => subagentGroup(run) === key);
+        if (!group.length) return null;
+        return <section key={key} data-status={key}>
+          <h3>{name} · {group.length}</h3>
+          {group.map(run => {
+            const owner = agents.get(run.parentId!)!;
+            const session = run.sessionId ?? run.childSessionId;
+            const model = run.model || run.requestedModel;
+            const duration = formatDuration(run.startedAt, run.endedAt || (key === "running" ? now : undefined));
+            return <details className="flow-sub-row" key={run.id} data-status={flowStatusKey[run.tone]}>
+              <summary title={run.detail || run.title}>
+                <span className="flow-sub-head"><span className="flow-dot" aria-hidden="true" />
+                  <small title={flowAgentLabel(owner)}>{owner.code || owner.role}</small>
+                  <strong className="flow-ellipsis" title={run.detail || run.title}>{run.title}</strong>
+                </span>
+                <span className="flow-sub-meta">
+                  <span className="flow-ellipsis" title={model ?? undefined}>{model ? shortResearchModel(model) : "—"}</span>
+                  <FlowTaskTarget agent={run} />
+                  {run.tone === "blocked" ? run.status : null}
+                  <span>{duration ?? "—"}</span><span>{costLabel(session ? sessionCosts?.[session] : undefined)}</span>
+                </span>
+              </summary>
+              <p>{run.summary}</p>
+              {run.detail && <details><summary>原始任务范围</summary><p>{run.detail}</p></details>}
+              {session && <button type="button" className="flow-button" onClick={() => onOpenSession(session)}>进入会话 ↗</button>}
+            </details>;
+          })}
+        </section>;
+      })}
+    </div>
+  </aside>;
+});
+
 export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitles, sessionCosts, onOpenSession,
-  onOpenFile, onOpenTodo, onOpenQueue, onRemoveSession, highlightedPlanId, stale = false, visible = true }: Props) {
+  onOpenFile, onOpenTodo, onOpenQueue, scheduleControls, onRemoveSession, highlightedPlanId, stale = false, visible = true }: Props) {
   const id = useId();
   const [view, setView] = useState<View>("topology");
   const [mode, setMode] = useState(loadLayout);
   const [language, setLanguage] = useState<"en" | "zh">("en");
   const [choice, setChoice] = useState<string>();
   const [selected, setSelected] = useState<string>();
+  const schedule = useFlowPopover(visible);
+  const diagnosis = useFlowPopover(visible && Boolean(snapshot.supervision?.enabled));
+  const [summaryId, setSummaryId] = useState<string>();
   const [hovered, setHovered] = useState<string>();
   const [focusRequest, setFocusRequest] = useState<FlowFocusRequest>();
   const [collapsedChildren, setCollapsedChildren] = useState<ReadonlySet<string>>(new Set());
   const [showSubs, setShowSubs] = useState(false);
   const [subOverrides, setSubOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [showPeers, setShowPeers] = useState(true);
-  const [commsFocus, setCommsFocus] = useState<string>();
+  const [commsFocus, setCommsFocus] = useState<{ agentId: string; pair?: string }>();
+  const [preview, setPreview] = useState<{ id: string; trigger: HTMLButtonElement }>();
+  const [railParent, setRailParent] = useState<string>();
+  const closePreview = useCallback(() => setPreview(undefined), []);
+  const closeRail = useCallback(() => setRailParent(undefined), []);
+  const workspace = useRef<HTMLDivElement>(null);
   const { executions } = projection;
   const partitions = useMemo(() => buildFlowPartitions(snapshot, executions, sessionTitles, objective, stale), [snapshot, executions, sessionTitles, objective, stale]);
   const activePartition = partitions.find(partition => partition.id === choice) ?? partitions[0]!;
@@ -188,6 +342,7 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
   const agents = useMemo(() => new Map([router, ...supervisors, ...displayScope.flatMap(partition => partition.agents)].map(agent => [agent.id, agent])), [displayScope, router, supervisors]);
   const { children, subagents } = useMemo(() => flowAttachments(displayScope), [displayScope]);
   const visibleSubagents = useMemo(() => new Map([...subagents].map(([parent, runs]) => [parent, recentFlowSubagents(runs)])), [subagents]);
+  const multiCount = [...agents.values()].filter(agent => agent.kind === "multi").length;
   const subCount = [...subagents.values()].reduce((sum, runs) => sum + runs.length, 0);
   const subagentsOpen = (parent: string) => subOverrides.get(parent) ?? showSubs;
   const inputs = useMemo(() => {
@@ -244,14 +399,21 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
   }, [allSupervisors, partitions]);
   const communications = useMemo(() => buildDisplayCommunications(snapshot.communications ?? noRecords, agentLabels).reverse(),
     [snapshot.communications, agentLabels]);
+  const controls = useMemo(() => [router, ...supervisors], [router, supervisors]);
   const scopedCommunications = useMemo(() => choice === panorama
     ? communications
-    : filterCommunicationsForScope(communications, snapshot.communications ?? noRecords, displayScope, supervisors),
-  [choice, communications, snapshot.communications, displayScope, supervisors]);
-  const peers = useMemo(() => flowPeerLinks(displayScope, scopedCommunications.filter(row => row.isPeer),
-    snapshot.communications ?? noRecords, supervisors), [displayScope, scopedCommunications, snapshot.communications, supervisors]);
+    : filterCommunicationsForScope(communications, snapshot.communications ?? noRecords, displayScope, controls),
+  [choice, communications, snapshot.communications, displayScope, controls]);
+  const peers = useMemo(() => flowPeerLinks(displayScope, scopedCommunications,
+    snapshot.communications ?? noRecords, controls), [displayScope, scopedCommunications, snapshot.communications, controls]);
   const commPairs = useMemo(() => flowCommunicationPairs(displayScope, scopedCommunications,
-    snapshot.communications ?? noRecords, supervisors), [displayScope, scopedCommunications, snapshot.communications, supervisors]);
+    snapshot.communications ?? noRecords, controls), [displayScope, scopedCommunications, snapshot.communications, controls]);
+  const focusedRows = commsFocus ? peers.related.get(commsFocus.agentId) ?? noRecords : scopedCommunications;
+  const previewRows = preview && peers.related.get(preview.id);
+  useLayoutEffect(() => {
+    // The explorer owns its selected thread. Activate its sole filtered pair on entry.
+    if (commsFocus?.pair) workspace.current?.querySelector<HTMLButtonElement>(".flow-comm-thread:not(.flow-comm-timeline)")?.click();
+  }, [commsFocus]);
   const edges = useMemo<FlowEdge[]>(() => {
     const partitionByAgent = new Map<string, FlowPartition>();
     const activePartitions = new Map<string, boolean>();
@@ -281,6 +443,7 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
         to: partition.main.id,
         kind: "route",
         active: Boolean(activePartitions.get(partition.id)),
+        pigeon: Boolean(activePartitions.get(partition.id)),
       })),
       ...supervisors.flatMap(supervisor => displayScope
         .filter(partition => !supervisor.tenureId || !partition.tenure?.id || partition.tenure.id === supervisor.tenureId)
@@ -315,7 +478,7 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
       }) : []),
     ];
   }, [displayScope, agents, router.id, supervisors, peers.edges, commPairs, showPeers]);
-  const focusId = hovered ?? selected ?? focusRequest?.id;
+  const focusId = hovered ?? summaryId;
   const detail = visible && selected ? agents.get(selected) : undefined;
   const billingTargets = useMemo<SessionStatsTarget[]>(() => {
     if (!visible) return [];
@@ -349,7 +512,12 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
   const tabLabels = { topology: "拓扑", blackboard: `黑板 ${snapshot.blackboard?.counts?.total ?? entries.length}`, comms: `通信 ${scopedCommunications.length}` };
 
   function switchView(next: View) {
+    closePreview();
+    closeRail();
     setView(next);
+    schedule.setOpen(false);
+    diagnosis.setOpen(false);
+    setSummaryId(undefined);
     setSelected(undefined);
     setHovered(undefined);
     setCommsFocus(undefined);
@@ -371,6 +539,10 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
 
   useEffect(() => {
     setChoice(undefined);
+    setSummaryId(undefined);
+    closePreview();
+    closeRail();
+    setCommsFocus(undefined);
     setSelected(undefined);
     setHovered(undefined);
     setFocusRequest(undefined);
@@ -382,6 +554,8 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
   useEffect(() => { if (highlighted) selectPlan(highlighted); }, [highlighted]);
   useEffect(() => {
     if (!visible) {
+      closePreview();
+      closeRail();
       setSelected(undefined);
       setHovered(undefined);
     }
@@ -392,6 +566,7 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
     for (let parent = agent.parentId; parent; parent = scopedAgents.get(parent)?.parentId) ancestors.add(parent);
     setCollapsedChildren(previous => new Set([...previous].filter(parent => !ancestors.has(parent))));
     setHovered(undefined);
+    setSummaryId(agent.id);
     setFocusRequest({ id: agent.id });
   }
 
@@ -435,13 +610,28 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
     onOpenSession(sessionId);
   }
 
-  function openComms(agentId: string) {
+  function openComms(agentId: string, pair?: string) {
     switchView("comms");
-    setCommsFocus(agentId);
+    setCommsFocus({ agentId, pair });
+  }
+
+  function inspect(nodeId: string) {
+    setHovered(undefined);
+    setFocusRequest(undefined);
+    setSummaryId(nodeId);
+    setSelected(nodeId);
+  }
+
+  function inspectWire(edge: FlowEdge) {
+    const other = agents.get(edge.to);
+    const row = peers.related.get(edge.from)?.find(item => item.highlightIds.includes(other?.sessionId ?? edge.to));
+    if (row) openComms(edge.from, messagePair(row));
+    else inspect(edge.kind === "route" || edge.kind === "supervise" ? edge.from : edge.to);
   }
 
   function costOf(agent: FlowAgent) {
-    return agent.sessionId ? sessionCosts?.[agent.sessionId] : undefined;
+    const session = agent.sessionId ?? agent.childSessionId;
+    return session ? sessionCosts?.[session] : undefined;
   }
 
   function billingOf(agent: FlowAgent) {
@@ -451,9 +641,10 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
   function renderAgent(agent: FlowAgent, point: Point, highlight: FlowHighlight) {
     const childCount = children.get(agent.id)?.filter(child => child.familyId !== child.id).length ?? 0;
     return <FlowAgentCard key={agent.id} agent={agent} point={point} cost={costOf(agent)} billing={billingOf(agent)} language={language}
-      highlight={highlight} selected={selected === agent.id} childCount={childCount} childrenOpen={!collapsedChildren.has(agent.id)}
-      subagentCount={subagents.get(agent.id)?.length ?? 0} subagentsOpen={subagentsOpen(agent.id)}
-      peerCount={peers.related.get(agent.id)?.length ?? 0} inspect={setSelected} onOpenSession={enterSession} onHover={setHovered}
+      highlight={highlight} selected={summaryId === agent.id} onSelect={setSummaryId} childCount={childCount} childrenOpen={!collapsedChildren.has(agent.id)}
+      runs={subagents.get(agent.id) ?? noAgents} subagentsOpen={subagentsOpen(agent.id)}
+      railOpen={railParent === agent.id} commsOpen={preview?.id === agent.id}
+      peerCount={peers.related.get(agent.id)?.length ?? 0} inspect={inspect} onOpenSession={enterSession} onHover={setHovered}
       onToggleChildren={parent => {
         setCollapsedChildren(previous => {
           const next = new Set(previous);
@@ -463,20 +654,23 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
         setFocusRequest(undefined);
       }}
       onToggleSubagents={parent => setSubOverrides(previous => new Map(previous).set(parent, !(previous.get(parent) ?? showSubs)))}
-      onOpenComms={openComms} />;
+      onToggleRail={() => { closePreview(); setRailParent(railParent === agent.id ? undefined : agent.id); }}
+      onOpenComms={trigger => setPreview(preview?.id === agent.id ? undefined : { id: agent.id, trigger })} />;
   }
 
   const supervision = snapshot.supervision?.enabled ? snapshot.supervision : null;
+  const supervisionExternalWait = isSupervisionExternalWait(supervision);
   const supervisionAlert = supervision?.status === "stalled" || supervision?.status === "escalated";
   const supervisionSummary = supervision
     ? [...new Set([
       supervision.diagnosis?.summary?.trim(),
       (supervision.status === "stalled" || supervision.fused) ? supervision.fusedReason?.trim() : undefined,
-      supervision.status === "waiting_external" && !supervision.diagnosis?.summary?.trim() ? supervision.externalWaitReason?.trim() : undefined,
+      supervisionExternalWait && !supervision.diagnosis?.summary?.trim() ? supervision.externalWaitReason?.trim() : undefined,
     ].filter((text): text is string => Boolean(text)))].join(" · ") || null
     : null;
   const detailSubs = detail ? visibleSubagents.get(detail.id) ?? noAgents : noAgents;
-  return <section className="research-flow-board" data-testid="research-flow-board" data-layout={mode}>
+  const summary = view === "topology" ? agents.get(summaryId ?? "") ?? (supervision ? undefined : activePartition.main) : undefined;
+  return <section className="research-flow-board" data-testid="research-flow-board" data-layout={mode} data-hovering={Boolean(hovered)}>
     <div className="flow-topbar" inert={Boolean(detail)}>
       <div className="flow-tabs" role="tablist" aria-label="科研协作视图">
         {tabs.map((tab, index) => <button type="button" key={tab} id={`${id}-${tab}`} role="tab" aria-controls={`${id}-panel`}
@@ -490,90 +684,129 @@ export function ResearchFlowBoard({ snapshot, projection, objective, sessionTitl
             event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
           }}>{tabLabels[tab]}</button>)}
       </div>
-      <div className="flow-actions">
-        {view === "topology" && <>
-          <button type="button" className="flow-button" aria-pressed={showSubs} disabled={!subCount}
-            onClick={() => { setShowSubs(!showSubs); setSubOverrides(new Map()); }}>
-            {showSubs ? "隐藏" : "显示"} Subagent ({subCount})
-          </button>
-          <button type="button" className="flow-button" aria-pressed={showPeers} onClick={() => setShowPeers(!showPeers)}>⇄ 同级通信</button>
-        </>}
-        {onOpenQueue && <button type="button" className="flow-button" aria-haspopup="dialog" onClick={() => onOpenQueue()}>队列管理</button>}
-      </div>
-    </div>
-    {(view === "topology" || view === "comms") && <div className="flow-toolbar" inert={Boolean(detail)}>
-      <PlanDropdown partitions={partitions} currentMainPartitions={currentMainPartitions} scope={scope}
-        selected={choice === panorama ? panorama : choice === currentMain ? currentMain : activePartition.id}
-        visible={visible} language={language}
-        onSelect={next => selectPlan(next, view === "comms")}
-        focusTask={agent => { switchView("topology"); focusTask(agent); }}
-        onOpenTodo={onOpenTodo} />
-      <button type="button" className="flow-button" aria-pressed={choice === currentMain}
-        title="仅显示当前主 Agent 的完整派发历史（排除历史主 Agent）"
-        onClick={() => selectPlan(choice === currentMain ? activePartition.id : currentMain, view === "comms")}>
-        仅当前主控
-      </button>
-      {view === "topology" ? <>
-        <div className="flow-layouts" role="group" aria-label="拓扑布局">
-          {FLOW_LAYOUTS.map(([key, label]) => <button type="button" key={key} className="flow-button"
-            aria-pressed={mode === key} onClick={() => changeMode(key)}>{label}</button>)}
-        </div>
-        <button type="button" className="flow-button flow-language" aria-pressed={language === "zh"} title="切换状态标签语言"
-          onClick={() => setLanguage(language === "en" ? "zh" : "en")}>
-          <span data-active={language === "en"}>EN</span> / <span data-active={language === "zh"}>中文</span>
+      {view !== "blackboard" &&
+        <PlanDropdown partitions={partitions} currentMainPartitions={currentMainPartitions} scope={scope}
+          selected={choice === panorama ? panorama : choice === currentMain ? currentMain : activePartition.id}
+          visible={visible} language={language}
+          onSelect={next => selectPlan(next, view === "comms")}
+          focusTask={agent => { switchView("topology"); focusTask(agent); }}
+          onOpenTodo={onOpenTodo} />}
+      <div ref={schedule.anchor} className="flow-schedule">
+        <button type="button" ref={schedule.trigger} className="flow-button" aria-label="调度与视图"
+          aria-expanded={schedule.expanded} aria-controls={schedule.id} onClick={event => schedule.toggle(event.currentTarget)}>
+          <span aria-hidden="true">🎛</span>调度与视图 ▾
         </button>
-      </> : <span className="flow-scope-note">
+        <section id={schedule.id} className="flow-schedule-popover" aria-label="调度与视图" hidden={!schedule.expanded}>
+          <div className="flow-actions">
+            {view === "topology" && <>
+              <div className="flow-layouts" role="group" aria-label="拓扑布局">
+                {FLOW_LAYOUTS.map(([key, label]) => <button type="button" key={key} className="flow-button"
+                  aria-pressed={mode === key} onClick={() => changeMode(key)}>{label}</button>)}
+              </div>
+              <button type="button" className="flow-button flow-language" aria-pressed={language === "zh"} title="切换状态标签语言"
+                onClick={() => setLanguage(language === "en" ? "zh" : "en")}>
+                <span data-active={language === "en"}>EN</span> / <span data-active={language === "zh"}>中文</span>
+              </button>
+              <button type="button" className="flow-button" aria-pressed={showSubs} disabled={!subCount} title="在拓扑内显示或隐藏近期子任务"
+                onClick={() => { setShowSubs(!showSubs); setSubOverrides(new Map()); }}>
+                {showSubs ? "隐藏" : "显示"} Subagent ({subCount})
+              </button>
+              <button type="button" className="flow-button" aria-pressed={showPeers} onClick={() => setShowPeers(!showPeers)}>⇄ 同级通信</button>
+            </>}
+            {view !== "blackboard" &&
+              <button type="button" className="flow-button" aria-pressed={choice === currentMain}
+                title="仅显示当前主 Agent 的完整派发历史（排除历史主 Agent）"
+                onClick={() => selectPlan(choice === currentMain ? activePartition.id : currentMain, view === "comms")}>
+                仅当前主控
+              </button>}
+            {onOpenQueue && <button type="button" className="flow-button" aria-haspopup="dialog"
+              onClick={() => { schedule.setOpen(false); onOpenQueue(); }}>队列管理</button>}
+          </div>
+          {scheduleControls}
+        </section>
+      </div>
+      {view === "topology" && <>
+        <button type="button" className="flow-button" aria-expanded={railParent !== undefined} disabled={!subCount}
+          onClick={() => { closePreview(); setRailParent(railParent === undefined ? "" : undefined); }}>子任务 ({subCount})</button>
+        <small className="flow-counts">{multiCount} Multi · {subCount} Sub</small>
+      </>}
+    </div>
+    {(summary || supervision || view === "comms") && <div className="flow-statusbar" inert={Boolean(detail)}>
+      {summary && <FlowSummary agent={summary} language={language} cost={costOf(summary)} billing={billingOf(summary)}
+        inspect={inspect} onOpenSession={enterSession}
+        onOpenSubs={subagents.has(summary.id) ? () => { closePreview(); setRailParent(summary.id); } : undefined}
+        onOpenComms={peers.related.get(summary.id)?.length ? () => openComms(summary.id) : undefined} />}
+      {view === "comms" && <span className="flow-scope-note">
         {scopedCommunications.length < communications.length
           ? `已按拓扑范围筛选 · 显示 ${scopedCommunications.length} / ${communications.length} 条历史`
           : "已与拓扑范围同步"}
       </span>}
-    </div>}
-    {supervision && <div
-      className="flow-supervision-strip"
-      data-testid="research-supervision-strip"
-      data-status={supervision.status}
-      role={supervisionAlert ? "alert" : "note"}
-      aria-label="主线监督状态"
-      inert={Boolean(detail)}
-    >
-      <span className="flow-supervision-lead">主线监督</span>
-      <span className="flow-status flow-supervision-status" data-status={supervision.status}>
-        <span className="flow-dot" aria-hidden="true" />
-        {researchStatusLabel(supervision.status)}
-      </span>
-      {supervision.activeGoalHermes && <span className="flow-supervision-chip flow-supervision-goal">与 /goal 协同</span>}
-      {(supervision.status === "stalled" || supervision.fused) ? (
-        <span className="flow-supervision-chip flow-supervision-fuse">
-          已熔断{supervision.stallRounds > 0 ? ` · 停滞 ${supervision.stallRounds} 轮` : ""}
-        </span>
-      ) : supervision.stallRounds > 0 ? (
-        <span className="flow-supervision-chip">停滞 {supervision.stallRounds} 轮</span>
-      ) : null}
-      {supervision.status === "waiting_external" && supervision.externalWaitReason && supervision.externalWaitReason.trim() !== supervisionSummary && (
-        <span className="flow-supervision-chip flow-supervision-wait">{supervision.externalWaitReason}</span>
-      )}
-      {supervision.status === "waiting_external" && supervision.nextExternalCheckAt && (
-        <span className="flow-supervision-chip flow-supervision-wait">
-          下次复检 <FlowTime value={supervision.nextExternalCheckAt} />
-        </span>
-      )}
-      {supervisionSummary && <span className="flow-supervision-summary flow-ellipsis" title={supervisionSummary}>{supervisionSummary}</span>}
-      {supervision.supervisorSessionId && <button type="button" className="flow-button flow-supervision-locate"
-        onClick={() => locateSession(supervision.supervisorSessionId!)}>定位监督节点</button>}
+      {supervision && <div
+        ref={diagnosis.anchor}
+        className="flow-supervision-strip"
+        data-testid="research-supervision-strip"
+        data-status={supervision.status}
+        role={supervisionAlert ? "alert" : "note"}
+        aria-label="主线监督状态"
+      >
+        <button type="button" className="flow-supervision-status" ref={diagnosis.trigger}
+          aria-expanded={diagnosis.expanded} aria-controls={diagnosis.id} onClick={event => diagnosis.toggle(event.currentTarget)}>
+          <span className="flow-dot" aria-hidden="true" />
+          主线监督 · <span>{researchStatusLabel(supervisionExternalWait ? "waiting_external" : supervision.status)}</span> ▾
+        </button>
+        <div className="flow-supervision-info" id={diagnosis.id} hidden={!diagnosis.expanded}>
+          {supervision.activeGoalHermes && <span className="flow-supervision-chip flow-supervision-goal">与 /goal 协同</span>}
+          {(supervision.status === "stalled" || supervision.fused) ? (
+            <span className="flow-supervision-chip flow-supervision-fuse">
+              已熔断{supervision.stallRounds > 0 ? ` · 停滞 ${supervision.stallRounds} 轮` : ""}
+            </span>
+          ) : !supervisionExternalWait && supervision.stallRounds > 0 ? (
+            <span className="flow-supervision-chip">停滞 {supervision.stallRounds} 轮</span>
+          ) : null}
+          {supervisionExternalWait && supervision.externalWaitReason && supervision.externalWaitReason.trim() !== supervisionSummary && (
+            <span className="flow-supervision-chip flow-supervision-wait">{supervision.externalWaitReason}</span>
+          )}
+          {supervisionExternalWait && supervision.nextExternalCheckAt && (
+            <span className="flow-supervision-chip flow-supervision-wait">
+              下次复检 <FlowTime value={supervision.nextExternalCheckAt} />
+            </span>
+          )}
+          {supervisionSummary && <span className="flow-supervision-summary" title={supervisionSummary}>{supervisionSummary}</span>}
+          {!supervisionSummary && !supervision.activeGoalHermes && !supervision.stallRounds && !supervision.fused && !supervision.nextExternalCheckAt &&
+            <span>暂无诊断记录</span>}
+        </div>
+        {supervision.supervisorSessionId && <button type="button" className="flow-button flow-supervision-locate"
+          aria-label="定位监督节点" onClick={() => locateSession(supervision.supervisorSessionId!)}>定位<span>监督节点</span></button>}
+      </div>}
     </div>}
     <div className="flow-workspace" id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-${view}`}>
-      <div className="flow-workspace-content" inert={Boolean(detail)}>
+      <div className="flow-workspace-content" ref={workspace} inert={Boolean(detail)}>
         {view === "topology" && <ResearchFlowCanvas inputs={inputs} mode={mode} router={router} supervisors={supervisors} edges={edges}
+          quota={scheduleControls && <button type="button" className="flow-button flow-quota" ref={schedule.shortcut}
+            aria-controls={schedule.id} aria-expanded={schedule.expanded} onClick={event => schedule.toggle(event.currentTarget)}>
+            并发配额 {snapshot.limits.maxMultiAgents}·{snapshot.limits.maxSubagents}
+          </button>}
+          wireActions={{ onInspect: inspectWire, onHover: setHovered,
+            wireLabel: ({ from, to }) => `查看连线 ${agents.get(from)?.code ?? "路由"} → ${agents.get(to)?.code ?? agents.get(to)?.title}` }}
+          preview={preview && previewRows?.length && !detail ? {
+            id: preview.id,
+            render: (card, view) => <CommunicationPreview key={preview.id} agent={agents.get(preview.id)!} rows={previewRows}
+              trigger={preview.trigger} card={card} view={view} close={closePreview}
+              open={pair => openComms(preview.id, pair)} onOpenFile={onOpenFile} />,
+          } : undefined}
           focusId={focusId} focusRequest={focusRequest} visible={visible} renderAgent={renderAgent} />}
         {view === "blackboard" && <ResearchBlackboardView {...{ entries, agentLabels, planCodes, taskCodes, topologySessionIds, visible }}
           onOpenFile={onOpenFile} onOpenSession={enterSession} onLocateSession={locateSession} />}
-        {view === "comms" && <ResearchCommExplorer rows={commsFocus ? peers.related.get(commsFocus) ?? noRecords : scopedCommunications}
+        {view === "comms" && <ResearchCommExplorer rows={commsFocus?.pair ? focusedRows.filter(row => messagePair(row) === commsFocus.pair) : focusedRows}
           {...{ onOpenFile, topologySessionIds }} onOpenSession={enterSession} onLocateNode={locateSession}
           clearFilter={commsFocus ? () => setCommsFocus(undefined) : undefined} />}
       </div>
+      {view === "topology" && railParent !== undefined && <SubagentRail subagents={subagents} agents={agents}
+        parent={subagents.has(railParent) ? railParent : ""} setParent={setRailParent} close={closeRail}
+        sessionCosts={sessionCosts} onOpenSession={onOpenSession} inert={Boolean(detail)} />}
       {detail && <FlowDetail agent={detail} cost={costOf(detail)} billing={billingOf(detail)} language={language} close={() => setSelected(undefined)}
         children={children.get(detail.id) ?? noAgents} subagents={detailSubs} moreHistory={(subagents.get(detail.id)?.length ?? 0) - detailSubs.length}
-        entries={entries} related={peers.related.get(detail.id) ?? []} inspect={setSelected} onOpenComms={openComms}
+        entries={entries} related={peers.related.get(detail.id) ?? []} inspect={inspect} onOpenComms={openComms}
         onOpenFile={onOpenFile && (path => { setSelected(undefined); onOpenFile(path); })} onOpenSession={enterSession}
         onRemove={detachable && onRemoveSession ? () => { setSelected(undefined); onRemoveSession(detailTenure!.id, detail.sessionId!, detail.title); } : undefined} />}
     </div>

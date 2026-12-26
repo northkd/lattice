@@ -1,6 +1,6 @@
 import { type ClaimEntry, CurrentPluginLayer, forToolName, useSlotClaimsVersion, useSlotRegistryOrNull } from "@blackbelt-technology/dashboard-plugin-runtime/host";
 import { toolWorkdir } from "@blackbelt-technology/pi-dashboard-shared/tool-workdir.js";
-import { mdiAlertCircle, mdiCheck, mdiChevronDown, mdiChevronRight, mdiClockOutline, mdiHelpCircleOutline, mdiLoading, mdiMinusCircleOutline, mdiStopCircleOutline } from "@mdi/js";
+import { mdiAlertCircle, mdiCheck, mdiChevronDown, mdiChevronUp, mdiClockOutline, mdiHelpCircleOutline, mdiLoading, mdiMinusCircleOutline, mdiStopCircleOutline } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import React, { type ReactNode, useState } from "react";
 import { useMobile } from "../../hooks/useMobile.js";
@@ -17,6 +17,7 @@ import { ElapsedBadge } from "../session/ElapsedBadge.js";
 import { getToolRenderer, type ToolContext } from "../tool-renderers/index.js";
 import { NestedToolCallList } from "./NestedToolCallList.js";
 import { type StopController, ToolStopControl, useToolStopState } from "./ToolStopControl.js";
+import "./execution-records.css";
 
 /**
  * Evaluate a `tool-renderer` claim's optional `shouldRender`. Absent or truthy
@@ -225,12 +226,19 @@ const statusIcons: Record<string, ReactNode> = {
   elided: <Icon path={mdiMinusCircleOutline} size={0.55} />,
 };
 
+function compactToolDisplaySummary(rawSummary: string): string {
+  const match = /^(Read|Edit|Write|ls) (\/.*)$/.exec(rawSummary);
+  if (!match || match[2].length <= 42) return rawSummary;
+  const segments = match[2].split("/").filter(Boolean);
+  return segments.length >= 4 ? `${match[1]} …/${segments.slice(-2).join("/")}` : rawSummary;
+}
+
 export function ToolCallStep(props: Props) {
   const { toolName, toolCallId, args, status, toolDetails, hideStatusIcon } = props;
   if (!isPlanTool(toolName)) return <ExpandableToolCallStep {...props} />;
   const failed = status === "error" || toolDetails?.ok === false;
   return (
-    <div data-tool-call-id={toolCallId} className={`mx-4 flex items-center gap-1.5 py-0.5 text-xs ${failed ? "text-[var(--severity-error-fg)]" : "text-[var(--text-secondary)]"}`}>
+    <div data-tool-call-id={toolCallId} className={`flex w-fit max-w-full items-center gap-1.5 py-0.5 text-xs ${failed ? "text-[var(--severity-error-fg)]" : "text-[var(--text-secondary)]"}`}>
       {!hideStatusIcon && <Icon path={failed ? mdiAlertCircle : getToolIcon(toolName)} size={0.55} aria-hidden="true" />}
       <span>{failed ? "计划更新失败" : getSummary(toolName, args)}</span>
     </div>
@@ -286,6 +294,7 @@ function ExpandableToolCallStep({ toolName, toolCallId, args, status, result, im
   const PluginComponent = pluginClaim?.Component;
   // The resolved claim also supplies the collapsed summary; a stable one-claim view avoids a second registry lookup per render.
   const claimSource = React.useMemo(() => (pluginClaim ? { getClaims: () => [pluginClaim] } : null), [pluginClaim]);
+  const rawSummary = getSummary(toolName, args, claimSource);
   // The claim, not the shell, says a running row starts expanded and when its
   // result never arrived (the plugin owns both notions).
   const expandsWhileRunning = pluginClaim?.expandWhileRunning === true && status === "running";
@@ -371,7 +380,7 @@ function ExpandableToolCallStep({ toolName, toolCallId, args, status, result, im
   }, [hasImages]);
 
   return (
-    <div data-tool-call-id={toolCallId} data-testid="tool-call-step" data-tool-name={toolName} className={`${isMobile ? "mx-2" : "mx-4"} border-l-2 border-[var(--border-secondary)] pl-3${entering ? ` ${CHAT_ENTER_CLASS}` : ""}`}>
+    <div data-tool-call-id={toolCallId} data-testid="tool-call-step" data-tool-name={toolName} className={`min-w-0 border-l-2 border-none${entering ? ` ${CHAT_ENTER_CLASS}` : ""}`}>
       <div className="flex items-center">
       <button
         type="button"
@@ -379,8 +388,10 @@ function ExpandableToolCallStep({ toolName, toolCallId, args, status, result, im
           userToggled.current = true;
           setExpanded(!expanded);
         }}
-        title={getSummary(toolName, args, claimSource)}
-        className={`flex-1 min-w-0 flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] text-left ${isMobile ? "min-h-[44px] py-2" : ""}`}
+        title={rawSummary}
+        data-tool-status={status}
+        aria-expanded={expanded && showResultBody}
+        className={`chat-editorial-pill rounded-full ${isMobile ? "min-h-[44px]" : ""}`}
       >
         {!hideStatusIcon && (
           <span data-testid={rowStatus ? `tool-row-status-${rowStatus.state}` : undefined} className={`inline-flex ${
@@ -410,7 +421,7 @@ function ExpandableToolCallStep({ toolName, toolCallId, args, status, result, im
             })()}
           </span>
         )}
-        <span className="truncate">{getSummary(toolName, args, claimSource)}</span>
+        <span className="truncate">{compactToolDisplaySummary(rawSummary)}</span>
         {rowStatus?.state === "queued" ? (
           // A queued call has not run yet: its elapsed time since the call IS the
           // wait, so the counter stays (marked as wait) next to the waiting glyph.
@@ -462,7 +473,7 @@ function ExpandableToolCallStep({ toolName, toolCallId, args, status, result, im
           </span>
         )}
         <span className="ml-auto text-[var(--text-muted)] inline-flex">
-          <Icon path={expanded ? mdiChevronDown : mdiChevronRight} size={0.6} />
+          <Icon path={expanded ? mdiChevronUp : mdiChevronDown} size={0.6} />
         </span>
       </button>
       {status === "running" && <ToolStopControl controller={stop} testIdPrefix="tool" idleLabel={stopLabel} />}
@@ -471,7 +482,7 @@ function ExpandableToolCallStep({ toolName, toolCallId, args, status, result, im
         <NestedToolCallList rootId={toolCallId} nested={nested ?? []} complete={nestedComplete} sessionId={context.sessionId} />
       )}
       {expanded && showResultBody && (
-        <div className={`mt-1 ml-4 p-2 bg-[var(--bg-secondary)] rounded-xl shadow-md border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] overflow-x-auto${completionCue ? ` ${CHAT_ENTER_CLASS}` : ""}`}>
+        <div className={`mt-2 p-3 bg-[var(--bg-secondary)] rounded-xl shadow-sm border border-[var(--border-primary)] text-xs text-[var(--text-secondary)] overflow-x-auto${completionCue ? ` ${CHAT_ENTER_CLASS}` : ""}`}>
           <ErrorBoundary>
             {PluginComponent && pluginClaim ? (
               <React.Suspense fallback={null}>

@@ -144,6 +144,7 @@ describe("visible research execution controls", () => {
     fireEvent.change(screen.getByTestId("research-main-agent-select"), { target: { value: "session-b" } });
     await waitFor(() => expect((screen.getByTestId("research-main-agent-select") as HTMLSelectElement).value).toBe("session-b"));
     view.rerender(<ResearchPipelinePage {...props} surface="agents" />);
+    fireEvent.click(screen.getByRole("button", { name: "调度与视图" }));
     expect((screen.getByTestId("research-main-agent-select") as HTMLSelectElement).value).toBe("session-b");
     view.unmount();
     const next = render(<ResearchPipelinePage {...props} />);
@@ -192,6 +193,7 @@ describe("visible research execution controls", () => {
   it("shares an explicit main-agent choice between simultaneously mounted workspace surfaces", async () => {
     api();
     render(<><ResearchPipelinePage {...props} /><ResearchPipelinePage {...props} surface="agents" /></>);
+    fireEvent.click(await screen.findByRole("button", { name: "调度与视图" }));
     const selectors = screen.getAllByTestId("research-main-agent-select") as HTMLSelectElement[];
     await waitFor(() => expect(selectors.map(selector => selector.value)).toEqual(["session-a", "session-a"]));
     fireEvent.change(selectors[0]!, { target: { value: "session-b" } });

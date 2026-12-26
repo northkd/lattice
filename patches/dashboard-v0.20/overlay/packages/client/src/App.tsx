@@ -94,6 +94,7 @@ import { composerLiveness, isComposerWorking } from "./lib/chat/composer-livenes
 import { applyPromptTimeout, carryInteractiveRequests, createInitialState, deriveBannerState, reduceEvent, resolveInteractiveRequest, type ChatImage, type SessionState } from "./lib/chat/event-reducer.js";
 import { nextBackfillRange } from "./lib/chat/history-gap.js";
 import { refreshChat } from "./lib/chat/refresh-chat.js";
+import { extractSessionTodoPlan, planSummaryText } from "./lib/chat/session-plan.js";
 import { createProjectAndPin } from "./lib/create-project.js";
 import { currentModelState } from "./lib/current-model-state.js";
 import { maybeAutoInitWorktreeOnSpawn } from "./lib/git/auto-init-worktree.js";
@@ -3051,10 +3052,10 @@ export default function App() {
               });
             } : undefined}
           />
-          {/* Plan strip above the dock: the dock's negative bottom margin tucks it
-              into the composer card, so rendering the strip between the two used to
-              hide the strip's own header behind the dock. See change: add-composer-dock. */}
-          {selectedSession && <SessionPlanStrip key={selectedId} session={selectedSession} messages={selectedState.messages}
+          {/* Archived read-only view: no dock, so the plan strip stays a standalone
+              sibling above the composer card. The live view hands the same strip to
+              the dock as the split drawer's left column. */}
+          {readOnly && selectedSession && <SessionPlanStrip key={selectedId} session={selectedSession} messages={selectedState.messages}
             connectionGeneration={connectionGeneration} canLoadResearch={!frozen && status === "connected"} />}
           {/* Canvas chip slot: content height (0 px while empty), inset `mx-5` like
               the dock, directly above it. CanvasDriver portals the chip tray in, so
@@ -3113,6 +3114,9 @@ export default function App() {
             btw={frozen ? undefined : btwSurface.lane}
             canvasChip={frozen ? null : canvasMap.get(selectedId)?.chip}
             showChangesLane={!!selectedSession?.gitWorktree}
+            planSlot={selectedSession ? <SessionPlanStrip key={selectedId} session={selectedSession} messages={selectedState.messages}
+              connectionGeneration={connectionGeneration} canLoadResearch={!frozen && status === "connected"} maxVisibleRows={4} /> : undefined}
+            planSummary={planSummaryText(extractSessionTodoPlan(selectedState.messages) ?? { items: [] })}
           />
           <CommandInput
             commands={selectedCommands}

@@ -134,16 +134,17 @@ describe("ChatView", () => {
     expect(button!.querySelector("svg")).not.toBeNull();
   });
 
-  it("renders user message bubble with subtle blue tint and accent border", () => {
+  it("renders a theme-tinted user bubble with a tight lower-right corner", () => {
     const state = stateWithMessages([
       { id: "1", role: "user", content: "Hello" },
     ]);
     const { container } = render(<ThemeProvider><ChatView state={state} toolContext={defaultToolContext} /></ThemeProvider>);
-    const userBubble = container.querySelector(".bg-blue-500\\/10");
+    const userBubble = container.querySelector('[class~="rounded-br-[4px]"]');
     expect(userBubble).not.toBeNull();
-    expect(userBubble?.className).toContain("border-l-blue-400");
-    expect(userBubble?.className).toContain("rounded-xl");
-    expect(userBubble?.className).toContain("shadow-md");
+    expect(userBubble?.className).toContain("bg-[color-mix(in_srgb,var(--accent-primary)_11%,var(--bg-tertiary))]");
+    expect(userBubble?.className).toContain("border-[color-mix(in_srgb,var(--accent-primary)_26%,var(--border-primary))]");
+    expect(userBubble?.className).toContain("rounded-[15px]");
+    expect(userBubble?.className).toContain("shadow-sm");
   });
 
   it("renders assistant message bubble with 3D styling", () => {
@@ -231,11 +232,13 @@ describe("ChatView", () => {
       const bubble = (container.querySelector('[data-testid="pending-prompt-card"]') as HTMLElement).firstElementChild as HTMLElement;
       const cls = new Set(bubble.className.split(/\s+/));
       // Only the geometry/box classes must match across states.
-      const geometry = ["rounded-xl", "border", "border-l-2", "border-l-blue-400", "px-4", "py-2", "max-w-[80%]"].filter((c) => cls.has(c));
+      const geometry = ["rounded-[15px]", "rounded-br-[4px]", "border", "px-4", "py-2.5", "max-w-[80%]"];
+      expect([...cls]).toEqual(expect.arrayContaining(geometry));
+      expect(cls.has("border-l-2")).toBe(false);
       unmount();
-      return geometry.sort().join(" ");
+      return [...cls].filter((c) => /^(rounded|border|p[xy]-|max-w-)/.test(c)).sort();
     };
-    expect(geom("sending")).toBe(geom("sent"));
+    expect(geom("sending")).toEqual(geom("sent"));
   });
 
   it("does not render pending prompt card when pendingPrompt is undefined", () => {
@@ -278,8 +281,15 @@ describe("ChatView", () => {
     } as ChatMessage);
     const { container } = render(<ThemeProvider><ChatView state={state} toolContext={defaultToolContext} /></ThemeProvider>);
     expect(container.querySelector("img")).not.toBeNull();
-    // The bubble holds only the image block — no second (text) child.
-    expect(container.querySelector(".border-l-blue-400")?.children.length).toBe(1);
+    // The timestamp remains below the image, with no Markdown row or copy actions.
+    const bubble = container.querySelector('[class~="rounded-br-[4px]"]')!;
+    expect(bubble.children).toHaveLength(2);
+    expect(bubble.firstElementChild?.querySelector("img")).not.toBeNull();
+    const metadata = bubble.lastElementChild!;
+    expect(metadata.children).toHaveLength(1);
+    expect(metadata.firstElementChild?.classList.contains("border-t")).toBe(true);
+    expect(metadata.textContent).toMatch(/\d{2}:\d{2}:\d{2}/);
+    expect(metadata.querySelector("button")).toBeNull();
   });
 
   it("S15b: image-only queued follow-up chip shows the attachment marker and no blank text row", () => {

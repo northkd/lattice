@@ -1,5 +1,6 @@
 .session-nav-shell {
   --session-nav-row-height: 28px;
+  --row-wash: color-mix(in srgb, var(--accent-primary) 6%, var(--bg-secondary));
   min-width: 0;
   background: var(--bg-secondary);
 }
@@ -80,9 +81,14 @@
   height: 28px;
   font-size: 11px;
   padding: 2px 8px;
-  border-radius: 7px;
-  background: var(--bg-secondary);
-  border-color: var(--border-subtle);
+  background: var(--bg-primary);
+}
+
+.session-nav-folder-search,
+.session-nav-session-search,
+.session-nav-actions button {
+  border-radius: 8px;
+  border-color: var(--border-primary);
 }
 
 .session-nav-disclosure {
@@ -99,7 +105,7 @@
 }
 
 .session-nav-disclosure:hover {
-  background: var(--bg-hover);
+  background: var(--row-wash);
 }
 
 .session-nav-utilities [hidden] {
@@ -123,14 +129,15 @@
   width: 100%;
   height: var(--session-nav-row-height, 28px);
   min-width: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-control);
   text-align: start;
 }
 
 .session-nav-folder-row:hover,
 .session-nav-card:hover,
 .session-nav-fold:hover {
-  background: var(--bg-hover);
+  background: var(--row-wash);
+  color: var(--text-primary);
 }
 
 .session-nav-folder-toggle {
@@ -221,12 +228,18 @@
 }
 
 .session-nav-card[aria-current="true"] {
-  color: var(--text-primary);
-  background: var(--tint-blue-bg);
+  color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent-primary) 13%, transparent);
+  font-weight: 550;
 }
 
-.session-nav-card:focus-visible {
-  outline: 2px solid var(--accent-text);
+.session-nav-card[aria-current="true"] .session-nav-status-dot:not([data-status="error"], [data-status="attention"]) {
+  background: var(--accent-text);
+}
+
+.session-nav-card:focus-visible,
+.session-nav-host-resources:focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
 }
 
@@ -285,9 +298,10 @@
 }
 
 .session-nav-context-hint {
-  padding: 3px 12px;
-  color: var(--text-tertiary);
+  padding: 4px 12px;
+  color: color-mix(in srgb, var(--text-tertiary) 75%, var(--text-muted));
   font-size: 10.5px;
+  text-align: center;
 }
 
 .session-nav-context-touch {
@@ -305,21 +319,71 @@
 }
 
 .session-nav-host-resources {
-  background: color-mix(in srgb, var(--bg-tertiary) 35%, transparent);
+  display: grid;
+  gap: 4px;
+  margin: 4px 8px 8px;
+  padding: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  box-shadow: 0 1px 3px var(--shadow-card);
+  min-width: 0;
+}
+
+.session-nav-host-resources:is(:hover, [aria-expanded="true"]) {
+  background: var(--row-wash);
+  border-color: var(--border-secondary);
+}
+
+.session-nav-resource-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  text-align: right;
+  font-size: 11px;
+}
+
+.session-nav-resource-row > :first-child {
+  color: var(--text-secondary);
+  font-weight: 600;
+  text-align: left;
 }
 
 .session-nav-resource-track {
   width: 100%;
-  height: 3px;
-  border-radius: 999px;
-  background: var(--bg-tertiary);
-  overflow: hidden;
+  height: 18px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--bg-tertiary) 45%, transparent);
 }
 
-.session-nav-resource-fill {
-  height: 100%;
-  border-radius: 999px;
-  transition: width 240ms ease, background-color 240ms ease;
+.session-nav-telemetry {
+  width: min(272px, calc(100vw - 16px));
+  padding: 14px;
+  border: 1px solid var(--border-secondary);
+  border-radius: var(--radius-surface);
+  background: var(--bg-primary);
+  box-shadow: 0 8px 26px var(--shadow-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-nav-telemetry h3 {
+  margin-bottom: 8px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.session-nav-telemetry dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 5px 10px;
+}
+
+.session-nav-telemetry dd {
+  color: var(--text-primary);
+  text-align: right;
 }
 
 .research-navigation-rail {
@@ -333,7 +397,7 @@
 
 .research-navigation-seam:hover,
 .research-navigation-seam:focus-visible {
-  background: var(--tint-blue-bg);
+  background: var(--accent-soft);
 }
 
 @media (hover: none) and (pointer: coarse) {
