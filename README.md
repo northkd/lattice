@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="doc/images/lattice-logo.svg" alt="Lattice Logo" width="64" height="64">
-</p>
-
-<h1 align="center">Lattice</h1>
+<h1 align="center">
+  <img src="doc/images/lattice-logo.svg" alt="Lattice" width="38" height="38" align="absmiddle">&nbsp; Lattice
+</h1>
 
 <p align="center">
   <strong>多 Agent 科研工作台</strong> · Agent 分头执行实验、交叉复核，你可以随时查看结论背后的证据。
@@ -22,10 +20,10 @@
 `main` 为 **Lattice 0.50**，上一版工作台（0.32.0）已归档至 [`0.40` 分支](https://github.com/northkd/lattice/tree/0.40)。
 
 <p align="center">
-  <a href="doc/images/lattice-demo.mp4"><img src="doc/images/lattice-demo.gif" width="100%" alt="Lattice 0.50 演示 sparse-attention-scaling 项目中的 FlashSparse-MLA 128K 消融实验，从对话切到任务拓扑，查看队友通信、分组子任务和黑板证据，再打开文件分屏并切换主题"></a>
+  <a href="https://raw.githubusercontent.com/northkd/lattice/main/doc/images/lattice-demo.mp4"><img src="doc/images/lattice-demo.gif" width="100%" alt="Lattice 0.50 演示 sparse-attention-scaling 项目中的 FlashSparse-MLA 128K 消融实验，从对话切到任务拓扑，查看队友通信、分组子任务和黑板证据，再打开文件分屏并切换主题"></a>
 </p>
 
-▶ **[观看 20 秒高清演示视频（1440×900 · 30fps MP4）](doc/images/lattice-demo.mp4)**
+▶ **[观看 20 秒高清演示视频（1440×900 · 30fps MP4）](https://raw.githubusercontent.com/northkd/lattice/main/doc/images/lattice-demo.mp4)**
 
 7 个场景带你看完 **FlashSparse-MLA 128K 消融实验**的协作流程。从 Editorial Chat 切到任务拓扑，跟着飞鸽打开节点通信浮卡，查看按组排列的 48 个子任务、黑板证据和左轨通信流。接着将 Triton 文件与对话 50:50 分屏，依次切换暖炭夜纸、晨雾浅纸和纯黑 OLED 三套主题。
 
