@@ -1,4 +1,9 @@
 import path from "node:path";
+import { acceptsResearchPoll, pollResponse } from "./research-poll.js";
+import type { DashboardSession } from "@blackbelt-technology/pi-dashboard-shared/types.js";
+import { inferPlatform, pathKey } from "@blackbelt-technology/pi-dashboard-shared/session-group-path.js";
+import { projectSessionCreation } from "@blackbelt-technology/pi-dashboard-shared/session-creation.js";
+import { projectResearchSession } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
 import type { Socket } from "node:net";
 import type { AdmitCwdOptions } from "@blackbelt-technology/pi-dashboard-shared/cwd-guard.js";
 import { loadConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
@@ -8,7 +13,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { hasLocalCredential } from "../auth/local-credential.js";
 import { readLocalTokenIfPresent } from "../auth/local-token.js";
 import { isGenuinelyLocal } from "../auth/localhost-guard.js";
-import { sessionPrincipalOf } from "../identity/session-access.js";
+import { canAccessSession, sessionPrincipalOf } from "../identity/session-access.js";
 import type { HostPolicy } from "../identity/host-access.js";
 import { createResWorkflowService, ResWorkflowError, type ResWorkflowAccess, type ResWorkflowService, type ResWorkflowServiceDeps } from "../res-workflow/adoption-service.js";
 import { resWorkflowAccess } from "../res-workflow/access.js";
@@ -25,6 +30,7 @@ import { isResearchCharterBindingUpdate } from "@blackbelt-technology/pi-dashboa
 export interface ResWorkflowRouteDeps extends Omit<ResWorkflowServiceDeps, "privateDir" | "historyRoots"> {
   networkGuard: NetworkGuard;
   knownCwds(): string[];
+  liveSessions?(): DashboardSession[];
   privateDir?: string;
   historyRoots?(): string[];
   remoteTranscriptStore?: RemoteTranscriptStore;
@@ -105,7 +111,11 @@ export function registerResWorkflowRoutes(fastify: FastifyInstance, deps: ResWor
     try {
       return await execute(request, reply, query(request), async access => {
         const release = timeoutMs === undefined ? undefined : holdPreparationTimeout(request, reply, timeoutMs);
-        try { return await action(access, request); }
+        try {
+          const result = await action(access, request);
+          return url === "/api/res-workflow" || url === "/api/res-workflow/workbench-sync" || url === "/api/res-workflow/connection"
+            ? pollResponse(request, reply, result) : result;
+        }
         finally { release?.(); }
       });
     }
@@ -152,7 +162,32 @@ export function registerResWorkflowRoutes(fastify: FastifyInstance, deps: ResWor
     }
     return response.json();
   }, 18_000);
-  read("/api/res-workflow/connection", access => service.connection(access));
+  read("/api/res-workflow/connection", async (access, request) => {
+    const binding = await service.connection(access);
+    if (!deps.liveSessions || !acceptsResearchPoll(request)) return binding;
+    // Stay within the same admitted directory and owner as the ordinary session list.
+    await access.revalidate();
+    const principal = sessionPrincipalOf(request), active = deps.isResolverActive?.() ?? false;
+    const platform = inferPlatform([binding.cwd]);
+    const canonical = pathKey(binding.cwd, platform);
+    const requested = pathKey(query(request) as string, platform);
+    const sessions = [];
+    for (const row of deps.liveSessions()) {
+      if (!canAccessSession({ active, principal, owner: row.principalOwner })) continue;
+      const membership = row.resWorkflow?.canonicalCwd;
+      if (typeof membership === "string" ? pathKey(membership, platform) !== canonical
+        : ![requested, canonical].includes(pathKey(row.cwd, platform))) continue;
+      const { id, cwd, name, nameSource, model, status, driver, originDeviceId } = row;
+      sessions.push({
+        id, cwd, name, nameSource, model, status, driver, originDeviceId,
+        firstMessage: name ? undefined : row.firstMessage?.slice(0, 256),
+        resWorkflow: row.resWorkflow && { canonicalCwd: membership, via: row.resWorkflow.via },
+        researchSession: projectResearchSession(row)?.provenance,
+        sessionCreation: projectSessionCreation(row) ?? undefined,
+      });
+    }
+    return { ...binding, sessions };
+  });
   fastify.get('/api/res-workflow/charter-binding', guarded, async (request, reply) => {
     if (!shape(request.query, ['cwd', 'sessionId']) || request.query.sessionId !== undefined && (typeof request.query.sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(request.query.sessionId))) {
       reply.code(400); return { success: false, error: 'research-charter-binding-invalid-request', code: 'research-charter-binding-invalid-request' };

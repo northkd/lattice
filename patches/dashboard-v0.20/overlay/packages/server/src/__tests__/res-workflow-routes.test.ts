@@ -7,6 +7,7 @@ import type { ResWorkflowService } from "../res-workflow/adoption-service.js";
 import { registerResWorkflowRoutes } from "../routes/res-workflow-routes.js";
 import { LOCAL_OPERATOR } from "../identity/session-access.js";
 import type { HostPolicy } from "../identity/host-access.js";
+import type { DashboardSession } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 
 const apps: FastifyInstance[] = [];
 const dirs: string[] = [];
@@ -20,11 +21,40 @@ async function setup(options: { active?: boolean; principal?: { iss: string; sub
   const create = vi.fn(async (_access, request) => ({ id: "adopt-0123456789abcdef01234567", cwd, status: "inventory", requestId: request.requestId }));
   const service = { snapshot, create, connection: vi.fn(async access => ({ cwd: access.cwd, adopted: true })), historyCandidates: vi.fn(async () => ({ candidates: [], partial: false, skipped: [] })), joinParticipant: vi.fn(async (access, sessionId) => ({ sessionId, resWorkflow: { canonicalCwd: access.cwd, joinedAt: "2026-10-24T00:00:00Z", via: "manual" } })), models: vi.fn(async () => []), get: vi.fn(), analyze: vi.fn(), confirm: vi.fn(), cancel: vi.fn(), source: vi.fn(), dispose: vi.fn() } as unknown as ResWorkflowService;
   let owner = options.sessionOwner;
-  registerResWorkflowRoutes(app, { networkGuard: async () => {}, knownCwds: () => known, history: () => owner ? [{ id: "fixture-session", cwd, principalOwner: owner }] : [], historyRoots: () => [], researchLoopRoot: "/unused-fixture-backend", isResolverActive: () => options.active ?? false, hostPolicy: options.policy, service });
-  return { app, cwd, snapshot, create, service, revoke: () => { known = []; }, transfer: () => { owner = { iss: "fixture-issuer", sub: "other-owner" }; } };
+  const sessions: DashboardSession[] = [];
+  registerResWorkflowRoutes(app, { networkGuard: async () => {}, knownCwds: () => known, liveSessions: () => sessions, history: () => owner ? [{ id: "fixture-session", cwd, principalOwner: owner }] : [], historyRoots: () => [], researchLoopRoot: "/unused-fixture-backend", isResolverActive: () => options.active ?? false, hostPolicy: options.policy, service });
+  return { app, cwd, sessions, snapshot, create, service, revoke: () => { known = []; }, transfer: () => { owner = { iss: "fixture-issuer", sub: "other-owner" }; } };
 }
 
 describe("res-workflow narrow routes", () => {
+  it("shares only admitted project session fields, and checks ownership even on a tag hit", async () => {
+    const alice = { iss: "test", sub: "alice" }, bob = { iss: "test", sub: "bob" };
+    const f = await setup({ active: true, principal: alice, sessionOwner: alice });
+    const session = { cwd: f.cwd, status: "idle", principalOwner: alice, sessionFile: "private", model: "model-one",
+      pluginRefs: { unrelated: { private: true }, "res-workflow": { private: true } } };
+    f.sessions.push(...[
+      { ...session, id: "owned" }, { ...session, id: "foreign", principalOwner: bob },
+      { ...session, id: "other-folder", cwd: "/elsewhere" },
+      { ...session, id: "repointed", resWorkflow: { canonicalCwd: "/elsewhere" } },
+      { ...session, id: "alias", cwd: "/alias", resWorkflow: { canonicalCwd: f.cwd } },
+    ] as unknown as DashboardSession[]);
+    const url = "/api/res-workflow/connection?cwd=" + encodeURIComponent(f.cwd);
+    const poll = (tag = "v1") => f.app.inject({ url, headers: { "x-pi-research-poll": tag } });
+    expect((await f.app.inject({ url })).json()).toEqual({ cwd: f.cwd, adopted: true });
+    const first = (await poll()).json();
+    expect(first.data.sessions.map((s: DashboardSession) => s.id)).toEqual(["owned", "alias"]);
+    expect(JSON.stringify(first)).not.toMatch(/private|sessionFile|principalOwner|unrelated/);
+    const tag = "v1," + first.tags.sessions;
+    Object.assign(f.sessions[0]!, { processMetrics: { cpu: 123 } });
+    expect((await poll(tag)).json().data).toEqual({ cwd: f.cwd, adopted: true });
+    f.sessions[0]!.name = "renamed";
+    expect((await poll(tag)).json().data.sessions[0].name).toBe("renamed");
+    Object.assign(f.sessions[0]!, { principalOwner: bob });
+    expect((await poll(tag)).json().data.sessions).toHaveLength(1);
+    f.transfer();
+    expect((await poll(tag)).statusCode).toBe(404);
+  });
+
   it("serves connection/candidate metadata and a real-session association through the same guarded cwd", async () => {
     const f = await setup();
     for (const endpoint of ["connection", "history-candidates"]) {

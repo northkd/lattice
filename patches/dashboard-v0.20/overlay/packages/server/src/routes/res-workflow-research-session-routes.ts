@@ -7,6 +7,7 @@
  * project, model or tenant is accepted from the request body.
  */
 import fs from "node:fs";
+import { pollResponse } from "./research-poll.js";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -446,7 +447,8 @@ export function registerResWorkflowResearchSessionRoutes(fastify: FastifyInstanc
 
   fastify.get("/api/res-workflow/collaboration", guarded, (request, reply) => handle(reply, "research-collaboration-unavailable", async () => {
     const query = checked(request.query, ["cwd"]);
-    return services.collaboration.snapshot(await deps.accessFor(query.cwd as string, { ...actor(request), write: false }));
+    const snapshot = await services.collaboration.snapshot(await deps.accessFor(query.cwd as string, { ...actor(request), write: false }));
+    return pollResponse(request, reply, snapshot);
   }));
 
   fastify.post("/api/res-workflow/collaboration", guarded, (request, reply) => handle(reply, "research-collaboration-unavailable", async () => {

@@ -1,8 +1,9 @@
 /**
- * Read-only research file sync: watch/reconnect hints plus a visible 5 s fallback.
+ * Read-only research file sync: watch/reconnect hints plus a visible polling fallback.
  * Scope fencing and retained snapshots keep background refreshes non-disruptive.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createResearchPoll, RESEARCH_READ_TIMEOUT_MS } from "../../lib/api/research-poll.js";
 import type { ResWorkflowAdoption, ResWorkflowSnapshot } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import { getResWorkflow, ResWorkflowApiError } from "../../lib/api/res-workflow-api.js";
 import { ApiHttpError, fetchJsonResponse } from "../../lib/api/fetch-json.js";
@@ -46,10 +47,10 @@ function messageOf(err: unknown): string {
 }
 
 /** Narrow directory API works even when no session has ever been started. */
-async function readAll(cwd: string, signal: AbortSignal, apiBase: string): Promise<ResWorkflowSnapshot> {
+async function readAll(cwd: string, signal: AbortSignal, apiBase: string, read: ReturnType<typeof createResearchPoll>): Promise<ResWorkflowSnapshot> {
   let body: ResWorkflowSnapshot;
   try {
-    body = await getResWorkflow(cwd, signal);
+    body = await getResWorkflow(cwd, signal, read);
   } catch (err) {
     if (signal.aborted) throw err;
     const status = err instanceof ResWorkflowApiError || err instanceof ApiHttpError ? err.status : undefined;
@@ -112,6 +113,7 @@ function describeError(err: unknown): string {
 
 export interface UseResearchLoopLiveOptions {
   cwd: string;
+  active?: boolean;
   /** Raw watch-candidate generation string (research paths only). */
   refreshSignal?: string;
   /** WS connection generation; a bump resyncs the watch and reloads. */
@@ -136,6 +138,7 @@ export interface ResearchLoopLive {
 
 export function useResearchLoopLive({
   cwd,
+  active = true,
   refreshSignal,
   connectionGeneration,
   resyncWatch,
@@ -146,6 +149,7 @@ export function useResearchLoopLive({
   const scopeRef = useRef({ key: scopeKey, socket, token: Symbol() });
   if (scopeRef.current.key !== scopeKey || socket !== null && scopeRef.current.socket !== socket) scopeRef.current = { key: scopeKey, socket, token: Symbol() };
   const scope = scopeRef.current.token;
+  const read = useMemo(() => createResearchPoll(), [scope]);
   const [snapshot, setSnapshot] = useState<ResearchSnapshot | null>(null);
   const [adopted, setAdopted] = useState(false);
   const [adoption, setAdoption] = useState<ResWorkflowAdoption | null>(null);
@@ -156,6 +160,8 @@ export function useResearchLoopLive({
 
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const stateScopeRef = useRef(scope);
   const resyncRef = useRef(resyncWatch);
   resyncRef.current = resyncWatch;
@@ -181,7 +187,7 @@ export function useResearchLoopLive({
   const runLoad = useCallback(
     async (mode: LoadMode): Promise<void> => {
       const requestCwd = cwdRef.current;
-      if (!requestCwd || authRequired || getApiBase() !== apiBase) return;
+      if (!activeRef.current || !requestCwd || authRequired || getApiBase() !== apiBase) return;
       const seq = ++seqRef.current;
       const controller = new AbortController();
       inFlightRef.current = { controller, seq };
@@ -190,8 +196,8 @@ export function useResearchLoopLive({
 
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
-        const deadline = new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new ResearchLiveError("研究状态读取超时，稍后自动重试。")), 9_000); });
-        const result = await Promise.race([readAll(requestCwd, controller.signal, apiBase), deadline]);
+        const deadline = new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new ResearchLiveError("研究状态读取超时，稍后自动重试。")), RESEARCH_READ_TIMEOUT_MS); });
+        const result = await Promise.race([readAll(requestCwd, controller.signal, apiBase, read), deadline]);
         if (!isCurrent(seq, controller, requestCwd)) return;
         const files = result.research;
         const parsed = parseSnapshot(files);
@@ -241,7 +247,7 @@ export function useResearchLoopLive({
         }
       }
     },
-    [isCurrent, apiBase, authRequired],
+    [isCurrent, apiBase, authRequired, read],
   );
 
   /** Single-flight: a trigger during a load becomes exactly one follow-up. */
@@ -284,7 +290,6 @@ export function useResearchLoopLive({
       if (authRequired) setError("身份验证已失效，科研记录待重新授权读取。");
     } else {
       setLoading(true);
-      void runLoad("initial");
     }
     return () => {
       seqRef.current += 1;
@@ -294,7 +299,7 @@ export function useResearchLoopLive({
       if (debounceRef.current) clearTimeout(debounceRef.current);
       debounceRef.current = null;
     };
-  }, [cwd, scope, runLoad]);
+  }, [cwd, scope, authRequired]);
 
   // Mounted latch + final safety net for the debounce timer.
   useEffect(() => {
@@ -323,7 +328,7 @@ export function useResearchLoopLive({
     if (connectionGeneration === undefined || connectionGeneration === prevConnRef.current) return;
     prevConnRef.current = connectionGeneration;
     resyncRef.current?.();
-    // The connection-scoped effect already starts a fresh initial read.
+    // The visible tab reloads when requestLoad changes scope.
   }, [connectionGeneration]);
 
   // Visibility: hidden pauses the fallback; visible reloads immediately.
@@ -332,23 +337,24 @@ export function useResearchLoopLive({
   );
   useEffect(() => {
     if (typeof document === "undefined") return;
-    const onVisibility = () => {
-      const next = !document.hidden;
-      setVisible(next);
-      if (next) requestLoad("silent");
-    };
+    const onVisibility = () => setVisible(!document.hidden);
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [requestLoad]);
+  }, []);
 
+  const watching = socket?.readyState === 1 && refreshSignal !== undefined;
   useEffect(() => {
-    if (!visible) return;
-    const timer = setInterval(() => requestLoad("silent"), FALLBACK_MS);
+    if (!active || !visible) return;
+    requestLoad(lastContentRef.current === null ? "initial" : "silent");
+    // The event listener schedules a follow-up. A timer tick alone never queues work.
+    const timer = setInterval(() => {
+      if (!inFlightRef.current) requestLoad("silent");
+    }, watching ? 15_000 : FALLBACK_MS);
     return () => clearInterval(timer);
-  }, [visible, requestLoad]);
+  }, [active, visible, requestLoad, watching]);
 
   const inScope = stateScopeRef.current === scope;
-  const observation = useResearchWorkbenchLive({ cwd, adoption: inScope ? adoption : null, adopted: inScope && adopted, charter: inScope ? snapshot?.state?.charter : undefined, connectionGeneration, refreshSignal });
+  const observation = useResearchWorkbenchLive({ cwd, active, adoption: inScope ? adoption : null, adopted: inScope && adopted, charter: inScope ? snapshot?.state?.charter : undefined, connectionGeneration, refreshSignal });
   const refresh = useCallback(() => { requestLoad("manual"); observation.refreshObservation(); }, [requestLoad, observation.refreshObservation]);
 
   // Effects run after render: never expose the outgoing cwd's data in that gap.

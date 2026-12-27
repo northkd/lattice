@@ -80,7 +80,7 @@ SDK 检查覆盖 fresh / fork、前台 / 后台、显式选择 1 / 2 项、取�
 它先创建真实父会话，再用 `SessionManager.forkFrom()` 创建子会话；不是仅检查模板或手工构造一段 prompt。
 `--baseline` 可在旧补丁的固定版本上重现全量目录；正常模式要求 fork 已遵守关闭继承的策略。
 
-本次实际运行结果见 [验证数据](subagent-skill-loading-validation.json)：
+本次实际运行结果见 [验证数据](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/subagent-skill-loading-validation.json)：
 
 | 路径 | 修复前请求的技能条目 | 修复后请求的技能条目 |
 |---|---:|---:|

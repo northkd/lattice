@@ -46,28 +46,6 @@ python3 scripts/render-readme-diagrams.py \
 
 绘图后若要更新内容，应同时修改脚本、图片与源码对应表。不要只改 PNG 中的文字而留下与源码不一致的箭头或说明。不同字体、Matplotlib 版本可能影响排版，重绘后需重新检查。
 
-## 当前界面截图
+## 工作台界面
 
-下面的文件来自 `docs/ui-redesign/screenshots/`，保留 UI 改版时的原始截图。测试启动真实 Dashboard 生产构建，沿用原生认证，使用独立临时用户目录和明确标注的合成项目；复杂协作画布使用项目已有演示模拟器。
-
-| 页面 | 原始截图 |
-|---|---|
-| 研究工作台 | [01-real-workbench-1440.png](../ui-redesign/screenshots/01-real-workbench-1440.png) |
-| 智能体协作模拟 | [06-agents-demo-1440.png](../ui-redesign/screenshots/06-agents-demo-1440.png) |
-| 已结束的演示对话 | [10-session-chat-1440.png](../ui-redesign/screenshots/10-session-chat-1440.png) |
-| 费用详情 | [11-usage-drawer-1440.png](../ui-redesign/screenshots/11-usage-drawer-1440.png) |
-| 文件 | [03-files-1440.png](../ui-redesign/screenshots/03-files-1440.png) |
-| Science 未连接时的入口 | [04-science-1440.png](../ui-redesign/screenshots/04-science-1440.png) |
-| 深色主题 | [09-workbench-dark-1440.png](../ui-redesign/screenshots/09-workbench-dark-1440.png) |
-| 手机宽度 | [08-workbench-light-360.png](../ui-redesign/screenshots/08-workbench-light-360.png) |
-
-它们证明相应界面在合成数据环境中完成了渲染和定向交互检查，不证明真实模型调用、活跃 bridge、远程计算或 Science 后端已经运行。此次文档重写复用这些既有截图，并重新绘制源码流程图，没有冒充重新拍摄了一次真实科研执行。
-
-截图的环境、操作与验证边界见 [UI 实施与验证](../ui-redesign/implementation.md)、[浏览器报告](../ui-redesign/browser-report.json) 和 [隔离检查启动器](../../scripts/ui-preview/README.md)。
-
-## 保留的历史截图
-
-以下文件采集于 2026-10-12，保留供历史文档引用，当前 README 不再把它们作为新版界面示例：
-
-- [dashboard-redacted.png](dashboard-redacted.png)：旧版真实 Dashboard，通过不透明遮罩覆盖私人会话和账号内容；只展示当时布局，没有执行真实研究任务。
-- [undo-edit-redacted.png](undo-edit-redacted.png)：旧版“撤销并编辑”按钮局部截图；采集时按钮处于禁用状态，没有点击，不能用作完整撤销/重发操作的验收证据。
+[浅色主题](../../doc/images/lattice-050-light.png) · [深色主题](../../doc/images/lattice-050-dark.png) · [操作演示](../../doc/images/lattice-demo.mp4)

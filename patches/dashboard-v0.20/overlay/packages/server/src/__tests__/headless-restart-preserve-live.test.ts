@@ -1,7 +1,13 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { createHeadlessPidRegistry } from "../spawn-process/headless-pid-registry.js";
 const fake = vi.hoisted(() => ({ entries: [] as any[], alive: new Set<number>(), kill: vi.fn(), groupKill: vi.fn(), writes: [] as any[] }));
-vi.mock("@blackbelt-technology/pi-dashboard-shared/platform/process.js", () => ({ isProcessAlive: (pid: number) => fake.alive.has(pid), killProcess: fake.kill, killPidWithGroup: fake.groupKill }));
+vi.mock("@blackbelt-technology/pi-dashboard-shared/platform/process.js", () => ({
+  signalZero: (pid: number) => fake.alive.has(pid) ? "alive" : "esrch",
+  probeProcessStart: (pid: number) => fake.alive.has(pid) ? Date.now() - 9 * 86400000 : null,
+  killProcess: fake.kill,
+  killPidWithGroup: fake.groupKill,
+  killProcessGroup: fake.groupKill,
+}));
 vi.mock("../auth/test-env-guard.js", () => ({ isUnsafeTestHomeScan: () => false }));
 vi.mock("../persistence/json-store.js", () => ({ readJsonFile: () => ({ entries: fake.entries }), writeJsonFile: (_path: string, data: unknown) => { fake.writes.push(data); } }));
 beforeEach(() => { fake.entries = []; fake.alive.clear(); fake.kill.mockReset(); fake.groupKill.mockReset(); fake.writes = []; });

@@ -10,6 +10,8 @@ import type {
 } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import type { ResearchModelTier } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
 import { useApiBase } from "../../lib/api/api-context.js";
+import { ApiHttpError } from "../../lib/api/fetch-json.js";
+import { createResearchPoll, RESEARCH_READ_TIMEOUT_MS } from "../../lib/api/research-poll.js";
 
 export interface CollaborationLimits { maxMultiAgents: number; maxSubagents: number }
 export interface CollaborationMember {
@@ -217,11 +219,11 @@ class CollaborationRequestError extends Error {
 
 async function request(url: string, options: RequestInit) {
   const response = await fetch(url, options);
-  const body = await response.json().catch(() => null);
   if (!response.ok) {
+    const body = await response.json().catch(() => null);
     throw new CollaborationRequestError(response.status, typeof body?.code === "string" ? body.code : `HTTP ${response.status}`);
   }
-  return snapshotOf(body);
+  return snapshotOf(await response.json());
 }
 
 export function useResearchCollaboration(cwd: string, visible: boolean, connectionGeneration?: number, { poll = true } = {}) {
@@ -229,6 +231,7 @@ export function useResearchCollaboration(cwd: string, visible: boolean, connecti
   const socket = usePluginSocket();
   const authorized = useShellConnectionStatus() !== "auth_required";
   const scope = JSON.stringify([apiBase, cwd, connectionGeneration, authorized]);
+  const read = useMemo(() => createResearchPoll(), [scope, socket]);
   const endpoint = `${apiBase}/api/res-workflow/collaboration`;
   const currentScope = useRef(scope);
   currentScope.current = scope;
@@ -268,16 +271,18 @@ export function useResearchCollaboration(cwd: string, visible: boolean, connecti
     refreshQueued.current = false;
     const controller = new AbortController();
     reading.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(RESEARCH_READ_TIMEOUT_MS)]);
     try {
-      const next = await request(`${endpoint}?${new URLSearchParams({ cwd })}`, {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
-      });
+      const next = snapshotOf(await read(`${endpoint}?${new URLSearchParams({ cwd })}`, { signal }));
       if (currentScope.current === scope && !controller.signal.aborted) setRecord({ scope, snapshot: next, error: null });
     } catch (error) {
       if (currentScope.current === scope && !controller.signal.aborted) {
-        const refused = error instanceof CollaborationRequestError && [401, 403, 404].includes(error.status);
+        const refused = error instanceof ApiHttpError && [401, 403, 404].includes(error.status);
+        const message = signal.aborted ? "协作状态读取超时，稍后自动重试。"
+          : error instanceof SyntaxError || error instanceof TypeError ? "协作数据未完整接收，稍后自动重试。"
+          : error instanceof Error ? error.message : "读取协作状态失败";
         setRecord(previous => ({ scope, snapshot: !refused && previous?.scope === scope ? previous.snapshot : null,
-          error: error instanceof Error ? error.message : "读取协作状态失败" }));
+          error: message }));
       }
     } finally {
       if (reading.current === controller) {
@@ -285,12 +290,14 @@ export function useResearchCollaboration(cwd: string, visible: boolean, connecti
         if (refreshQueued.current) void refresh();
       }
     }
-  }, [authorized, cwd, endpoint, scope, visible]);
+  }, [authorized, cwd, endpoint, scope, visible, read]);
 
   useEffect(() => {
     if (!visible || !authorized) return;
     void refresh();
-    const timer = poll ? window.setInterval(() => void refresh(), 3000) : undefined;
+    const timer = poll ? window.setInterval(() => {
+      if (!reading.current) void refresh();
+    }, socket?.readyState === 1 ? 10_000 : 3_000) : undefined;
     const onVisible = () => void refresh();
     const onChanged = (event: Event) => {
       const update = (event as CustomEvent<{ cwd: string; endpoint: string }>).detail;

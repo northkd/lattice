@@ -36,7 +36,7 @@
 
 最初fresh remote clone运行旧installer时，离线测试28/28、命令exit0、Pi版本1.0.0都通过，但13扩展manifest全不存在。**该原始运行仍保留为完整安装失败**，不因为后续代码改了就改写历史。
 
-Pi 1.0.0的`update --extensions`跳过精确固定npm来源；该次检查还用了PI_OFFLINE使update提前返回。第一次修正显式npm安装并验证manifest（32离线用例通过），当时资源不足未重装。当前进一步保存实际传递依赖锁、使用npm ci，并显式应用hash保护的subagents源补丁。完整安装的最终结果以[VALIDATION.md](VALIDATION.md)为准。
+Pi 1.0.0的`update --extensions`跳过精确固定npm来源；该次检查还用了PI_OFFLINE使update提前返回。第一次修正显式npm安装并验证manifest（32离线用例通过），当时资源不足未重装。当前进一步保存实际传递依赖锁、使用npm ci，并显式应用hash保护的subagents源补丁。完整安装的最终结果以[VALIDATION.md](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/VALIDATION.md)为准。
 
 若安装中断，已有settings不覆盖。非空但不完整的npm目录需要本人先审查并隔离，再继续锁安装；工具不会自动删除其中的无关包。
 

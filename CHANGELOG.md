@@ -1,5 +1,11 @@
 # Changelog
 
+## Lattice 0.50.1 — 2026-12-27
+
+- 工作台按项目读取会话列表，重复查询时省略未变化的大字段。重试期间保留上次成功读取的记录。
+- 同步服务按项目索引历史会话，优先处理有变化的文件，减少反复解析旧记录造成的延迟。
+- Dashboard 0.12.1 分块读取长会话，按需加载图片解码器，及时释放过期缓存。工作线程空闲两分钟后退出，下次使用时自动启动。
+
 ## Lattice 0.50.0 — 2026-12-27
 
 `main` 启用全新 Web Workbench 和 Editorial Chat。上一版 `main`（Lattice 0.32.0）原样归档至 [`0.40` 分支](https://github.com/northkd/lattice/tree/0.40)。
@@ -116,7 +122,7 @@
 - 均速限定同一 provider、model 和主/子 agent 类型；观测与估算分别加权，缺失计时保持未知，极慢正速率保留精度。
 - 面板修正模型名称与速度错配，移除把历史均速当作实时 TPS 的展示；报告思考 token 但未观测到思考首输出时采用保守的全程估算。
 - 缓存预热不重置正在跟踪的 assistant 计时；请求起点歧义保留未知，历史重放不生成新实测；失败记录保留实际用量与费用。
-- Speed plugin 137 项、Harness 326 项、监督离线 64 项通过；覆盖层 632 个文件，完整类型检查仍有 61 条既有诊断、无新增。计时限制、扩展重载与验证范围见[模型测速说明](docs/model-speed/implementation.md)及[验证记录](docs/model-speed/validation.json)。本次没有发送付费模型测速请求。
+- Speed plugin 137 项、Harness 326 项、监督离线 64 项通过；覆盖层 632 个文件，完整类型检查仍有 61 条既有诊断、无新增。计时限制、扩展重载与验证范围见[模型测速说明](docs/model-speed/implementation.md)及[验证记录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/model-speed/validation.json)。本次没有发送付费模型测速请求。
 
 ## 目标委托与主 agent 上下文减负 — 2026-11-06
 
@@ -125,7 +131,7 @@
 - 默认模型回执最多 8 KiB，详情最多 16 KiB，保留失败与阻塞状态，支持记录版本校验的分页和未变更状态压缩；工作台记忆块最多 8 KiB，固定指导另计。
 - 子会话启动提示保持在原生 16 KiB 上限内，完整任务仍持久保存并可按需取回；创建回执不再重复返回全量任务。只读约束沿协调者和后代继承，只能收紧。
 - 子会话首次任务提示等待可信工作区登记，临时注册及关联失败不会提前消费提示。
-- Harness 308 项、监督离线 64 项、原生定向 9 项、重新部署后的浏览器 29 项通过；类型检查仍有 61 条既有诊断，新增 0 条。合成测量只量化返回文本字节，不代表真实 token、费用或长任务完成率，见[减负实现说明](docs/autonomous-collaboration/context-offload.md)与[验证记录](docs/autonomous-collaboration/context-offload-validation.json)。
+- Harness 308 项、监督离线 64 项、原生定向 9 项、重新部署后的浏览器 29 项通过；类型检查仍有 61 条既有诊断，新增 0 条。合成测量只量化返回文本字节，不代表真实 token、费用或长任务完成率，见[减负实现说明](docs/autonomous-collaboration/context-offload.md)与[验证记录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/context-offload-validation.json)。
 
 ## 长任务授权、递归分发与协作画布 — 2026-11-06
 
@@ -145,14 +151,14 @@
 - 保存可选 Hermes `0.1.0` 补丁、原始／目标文件hash与隔离目录应用脚本；不自动重启或启动目标，不计入默认13扩展锁。
 - 增加21项CNY费率模板，仅含provider、模型ID与cost；手动合并，不覆盖现有模型配置。
 - 同步1GiB小内存门槛与子代理运行约定；保留开发中的历史重放候选，不把源码快照等同部署或新机验收。
-- 实际本轮检查结果见 `docs/VALIDATION.md`，旧日期条目保留当时发布边界。
+- 实际本轮检查结果见 [历史验证记录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/VALIDATION.md)，旧日期条目保留当时发布边界。
 
 ## 阶段式后台主线监督与布局修复 — 2026-10-15
 
 - 导出主线监管policy v2/cadence v1：方向与科学验收分开，仅准确偏离分支受限；新material与真正阶段checkpoint同时存在才自动审查，同阶段测试/记录/收尾不逐步调用模型。
 - 保存只读fresh/async监督角色、受控嵌套边界、人工决定/精确短操作许可与证据完整性回归；现有分支放行不是尚未实现的持久人工流程裁决。
 - 去除作者固定provider/model与机器路径，改为`PI_RESEARCH_SUPERVISOR_MODEL`显式认证模型；离线/实际public RPC/SDK no-model门禁分开，不发布私人研究状态或日志。
-- 修复Subagents执行流与主会话长正文/URL/行内可点击路径溢出；长内容默认限高预览，支持「展开全文 / 收起」，代码/表格保留内部滚动。独立CSS/原生DOM增强不替换已有JavaScript与速度监控功能，无会话/服务重启。最终实际验证范围见`docs/VALIDATION.md`。
+- 修复Subagents执行流与主会话长正文/URL/行内可点击路径溢出；长内容默认限高预览，支持「展开全文 / 收起」，代码/表格保留内部滚动。独立CSS/原生DOM增强不替换已有JavaScript与速度监控功能，无会话/服务重启。最终实际验证范围见[历史验证记录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/VALIDATION.md)。
 
 ## 当前可用版本源码补齐 — 2026-10-13
 

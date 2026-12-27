@@ -131,6 +131,29 @@ function fixture(opts: { autoProvisionSupervisor?: boolean } = {}) {
 }
 
 describe("Dashboard managed collaboration route integration", () => {
+  it("rechecks access and sends changed fields only to polling clients", async () => {
+    const f = fixture();
+    const read = (tags: string[] = [], cwd = f.cwd) => f.app.inject({
+      method: "GET", url: `/api/res-workflow/collaboration?cwd=${encodeURIComponent(cwd)}`,
+      headers: { "x-pi-research-poll": ["v1", ...tags].join(",") },
+    });
+    const first = await read();
+    expect(first.headers["cache-control"]).toContain("no-store");
+    const { data, tags } = first.json();
+    expect(data.tenures).toEqual([]);
+    expect(tags.tenures).toMatch(/^[\w-]{43}$/);
+    const sent = Object.values<string>(tags);
+    const again = (await read(sent)).json();
+    expect(again.data).not.toHaveProperty("tenures");
+    expect(again.tags.tenures).toBe(tags.tenures);
+    expect((await read(sent, "/forbidden")).statusCode).toBeGreaterThanOrEqual(400);
+    await f.mutate({ action: "select-main", sessionId: "main-a" });
+    const changed = (await read(sent)).json();
+    expect(changed.data.tenures[0].mainSessionId).toBe("main-a");
+    expect(changed.tags.tenures).not.toBe(tags.tenures);
+    expect((await f.snapshot()).tenures).toEqual(changed.data.tenures);
+  });
+
   it("admits router telemetry only for a verified local participant and links it to a plan", async () => {
     const f = fixture();
     const decision = {

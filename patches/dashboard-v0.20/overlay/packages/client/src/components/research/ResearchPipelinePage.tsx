@@ -103,13 +103,13 @@ export function ResearchPipelinePage({
   const closeQueueModal = () => {
     setQueueOpen(false);
   };
-  const mainAgent = useResearchMainAgent({ cwd, visible, connectionGeneration, refreshSignal, managed: {
+  const mainAgent = useResearchMainAgent({ cwd, visible, connectionGeneration, managed: {
     selectedId: collaboration.snapshot?.currentMainSessionId ?? null, pending: collaboration.pending,
     available: collaboration.snapshot?.adopted === true, error: collaboration.error,
     select: id => { void collaboration.change({ action: "select-main", sessionId: id }); },
   } });
   const stageLauncher = useRef<ResearchExecutionPanelsHandle>(null);
-  const { snapshot, adoption, adopted, loading, refreshing, error, checkedAt, refresh, workbench, observationStatus, observationError } = useResearchLoopLive({ cwd, refreshSignal, connectionGeneration, resyncWatch });
+  const { snapshot, adoption, adopted, loading, refreshing, error, checkedAt, refresh, workbench, observationStatus, observationError } = useResearchLoopLive({ cwd, active: visible, refreshSignal, connectionGeneration, resyncWatch });
   const projection = useMemo(() => projectResearch(snapshot ?? EMPTY, workbench), [snapshot, workbench]);
   const state = snapshot?.state, attempts = snapshot?.attempts ?? [], claims = state?.claims ?? [];
   const objective = state?.charter?.objective?.trim() || null;
@@ -223,6 +223,13 @@ export function ResearchPipelinePage({
   const currentStage = STAGES.find(stage => stage.id === projection.stage);
   const stageIndex = STAGES.findIndex(stage => stage.id === projection.stage);
   const observationStale = observationStatus !== "current";
+  const syncLabel = refreshing ? "同步中"
+    : error ? "记录读取失败"
+    : !adopted ? "未接入"
+    : observationStatus === "loading" ? "同步中"
+    : observationStatus === "expired" ? "心跳过期"
+    : observationStale ? (observationError ? "观测读取失败" : "观测不可用")
+    : workbench?.coverage.partial ? "已同步 · 部分记录" : "已同步";
   const legacyInstances = projection.runs.flatMap(run => run.steps.map(step => ({ run, step })));
   const chosenLegacy = selection ? legacyInstances.filter(row =>
     row.run.runId === selection.execution?.workflowRunId && row.step.key === selection.execution?.workflowKey ||
@@ -294,9 +301,9 @@ export function ResearchPipelinePage({
         {surface === "workbench" && <button type="button" className="research-workspace-action primary" onClick={openIntake}>项目设置</button>}
         <button type="button" className="research-workspace-action" aria-pressed={overviewOpen} onClick={() => setOverviewOpen(!overviewOpen)}>运行概览</button>
         <button type="button" className="research-workspace-action" onClick={refresh} disabled={refreshing} aria-label="刷新状态"><Icon path={mdiRefresh} size={0.6} className={refreshing ? "animate-spin" : ""} /></button>
-        <span data-testid="research-sync-status" className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-tertiary)] whitespace-nowrap">
+        <span data-testid="research-sync-status" title={error ?? observationError ?? (workbench?.coverage.partial ? "实时状态已更新，部分历史或执行详情未展示。" : undefined)} className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-tertiary)] whitespace-nowrap">
           <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${refreshing ? "bg-[var(--accent-primary)] animate-pulse" : error || observationStale ? "bg-[var(--accent-orange)]" : "bg-[var(--accent-green)]"}`} />
-          {refreshing ? "同步中" : error ? "待同步" : observationStale ? "待同步" : "已同步"}
+          {syncLabel}
         </span>
       </div>
     </header>
@@ -311,7 +318,7 @@ export function ResearchPipelinePage({
         connectionGeneration={connectionGeneration}
         refreshSignal={refreshSignal}
         onRebound={refresh}
-        accessSlot={<ResearchAccessControls cwd={cwd} connectionGeneration={connectionGeneration} />}
+        accessSlot={<ResearchAccessControls cwd={cwd} visible={visible} connectionGeneration={connectionGeneration} />}
         metaSlot={
           collaboration.snapshot ? (
             <ResearchCollaborationMetaControls
@@ -432,7 +439,7 @@ export function ResearchPipelinePage({
           {/* Sync Status & Refresh */}
           <div className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
             <span data-testid="research-sync-status" className="hidden sm:inline">
-              {refreshing ? "正在同步" : error ? "科研记录待同步" : "科研记录每 5 秒同步"}
+              {refreshing ? "正在同步" : error ? "科研记录待同步" : "科研记录自动同步"}
             </span>
             {checkedAt && (
               <time
@@ -510,7 +517,7 @@ export function ResearchPipelinePage({
           role="alert"
           className="shrink-0 border-b border-[var(--severity-warning-border)] bg-[var(--severity-warning-bg)] px-4 py-2 text-xs text-[var(--severity-warning-fg)]"
         >
-          暂未同步：{error}{state ? "；保留上次成功读取的正式记录。" : ""}
+          暂未同步：{error.replace(/。$/, "")}。{state ? "保留上次成功读取的正式记录。" : ""}
         </div>
       )}
 
@@ -539,7 +546,7 @@ export function ResearchPipelinePage({
           onClose={() => setTodoTarget(null)}
           onInspectSession={handleInspectQueueSession}
         />
-        {surface === "workbench" && !adopted && <div className="research-intake-hint"><div><strong>接入已有研究资料</strong><p>选择目录资料与历史会话，核对来源后确认接入。</p></div><button type="button" className="research-workspace-action" onClick={openIntake}>开始接入</button></div>}
+        {surface === "workbench" && !error && !adopted && <div className="research-intake-hint"><div><strong>接入已有研究资料</strong><p>选择目录资料与历史会话，核对来源后确认接入。</p></div><button type="button" className="research-workspace-action" onClick={openIntake}>开始接入</button></div>}
         {surface === "workbench" && (activeTab === "workflow" || activeTab === "all") && <ResearchStageOverview projection={projection} objective={objective} viewStage={viewStage} onSelectStage={setViewStage} onStartStage={stage => stageLauncher.current?.openStage(stage)} onOpenArtifact={onOpenArtifact} />}
         {/* TAB 1: Agent 协作网络 (Teams View) */}
         {keeps("teams") && (
@@ -567,6 +574,7 @@ export function ResearchPipelinePage({
         {keeps("workflow") && (
           <div hidden={!shows("workflow")}>
             <ResearchExecutionPanels
+              sessionInfoMap={mainAgent.sessionInfo}
               ref={stageLauncher}
               compactStages={surface !== "legacy"}
               visible={visible && shows("workflow")}
@@ -665,7 +673,7 @@ export function ResearchPipelinePage({
                     >
                       · {observationError ??
                         (observationStatus === "current"
-                          ? "执行观测每 5 秒自动更新。"
+                          ? "执行观测自动更新。"
                           : observationStatus === "loading"
                           ? "正在读取执行观测…"
                           : "当前执行观测尚不可用；正式科研记录独立保留。")}

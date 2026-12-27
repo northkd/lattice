@@ -149,7 +149,7 @@ node --test tests/research-without-budgets.test.mjs \
 预算定向日志：`.runtime/qa-controls-budget/budget-after.log`。
 总览独立 UI 日志：`.runtime/qa-controls-budget/overview-after.log`。
 新会话生命周期日志：`.runtime/qa-access-backend-20261106/native-session-before-transcript.log`。
-公开核验结果：[首条转录前的原生会话验证](evidence/native-session-before-transcript.json)。
+公开核验结果：[首条转录前的原生会话验证](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/evidence/native-session-before-transcript.json)。
 
 ## 本轮集成验证
 
@@ -171,10 +171,10 @@ node --test tests/research-without-budgets.test.mjs \
 生产构建成功不替代 TypeScript 诊断状态。
 本轮尚未运行真实付费模型或连续十几个小时的科研作业。
 
-[完整验证清单](validation.json)保存分组、构建、覆盖层及验证范围。
-[浏览器报告](evidence/browser-report.json)记录 35 项检查。
-[部署摘要](evidence/deployment-summary.json)记录实际服务与生产客户端匹配。
-[TypeScript 对比](evidence/typescript-comparison.json)保留 61 条既有诊断的基线比较。
+[完整验证清单](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/validation.json)保存分组、构建、覆盖层及验证范围。
+[浏览器报告](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/evidence/browser-report.json)记录 35 项检查。
+[部署摘要](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/evidence/deployment-summary.json)记录实际服务与生产客户端匹配。
+[TypeScript 对比](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/evidence/typescript-comparison.json)保留 61 条既有诊断的基线比较。
 
 ## 部署画面与范围
 
@@ -185,13 +185,13 @@ node --test tests/research-without-budgets.test.mjs \
 浏览器覆盖 1920、1440、1100、768、360 像素宽度及深色主题。
 本轮未修改用户生产机器。
 
-![实际服务保存完全访问模式；研究任务数据为合成演示](screenshots/17-full-access-1440.png)
+![实际服务保存完全访问模式；研究任务数据为合成演示](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/screenshots/17-full-access-1440.png)
 
-![主 Agent 选择、打开主对话和定向发送任务入口](screenshots/19-main-agent-selection-1440.png)
+![主 Agent 选择、打开主对话和定向发送任务入口](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/screenshots/19-main-agent-selection-1440.png)
 
-![五个工作流阶段各自保留独立启动按钮](screenshots/21-workflow-stage-actions-1440.png)
+![五个工作流阶段各自保留独立启动按钮](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/screenshots/21-workflow-stage-actions-1440.png)
 
-[研究总览与真实用量](screenshots/18-research-overview-1440.png) · [阶段首条 Prompt 编辑](screenshots/20-independent-stage-editor-1440.png) · [360 像素工作台](screenshots/08-workbench-light-360.png)
+[研究总览与真实用量](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/screenshots/18-research-overview-1440.png) · [阶段首条 Prompt 编辑](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/screenshots/20-independent-stage-editor-1440.png) · [360 像素工作台](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/screenshots/08-workbench-light-360.png)
 
 ## 实现位置
 

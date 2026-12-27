@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ResearchPipelinePage } from "../ResearchPipelinePage.js";
 import { ResearchPersistentDrawer } from "../ResearchWorkspaceSummary.js";
@@ -8,7 +8,7 @@ import { summarizePlansForScope } from "../research-plan-topology.js";
 import { SplitWorkspaceProvider, useSplitWorkspace } from "../../split/SplitWorkspaceContext.js";
 import type { ResearchWorkbenchObservation } from "@blackbelt-technology/pi-dashboard-shared/research-workbench.js";
 import type { RouterDecisionRecord } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
-import type { CollaborationSnapshot } from "../use-research-collaboration.js";
+import { useResearchCollaboration, type CollaborationSnapshot } from "../use-research-collaboration.js";
 
 const { liveState } = vi.hoisted(() => ({ liveState: {
   snapshot: { state: { charter: { objective: "可追溯的阶段任务", revision: 1 }, budget: { maxAttempts: 12 }, claims: [] }, attempts: [], events: [], receipt: null },
@@ -45,6 +45,93 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("research workspace surfaces", () => {
+  it("shares a single project catalogue across panels, coalesces events and pauses when hidden", async () => {
+    const socket = Object.assign(new EventTarget(), { readyState: 1 });
+    liveState.socket = socket;
+    const cwd = "/test/project";
+    const list = { cwd, adopted: true, sessions: [{ id: "main", name: "Main", status: "idle", cwd }] };
+    const requests: RequestInit[] = [];
+    let finish!: () => void;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/connection?")) {
+        requests.push(init!);
+        if (requests.length === 1) await new Promise<void>(resolve => { finish = resolve; });
+        return response(list);
+      }
+      return response(url.includes("/collaboration") ? emptyCollaboration(cwd) : { data: [] });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    vi.useFakeTimers();
+    const change = () => socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({
+      type: "session_added", session: { id: "agent", cwd },
+    }) }));
+    try {
+      render(<ResearchPipelinePage cwd={cwd} surface="workbench" />);
+      await act(async () => vi.advanceTimersByTimeAsync(9000));
+      expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith("/api/sessions"))).toHaveLength(0);
+      expect(requests).toHaveLength(1);
+      expect(new Headers(requests[0]?.headers).get("x-pi-research-poll")).toBe("v1");
+      change(); change();
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      expect(requests).toHaveLength(1);
+      await act(async () => { finish(); await vi.advanceTimersByTimeAsync(500); });
+      expect(requests).toHaveLength(2);
+      vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      fireEvent(document, new Event("visibilitychange"));
+      change();
+      await act(async () => vi.advanceTimersByTimeAsync(32000));
+      expect(requests).toHaveLength(2);
+      vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      fireEvent(document, new Event("visibilitychange"));
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      expect(requests).toHaveLength(3);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("distinguishes interrupted downloads from malformed collaboration data and clears denied records", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(response(emptyCollaboration()))
+      .mockResolvedValueOnce(response({})).mockResolvedValueOnce(new Response('{"cwd":', { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(response(emptyCollaboration())).mockResolvedValueOnce(new Response("denied", { status: 403 }));
+    vi.stubGlobal("fetch", fetch);
+    const { result } = renderHook(() => useResearchCollaboration("/test/project", true, 1, { poll: false }));
+    await waitFor(() => expect(result.current.snapshot?.revision).toBe(8));
+    const refresh = () => act(async () => { await result.current.refresh(); });
+    await refresh();
+    expect(result.current.error).toBe("协作响应无效");
+    await refresh();
+    expect(result.current.error).toContain("协作数据未完整接收");
+    expect(result.current.snapshot?.revision).toBe(8);
+    await refresh();
+    expect(result.current.error).toBeNull();
+    await refresh();
+    expect(result.current.snapshot).toBeNull();
+    expect(result.current.error).toContain("403");
+  });
+
+  it("separates failed reads, missed heartbeats and partial history from onboarding", () => {
+    const page = () => <ResearchPipelinePage cwd="/test/project" surface="workbench" />;
+    const status = () => screen.getByTestId("research-sync-status").textContent;
+    const original = { ...liveState };
+    try {
+      Object.assign(liveState, { error: "读取失败" });
+      const view = render(page());
+      expect(status()).toBe("记录读取失败");
+      expect(screen.queryByText("开始接入")).toBeNull();
+      Object.assign(liveState, { error: null, adopted: true, observationStatus: "stale", observationError: "读取观测失败" });
+      view.rerender(page());
+      expect(status()).toBe("观测读取失败");
+      liveState.observationStatus = "expired";
+      view.rerender(page());
+      expect(status()).toBe("心跳过期");
+      Object.assign(liveState, { observationStatus: "current", observationError: null, workbench: {
+        coverage: { partial: true, reasons: ["history-discovery-capacity"] }, executions: [], relations: [],
+        observedUsage: { responses: 0 }, updatedAt: liveState.checkedAt, heartbeatAt: liveState.checkedAt,
+      } });
+      view.rerender(page());
+      expect(status()).toBe("已同步 · 部分记录");
+    } finally { Object.assign(liveState, original); }
+  });
   it("threads routing, shared evidence and model tiers from collaboration snapshots to the Classic workspace", async () => {
     const state = emptyCollaboration();
     const decidedAt = "2026-12-02T04:00:00.000Z";

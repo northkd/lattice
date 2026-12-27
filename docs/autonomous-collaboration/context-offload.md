@@ -63,7 +63,7 @@ Research Memory 优先保留目标、验收条件、约束和非目标。截断�
 
 ## 合成字节基准与验证边界
 
-基准日期为 **2026-11-06**，原始运行产物为 `.runtime/qa-context-20261106/context-budget.json`，仓库保留[基准记录副本](evidence/context-budget.json)及[测量脚本](../../scripts/measure-dispatch-context.mjs)。方法是用相同的合成 snapshot，分别经过旧的 `JSON.stringify(snapshot, null, 2)` 路径和当前生产函数 `projectDispatchContext`，测量实际模型可见文本的 UTF-8 字节数。
+基准日期为 **2026-11-06**，原始运行产物为 `.runtime/qa-context-20261106/context-budget.json`，仓库保留[基准记录副本](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/evidence/context-budget.json)及[测量脚本](../../scripts/measure-dispatch-context.mjs)。方法是用相同的合成 snapshot，分别经过旧的 `JSON.stringify(snapshot, null, 2)` 路径和当前生产函数 `projectDispatchContext`，测量实际模型可见文本的 UTF-8 字节数。
 
 | 合成输入 | 旧文本字节 | 新文本字节 | 本次文本减少 | 保留失败标记 |
 |---|---:|---:|---:|---:|
@@ -72,4 +72,4 @@ Research Memory 优先保留目标、验收条件、约束和非目标。截断�
 
 第一组每项任务说明 600 字符、摘要 400 字符、2 条各 48 字符的证据路径；第二组分别为 4,000、4,000 和 16 条各 1,002 字符的路径。上述数据是**合成输入的字节比较，不是真实模型 token、费用、任务质量或端到端总消耗测量**。分工会把详细工作移到独立会话，不能据此推断所有 agent 合计节省同样比例的 token。
 
-本轮测试与部署记录见 [context-offload-validation.json](context-offload-validation.json)。本文不宣称已经完成真实模型或连续十几个小时的科研运行验证。
+本轮测试与部署记录见 [context-offload-validation.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/context-offload-validation.json)。本文不宣称已经完成真实模型或连续十几个小时的科研运行验证。

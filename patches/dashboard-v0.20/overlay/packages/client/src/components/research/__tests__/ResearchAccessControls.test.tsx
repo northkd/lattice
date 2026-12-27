@@ -24,6 +24,30 @@ beforeEach(() => { api.get.mockReset(); api.update.mockReset(); api.base = ''; }
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('direct workspace access mode', () => {
+  it('skips overlapping checks and suspends background permission polling', async () => {
+    vi.useFakeTimers();
+    const pending = deferred<ReturnType<typeof state>>();
+    api.get.mockReturnValueOnce(pending.promise).mockResolvedValue(state());
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    try {
+      const view = render(<ResearchAccessControls cwd="/project" />);
+      await act(async () => vi.advanceTimersByTimeAsync(16000));
+      expect(api.get).toHaveBeenCalledTimes(1);
+      await act(async () => pending.resolve(state()));
+      hidden.mockReturnValue(true);
+      fireEvent(document, new Event('visibilitychange'));
+      await act(async () => vi.advanceTimersByTimeAsync(32000));
+      expect(api.get).toHaveBeenCalledTimes(1);
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event('visibilitychange'));
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(api.get).toHaveBeenCalledTimes(2);
+      view.rerender(<ResearchAccessControls cwd="/project" visible={false} />);
+      await act(async () => vi.advanceTimersByTimeAsync(32000));
+      expect(api.get).toHaveBeenCalledTimes(2);
+    } finally { hidden.mockRestore(); }
+  });
+
   it('saves one explicit selection without task, budget, expiry or a second approval', async () => {
     api.get.mockResolvedValue(state());
     const saving = deferred<ReturnType<typeof state>>();

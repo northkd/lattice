@@ -10,14 +10,14 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-C46545?style=flat-square" alt="License: Apache 2.0"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2022.19-453F3A?style=flat-square" alt="Node.js >= 22.19"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-453F3A?style=flat-square" alt="Platform: Linux | macOS"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.50.0-C46545?style=flat-square" alt="Version 0.50.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.50.1-C46545?style=flat-square" alt="Version 0.50.1"></a>
   <a href="docs/DEVELOPMENT.md"><img src="https://img.shields.io/badge/PRs-welcome-577568?style=flat-square" alt="PRs welcome"></a>
   <a href="https://github.com/northkd/lattice/stargazers"><img src="https://img.shields.io/github/stars/northkd/lattice?style=flat-square&amp;color=C46545" alt="GitHub stars"></a>
 </p>
 
 **[快速开始](#快速开始)** · **[界面演示](#界面演示)** · **[核心能力](#核心能力)** · **[科研完整性](#科研完整性)** · **[架构](#架构)** · **[版本与文档](#版本与文档)**
 
-`main` 为 **Lattice 0.50**，上一版工作台（0.32.0）已归档至 [`0.40` 分支](https://github.com/northkd/lattice/tree/0.40)。
+`main` 为 **Lattice 0.50.1**，改版前的工作台（0.32.0）已归档至 [`0.40` 分支](https://github.com/northkd/lattice/tree/0.40)。
 
 <p align="center">
   <a href="https://raw.githubusercontent.com/northkd/lattice/main/doc/images/lattice-demo.mp4"><img src="doc/images/lattice-demo.gif" width="100%" alt="Lattice 0.50 演示 sparse-attention-scaling 项目中的 FlashSparse-MLA 128K 消融实验，从对话切到任务拓扑，查看队友通信、分组子任务和黑板证据，再打开文件分屏并切换主题"></a>
@@ -294,6 +294,8 @@ EOF
 
 然后打开 **<http://127.0.0.1:8000/>**。
 
+服务器内存紧张时，可在上述两个服务的运行环境中为 `NODE_OPTIONS` 添加 `--max-semi-space-size=4`。这会缩小 Node.js 的新生代空间，可能增加垃圾回收频率。保留已有的堆上限设置，避免重复指定同一参数。
+
 远程部署建议通过 `ssh -L 8000:127.0.0.1:8000 your-server` 转发端口，避免将管理端口直接暴露到公网。如果网页看不到 Multi-Agent 或 Subagent 的实时进度，先检查终端 2 的同步进程和两个终端的环境变量。
 
 ### 4. 先试一个隔离示例
@@ -308,7 +310,7 @@ node scripts/create-demo-project.mjs /tmp/lattice-demo
 
 | 分支 | 版本 | 用途 |
 | --- | --- | --- |
-| [`main`](https://github.com/northkd/lattice/tree/main) | **Lattice 0.50.0** | 当前开发和发布分支，包含全新 Editorial Workbench 与 Dashboard 0.12.1 覆盖层。 |
+| [`main`](https://github.com/northkd/lattice/tree/main) | **Lattice 0.50.1** | 当前开发和发布分支，包含工作台同步修复及 Dashboard 0.12.1 内存优化。 |
 | [`0.40`](https://github.com/northkd/lattice/tree/0.40) | Lattice 0.32.0 | 本次改版前的 `main` 原样归档。 |
 | [`0.30`](https://github.com/northkd/lattice/tree/0.30) | Pi Research Harness | 0.31 更名前的 `main` 快照，`package.json` 仍标为 `0.20.0`。 |
 | [`0.20`](https://github.com/northkd/lattice/tree/0.20) | Pi Research Harness | 更早的历史快照。 |

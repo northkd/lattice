@@ -19,6 +19,39 @@ async function flush() { await act(async () => { for (let i = 0; i < 24; i++) aw
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-30T10:00:00.000Z")); digest.mockClear(); vi.stubGlobal("crypto", { subtle: { digest } }); Object.defineProperty(document, "hidden", { configurable: true, value: false }); });
 afterEach(() => { cleanup(); runtime.socket = null; vi.unstubAllGlobals(); vi.useRealTimers(); });
 describe("owner-scoped scientific execution observations", () => {
+  it("coalesces file hints without aborting a slow observation", async () => {
+    let finish!: (response: Response) => void;
+    const promise = new Promise<Response>(resolve => { finish = resolve; });
+    const fetcher = vi.fn(async () => response(value())).mockReturnValueOnce(promise);
+    vi.stubGlobal("fetch", fetcher);
+    const { result, rerender } = renderHook((signal: string) => useResearchWorkbenchLive({
+      cwd: "/project", adopted: true, adoption, charter, refreshSignal: signal,
+    }), { initialProps: "initial" });
+    await flush();
+    rerender("a"); await flush();
+    rerender("b"); await flush();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    finish(response(value())); await flush();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(result.current.observationStatus).toBe("current");
+  });
+  it("allows two 30s collector periods, reports missed heartbeats, and recovers", async () => {
+    const initial = value();
+    const fetcher = vi.fn(async () => response(initial));
+    vi.stubGlobal("fetch", fetcher);
+    const { result } = renderHook(() => useResearchWorkbenchLive({ cwd: "/project", adopted: true, adoption, charter }));
+    await flush();
+    for (let seconds = 5; seconds <= 65; seconds += 5) {
+      await act(async () => vi.advanceTimersByTime(5000));
+      await flush();
+      expect(result.current.observationStatus).toBe(seconds <= 60 ? "current" : "expired");
+    }
+    expect(result.current.workbench?.heartbeatAt).toBe(initial.heartbeatAt);
+    fetcher.mockResolvedValueOnce(response(value()));
+    await act(async () => vi.advanceTimersByTime(5000));
+    await flush();
+    expect(result.current.observationStatus).toBe("current");
+  });
   it("hashes the current raw charter instead of the pre-confirmation adoption hash", async () => {
     const fetcher = vi.fn(async () => response(value())); vi.stubGlobal("fetch", fetcher);
     const { result } = renderHook(() => useResearchWorkbenchLive({ cwd: "/project", adopted: true, adoption, charter })); await flush();

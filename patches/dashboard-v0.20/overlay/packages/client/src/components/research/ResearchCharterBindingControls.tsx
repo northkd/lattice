@@ -44,6 +44,7 @@ export function ResearchCharterBindingControls({ cwd, sessionId, visible = true,
   const mounted = useRef(false);
   const readSequence = useRef(0);
   const readController = useRef<AbortController | null>(null);
+  const queued = useRef(false);
   const writing = useRef<{ scope: string; controller: AbortController } | null>(null);
   const onReboundRef = useRef(onRebound);
   onReboundRef.current = onRebound;
@@ -56,33 +57,47 @@ export function ResearchCharterBindingControls({ cwd, sessionId, visible = true,
       mounted.current = false;
       ++readSequence.current;
       readController.current?.abort();
+      readController.current = null;
+      queued.current = false;
       writing.current?.controller.abort();
       writing.current = null;
     };
   }, [scope]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async function refresh(): Promise<void> {
     if (writing.current?.scope === scope) return;
+    if (readController.current) { queued.current = true; return; }
     const sequence = ++readSequence.current;
-    readController.current?.abort();
     const controller = new AbortController();
     readController.current = controller;
     const active = () => mounted.current && currentScope.current === scope && sequence === readSequence.current && !controller.signal.aborted;
     setState(previous => ({ scope, value: previous.scope === scope ? previous.value : null, saving: false, reading: true, error: null }));
     try {
-      const value = await getResearchCharterBinding(cwd, sessionId || undefined, controller.signal);
+      const value = await getResearchCharterBinding(cwd, sessionId || undefined, AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)]));
       if (active()) setState({ scope, value, saving: false, reading: false, error: null });
     } catch {
       // A failed read is unknown, never evidence that a previously joined session left.
       if (active()) setState({ scope, value: null, saving: false, reading: false, error: '暂时无法核对接入与目标绑定，请刷新重试。' });
+    } finally {
+      if (readController.current === controller) {
+        readController.current = null;
+        const again = queued.current;
+        queued.current = false;
+        if (again && active() && !document.hidden) void refresh();
+      }
     }
   }, [scope, cwd, sessionId]);
 
   useEffect(() => {
-    if (!visible) return;
-    void refresh();
-    const interval = window.setInterval(() => { if (document.visibilityState !== 'hidden') void refresh(); }, 15000);
-    return () => window.clearInterval(interval);
+    if (!visible) { queued.current = false; return; }
+    const check = () => { if (!document.hidden && !readController.current) void refresh(); };
+    if (!document.hidden) void refresh();
+    const interval = window.setInterval(check, 15000);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', check);
+    };
   }, [refresh, visible, refreshSignal]);
 
   const value = current.value;
@@ -99,6 +114,8 @@ export function ResearchCharterBindingControls({ cwd, sessionId, visible = true,
     writing.current = pending;
     ++readSequence.current;
     readController.current?.abort();
+    readController.current = null;
+    queued.current = false;
     const active = () => mounted.current && currentScope.current === scope && !pending.controller.signal.aborted;
     setState({ scope, value: admitted, reading: false, saving: true, error: null });
     let acknowledged = false;

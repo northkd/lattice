@@ -285,6 +285,45 @@ describe("useResearchLoopLive", () => {
     expect(fetchMock).toHaveBeenCalledTimes(FETCHES_PER_LOAD * 3);
   });
 
+  it("pauses inactive workbench tabs, preserves the last record and catches up on return", async () => {
+    const { result, rerender } = renderLive({ active: false });
+    await flush();
+    expect(fetchMock).not.toHaveBeenCalled();
+    rerender({ cwd: CWD, active: true, refreshSignal: "" });
+    await flush();
+    const snapshot = result.current.snapshot;
+    expect(snapshot?.state?.charter?.objective).toBe("goal");
+    rerender({ cwd: CWD, active: false, refreshSignal: "change" });
+    await act(async () => vi.advanceTimersByTime(15_000));
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current.snapshot).toBe(snapshot);
+    rerender({ cwd: CWD, active: true, refreshSignal: "change" });
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows a slow transfer, then aborts a genuinely stalled read and recovers", async () => {
+    const { result } = renderLive();
+    await flush();
+    const snapshot = result.current.snapshot;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    act(() => result.current.refresh());
+    await act(async () => vi.advanceTimersByTime(12_000));
+    expect(result.current.error).toBeNull();
+    expect(result.current.refreshing).toBe(true);
+    const signal = fetchMock.mock.calls.at(-1)?.[1]?.signal;
+    act(() => setHidden(true));
+    await act(async () => vi.advanceTimersByTime(14_000));
+    await flush();
+    expect(signal?.aborted).toBe(true);
+    expect(result.current.error).toContain("超时");
+    expect(result.current.snapshot).toBe(snapshot);
+    act(() => setHidden(false));
+    await flush();
+    expect(result.current.error).toBeNull();
+  });
+
   it("on reconnect resyncs the watch and reloads immediately", async () => {
     const resyncWatch = vi.fn();
     const { rerender } = renderLive({ connectionGeneration: 0, resyncWatch });

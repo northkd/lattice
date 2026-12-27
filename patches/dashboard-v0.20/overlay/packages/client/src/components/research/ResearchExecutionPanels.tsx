@@ -150,6 +150,7 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
   mainAgentId = null,
   cwd,
   compactStages = false,
+  sessionInfoMap = EMPTY_SESSION_INFO,
   visible = true,
 }: {
   projection: ResearchProjection;
@@ -161,6 +162,7 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
   mainAgentId?: string | null;
   cwd?: string;
   compactStages?: boolean;
+  sessionInfoMap?: Record<string, ResearchSessionInfoLike>;
   visible?: boolean;
 }, ref: ForwardedRef<ResearchExecutionPanelsHandle>) {
   const apiBase = useApiBase();
@@ -172,39 +174,7 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
   const run = projection.currentRun;
   const isWorkflowActive = executions.some((row) => live(row));
 
-  // Do not reuse names or creation evidence from another host/workspace while loading.
-  const sessionInfoScope = JSON.stringify([apiBase, cwd ?? null]);
-  const [sessionInfoCache, setSessionInfoCache] = useState<{ scope: string; rows: Record<string, ResearchSessionInfoLike> }>(
-    () => ({ scope: sessionInfoScope, rows: EMPTY_SESSION_INFO }),
-  );
-  const sessionInfoMap = sessionInfoCache.scope === sessionInfoScope ? sessionInfoCache.rows : EMPTY_SESSION_INFO;
-
-  useEffect(() => {
-    if (!visible) return;
-    let isMounted = true;
-    const loadSessions = async () => {
-      try {
-        const res = await fetch(`${apiBase}/api/sessions`);
-        if (res.ok) {
-          const json = await res.json();
-          const list = Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : [];
-          const map: Record<string, ResearchSessionInfoLike> = {};
-          for (const s of list) {
-            if (s && typeof s.id === "string" && s.id) map[s.id] = s;
-          }
-          if (isMounted) setSessionInfoCache({ scope: sessionInfoScope, rows: map });
-        }
-      } catch {
-        // ignore
-      }
-    };
-    loadSessions();
-    const interval = setInterval(loadSessions, 8000);
-    return () => {
-      isMounted = false;
-      clearInterval(interval);
-    };
-  }, [apiBase, sessionInfoScope, visible]);
+  // The parent supplies metadata scoped to this project and connection.
 
   const sessionIdFor = (row: ResearchExecution) => row.sessionId || (row.kind === "pi-session" && row.id.startsWith("session-") ? row.id.slice(8) : row.id);
   const sessionInfoFor = (row: ResearchExecution) => {

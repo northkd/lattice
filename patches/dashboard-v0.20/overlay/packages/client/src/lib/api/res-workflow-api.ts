@@ -7,7 +7,7 @@ import type {
   ResWorkflowAgentCreateRequest, ResWorkflowAgentAuthorizeRequest, ResWorkflowAgentResumeRequest, ResWorkflowAgentBudgetUpdateRequest,
 } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import { getApiBase } from "./api-context.js";
-import { ApiHttpError, fetchJsonResponse } from "./fetch-json.js";
+import { ApiHttpError, fetchJson, fetchJsonResponse } from "./fetch-json.js";
 import { filterVisibleModels } from "./models-api.js";
 import {
   isResWorkflowResearchBudget, isResWorkflowResearchBudgetUpdateRequest, RES_WORKFLOW_RESEARCH_BUDGET_ERROR_CODES,
@@ -90,11 +90,9 @@ export function updateResWorkflowResearchBudget(body: ResWorkflowResearchBudgetU
   return researchBudgetRequest("", post(body, signal));
 }
 
-export async function getResWorkflow(cwd: string, signal?: AbortSignal): Promise<ResWorkflowSnapshot> {
+export async function getResWorkflow(cwd: string, signal?: AbortSignal, read = fetchJson): Promise<ResWorkflowSnapshot> {
   try {
-    const { res, json } = await fetchJsonResponse<ResWorkflowSnapshot>(`${getApiBase()}/api/res-workflow${query(cwd)}`, { signal });
-    if (!res.ok) throw new ResWorkflowApiError(res.status);
-    return json;
+    return await read<ResWorkflowSnapshot>(`${getApiBase()}/api/res-workflow${query(cwd)}`, { signal });
   } catch (error) {
     if (error instanceof ApiHttpError) throw new ResWorkflowApiError(error.status);
     throw error;

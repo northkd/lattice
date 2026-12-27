@@ -88,6 +88,8 @@ export default defineConfig({
   resolve: {
     dedupe: ["react", "react-dom"],
     alias: {
+      // Render code as text immediately. Load the full language registry on first use.
+      "react-syntax-highlighter/dist/esm/prism": "react-syntax-highlighter/dist/esm/prism-async",
       // shortcut: reuse the local custom billing source; package it before moving this checkout.
       "@blackbelt-technology/pi-dashboard-speed-plugin": path.resolve(__dirname, "../../extras/speed-plugin/src/index.tsx"),
       "@blackbelt-technology/pi-dashboard-shared": path.resolve(__dirname, "../shared/src"),
@@ -133,10 +135,8 @@ export default defineConfig({
           if (id.includes("vite/preload-helper")) return "react-vendor";
           const chunks: Record<string, string[]> = {
             "react-vendor": ["react", "react-dom"],
-            // react-syntax-highlighter is folded into `markdown` (not a
-            // standalone chunk) because MarkdownContent.tsx statically imports
-            // both — a separate `syntax` chunk only re-created a
-            // `syntax → markdown → syntax` circular-chunk warning.
+            // Keep the async component with Markdown, but split the dynamic language registry.
+            "syntax-languages": ["refractor"],
             "markdown": ["react-markdown", "remark-gfm", "rehype-raw", "dompurify", "react-syntax-highlighter"],
             // D1 (change: add-lazy-terminal-diff-bootstrap): the npm `diff`
             // package is split OUT of the `diff` chunk. `lineDelta.ts` and the

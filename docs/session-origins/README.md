@@ -162,7 +162,7 @@ UI 启动器使用新的合成项目与临时用户目录。
 测试组存在重叠，不相加为唯一总数。
 完整 TypeScript 检查仍未通过。
 诊断对比忽略行列号，逐项比较文件、TS code 与消息。
-原始诊断见[上一轮基线](../charter-binding-models/evidence/typescript-diagnostics.txt)。
+原始诊断见[上一轮基线](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/typescript-diagnostics.txt)。
 
 登记回归使用实际 event wiring 与 fake bridge 消息。
 浏览器使用预置合成来源记录、真实已认证 API 与正常侧车保存。
@@ -172,12 +172,12 @@ GitHub CI 以[当前分支 Actions](https://github.com/northkd/lattice/actions?q
 
 | File | Purpose |
 |---|---|
-| [test-summary.txt](evidence/test-summary.txt) | Harness、native client/server、布局、构建与部署日志节选 |
-| [typescript-comparison.json](evidence/typescript-comparison.json) | 最终 61 条既有诊断对比 |
-| [browser-report.json](evidence/browser-report.json) | 43 项检查、来源保存、100%、创建者可读性断言 |
-| [24-session-origins-100-percent-1440.png](evidence/24-session-origins-100-percent-1440.png) | 实际构建、隔离合成项目、三类来源与父子关系 |
+| [test-summary.txt](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/session-origins/evidence/test-summary.txt) | Harness、native client/server、布局、构建与部署日志节选 |
+| [typescript-comparison.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/session-origins/evidence/typescript-comparison.json) | 最终 61 条既有诊断对比 |
+| [browser-report.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/session-origins/evidence/browser-report.json) | 43 项检查、来源保存、100%、创建者可读性断言 |
+| [24-session-origins-100-percent-1440.png](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/session-origins/evidence/24-session-origins-100-percent-1440.png) | 实际构建、隔离合成项目、三类来源与父子关系 |
 
-![100% 总览显示用户创建、Agent 派生、来源未记录与创建者；数据均为合成夹具](evidence/24-session-origins-100-percent-1440.png)
+![100% 总览显示用户创建、Agent 派生、来源未记录与创建者；数据均为合成夹具](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/session-origins/evidence/24-session-origins-100-percent-1440.png)
 
 本目录只发布本轮新增的来源截图。
 浏览器报告保留完整回归的 27 张截图名称。

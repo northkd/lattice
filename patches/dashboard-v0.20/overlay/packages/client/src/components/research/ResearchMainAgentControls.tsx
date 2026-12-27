@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { usePluginSocket, useShellConnectionStatus } from "@blackbelt-technology/dashboard-plugin-runtime";
+import type { ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
+import { ApiHttpError, fetchJson } from "../../lib/api/fetch-json.js";
+import { createResearchPoll, RESEARCH_READ_TIMEOUT_MS } from "../../lib/api/research-poll.js";
+import type { ResearchSessionInfoLike } from "./research-projection.js";
 import { inferPlatform, pathKey } from "@blackbelt-technology/pi-dashboard-shared/session-group-path.js";
 import { useApiBase } from "../../lib/api/api-context.js";
 import { ResearchCharterBindingControls } from "./ResearchCharterBindingControls.js";
@@ -11,64 +16,116 @@ interface MainAgentSession {
   status: "active" | "idle" | "streaming" | "ended";
 }
 
-/** A workspace's chosen conversation is also the exact target of task submissions. */
-export function useResearchMainAgent({ cwd, visible, connectionGeneration, refreshSignal, managed }: {
+type SessionRow = ResearchSessionInfoLike & { id: string; cwd: string; status: string; model?: string; originDeviceId?: string; driver?: string };
+const SESSION_FIELDS = ["status", "name", "nameSource", "model", "cwd", "driver", "originDeviceId", "resWorkflow", "researchSession", "sessionCreation", "pluginRefs", "firstMessage"];
+
+/** The selector and execution panel share one project session list. */
+export function useResearchMainAgent({ cwd, visible, connectionGeneration, managed }: {
   cwd: string;
   visible: boolean;
   connectionGeneration?: number;
-  refreshSignal?: string;
   managed: { selectedId: string | null; pending: boolean; available: boolean; error: string | null; select(id: string): void };
 }) {
   const apiBase = useApiBase();
   const platform = inferPlatform([cwd]);
   const requestedPath = pathKey(cwd, platform);
-  const scope = JSON.stringify([apiBase, requestedPath]);
-  const [catalogue, setCatalogue] = useState<{ scope: string; canonicalCwd?: string; sessions: MainAgentSession[]; loaded: boolean; error: string | null }>({ scope, sessions: [], loaded: false, error: null });
-  const current = catalogue.scope === scope ? catalogue : { canonicalCwd: undefined, sessions: [], loaded: false, error: null };
+  const socket = usePluginSocket();
+  const authorized = useShellConnectionStatus() !== "auth_required";
+  const scope = JSON.stringify([apiBase, cwd, connectionGeneration, authorized]);
+  const read = useMemo(() => createResearchPoll(), [scope, socket]);
+  const [catalogue, setCatalogue] = useState<{
+    scope: string; rows: SessionRow[]; canonicalCwd: string; error: string | null;
+  }>();
+  const current = catalogue?.scope === scope ? catalogue : undefined;
+  const sessions = useMemo(() => current?.rows.filter((row): row is MainAgentSession => {
+    if (row.originDeviceId || row.driver && row.driver !== "pi" || !["active", "idle", "streaming", "ended"].includes(row.status)) return false;
+    if (typeof row.resWorkflow?.canonicalCwd === "string") return pathKey(row.resWorkflow.canonicalCwd, platform) === current.canonicalCwd;
+    return pathKey(row.cwd, platform) === requestedPath || pathKey(row.cwd, platform) === current.canonicalCwd;
+  }) ?? [], [current, platform, requestedPath]);
+  const sessionInfo = useMemo(() => Object.fromEntries((current?.rows ?? []).map(row => [row.id, row])), [current?.rows]);
 
   useEffect(() => {
-    if (!visible) return;
-    let disposed = false;
-    let pending = false;
-    const controller = new AbortController();
+    if (!visible || !authorized) return;
+    let disposed = false, queued = false;
+    let pending: AbortController | undefined;
+    let debounce: number | undefined;
+    let canonical = requestedPath;
+    let ids = new Set<string>();
     const load = async () => {
-      if (pending) return;
-      pending = true;
+      if (disposed || document.hidden || pending) return;
+      const controller = new AbortController();
+      pending = controller;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(RESEARCH_READ_TIMEOUT_MS)]);
       try {
-        const [response, bindingResponse] = await Promise.all([
-          fetch(`${apiBase}/api/sessions`, { signal: controller.signal }),
-          fetch(`${apiBase}/api/res-workflow/connection?cwd=${encodeURIComponent(cwd)}`, { signal: controller.signal }),
-        ]);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        if (!bindingResponse.ok) throw new Error(`工作目录未确认（HTTP ${bindingResponse.status}）`);
-        const binding = await bindingResponse.json();
-        if (typeof binding?.cwd !== "string" || !binding.cwd || typeof binding.adopted !== "boolean") throw new Error("工作目录绑定格式无效");
-        const canonicalCwd = pathKey(binding.cwd, platform);
-        const json = await response.json();
-        const rows = Array.isArray(json) ? json : json?.data;
-        if (!Array.isArray(rows)) throw new Error("会话列表格式无效");
-        const sessions = rows.filter((row): row is MainAgentSession => {
-          if (!row || typeof row.id !== "string" || typeof row.cwd !== "string" || row.originDeviceId
-            || row.driver && row.driver !== "pi" || !["active", "idle", "streaming", "ended"].includes(row.status)) return false;
-          // A recorded canonical membership wins over a cosmetic alias. An alias that now
-          // resolves elsewhere must not bring a previously bound participant into that project.
-          if (typeof row.resWorkflow?.canonicalCwd === "string") return pathKey(row.resWorkflow.canonicalCwd, platform) === canonicalCwd;
-          const sessionPath = pathKey(row.cwd, platform);
-          return sessionPath === requestedPath || sessionPath === canonicalCwd;
-        });
-        if (!disposed) setCatalogue({ scope, canonicalCwd, sessions, loaded: true, error: null });
+        const binding = await read<{ cwd: string; adopted: boolean; sessions?: SessionRow[] }>(
+          `${apiBase}/api/res-workflow/connection?cwd=${encodeURIComponent(cwd)}`, { signal });
+        if (!binding?.cwd || typeof binding.cwd !== "string" || typeof binding.adopted !== "boolean") throw new Error("工作目录绑定格式无效");
+        let rows = binding.sessions;
+        // Older hosts return only the directory binding.
+        if (rows === undefined) {
+          const legacy = await fetchJson<{ data: SessionRow[] } | SessionRow[]>(`${apiBase}/api/sessions`, { signal });
+          rows = Array.isArray(legacy) ? legacy : legacy.data;
+        }
+        if (!Array.isArray(rows) || rows.some(row => !row || typeof row.id !== "string" || typeof row.cwd !== "string")) throw new Error("会话列表格式无效");
+        if (disposed || controller.signal.aborted) return;
+        canonical = pathKey(binding.cwd, platform);
+        ids = new Set(rows.map(row => row.id));
+        const next = { scope, canonicalCwd: canonical, rows, error: null };
+        setCatalogue(prev => prev?.scope === scope && prev.rows === next.rows && prev.canonicalCwd === next.canonicalCwd && !prev.error ? prev : next);
       } catch (error) {
-        if (!disposed) setCatalogue(previous => ({ scope, canonicalCwd: previous.scope === scope ? previous.canonicalCwd : undefined, sessions: previous.scope === scope ? previous.sessions : [], loaded: true, error: error instanceof Error ? error.message : "请求失败" }));
-      } finally { pending = false; }
+        if (disposed || controller.signal.aborted) return;
+        const refused = error instanceof ApiHttpError && [401, 403, 404].includes(error.status);
+        if (refused) ids.clear();
+        const message = signal.aborted ? "会话列表读取超时，稍后自动重试。"
+          : error instanceof ApiHttpError ? `工作目录未确认（HTTP ${error.status}）`
+          : error instanceof Error ? error.message : "请求失败";
+        setCatalogue(prev => ({ scope, canonicalCwd: canonical, rows: !refused && prev?.scope === scope ? prev.rows : [], error: message }));
+      } finally {
+        pending = undefined;
+        if (queued) { queued = false; void load(); }
+      }
+    };
+    const changed = (event: MessageEvent) => {
+      if (document.hidden || debounce !== undefined || typeof event.data !== "string"
+          || !/"session_(added|updated|removed|archived)"/.test(event.data)) return;
+      let message: ServerToBrowserMessage;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === "session_added" || message.type === "session_updated") {
+        const row = message.type === "session_added" ? message.session : message.updates;
+        if (message.type === "session_updated" && !SESSION_FIELDS.some(key => Object.hasOwn(row, key))) return;
+        const target = row.resWorkflow?.canonicalCwd ?? row.cwd;
+        if (!(message.type === "session_updated" && ids.has(message.sessionId))
+          && !(target && [requestedPath, canonical].includes(pathKey(target, platform)))) return;
+      } else if ((message.type !== "session_removed" && message.type !== "session_archived") || !ids.has(message.sessionId)) return;
+      debounce = window.setTimeout(() => {
+        debounce = undefined;
+        if (pending) queued = true;
+        else void load();
+      }, 200);
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        window.clearTimeout(debounce); debounce = undefined; queued = false; pending?.abort();
+      } else if (pending) queued = true;
+      else void load();
     };
     void load();
-    const interval = window.setInterval(load, 8000);
-    return () => { disposed = true; controller.abort(); window.clearInterval(interval); };
-  }, [apiBase, cwd, scope, requestedPath, platform, visible, connectionGeneration, refreshSignal]);
+    const interval = window.setInterval(load, socket?.readyState === 1 ? 30_000 : 8_000);
+    document.addEventListener("visibilitychange", onVisibility);
+    socket?.addEventListener("message", changed);
+    return () => {
+      disposed = true;
+      pending?.abort();
+      window.clearInterval(interval);
+      window.clearTimeout(debounce);
+      document.removeEventListener("visibilitychange", onVisibility);
+      socket?.removeEventListener("message", changed);
+    };
+  }, [apiBase, cwd, scope, requestedPath, platform, visible, authorized, read, socket]);
 
   const { selectedId, select, available } = managed;
-  return { scope, selectedId: current.error ? null : selectedId, session: current.error ? undefined : current.sessions.find(session => session.id === selectedId), sessions: current.sessions,
-    loading: !current.loaded || managed.pending, error: current.error ?? managed.error, select, available: available && !current.error };
+  return { scope, sessionInfo, selectedId: current?.error ? null : selectedId, session: current?.error ? undefined : sessions.find(session => session.id === selectedId), sessions,
+    loading: !current || managed.pending, error: current?.error ?? managed.error, select, available: available && !!current && !current.error };
 }
 
 function compactModelLabel(model?: string): string {

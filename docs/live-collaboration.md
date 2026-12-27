@@ -1,7 +1,7 @@
 # 实时协作：任期、队列、并发与移出
 
 本次改动基于现有 Lattice Dashboard 页面和真实后端，不是单独的静态设计稿。
-当前整合版本以 `main@ee2e0e04dcb5f791ee5ebe60c60414a08cfb29f3` 为基础，保留其分层协作、父子通信、完成回执、暂停恢复与主线监督；见 [main 基础整合验收记录](validation/main-base-integration-20261116.md)。
+当前整合版本以 `main@ee2e0e04dcb5f791ee5ebe60c60414a08cfb29f3` 为基础，保留其分层协作、父子通信、完成回执、暂停恢复与主线监督；见 [main 基础整合验收记录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/validation/main-base-integration-20261116.md)。
 导航、对话、文件、Science、五阶段启动、角色矩阵、费用与权限入口保留。
 研究工作台中的完整目标、完成标准、约束和范围之外默认展开；智能体页可以收起这部分，但不删除其内容或改变研究约定。
 
@@ -107,4 +107,4 @@ localStorage 仅做跨标签页刷新通知，不保存权威主 Agent 或并发
 因此不能把本次接口／组件测试称为已经看过实机页面，或声称已完成与效果图的视觉一致性验收。
 已提供可重放的真实页面验收脚本；仍需在可正常运行浏览器的授权主机上完成这一步，不用生成图片冒充运行截图。
 
-最初功能开发记录见 [2026-11-16 验收记录](validation/live-collaboration-20261116.md)；基于最新 main 的整合结果见 [main 基础整合验收记录](validation/main-base-integration-20261116.md)。两份记录的测试版本不同，不混算测试数量。
+最初功能开发记录见 [2026-11-16 验收记录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/validation/live-collaboration-20261116.md)；基于最新 main 的整合结果见 [main 基础整合验收记录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/validation/main-base-integration-20261116.md)。两份记录的测试版本不同，不混算测试数量。

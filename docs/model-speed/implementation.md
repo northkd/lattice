@@ -3,7 +3,7 @@
 日期：2026-11-06。
 分支：`feat/autonomous-collaboration-20261106`。
 本次修正覆盖 Pi 端采集、历史记录解析、速度聚合与计费面板展示。
-实际验证记录见 [validation.json](validation.json)。
+实际验证记录见 [validation.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/model-speed/validation.json)。
 
 ## 原来的速度来自哪里
 
@@ -126,7 +126,7 @@ Dashboard 历史事件重放不会重新制造实测速率。
 测试组存在交叠，不合计成独立测试总数。
 验证覆盖生产解析器、合成时间序列、计费保全、重放行为与界面展示。
 本次没有发送付费模型测速请求，也没有测量真实供应商性能排名。
-具体构建、部署、测试与剩余类型诊断见 [validation.json](validation.json)。
+具体构建、部署、测试与剩余类型诊断见 [validation.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/model-speed/validation.json)。
 
 ## 实际面板
 
@@ -134,8 +134,8 @@ Dashboard 历史事件重放不会重新制造实测速率。
 第一条记录等待 8 秒、输出 2 秒，共输出 320 token；记录追加时间额外延后 10 秒。
 接口与面板均显示 160 tokens/s、TTFT 8 秒、完整响应 10 秒，不把记录追加延迟混入输出窗口。
 
-![原生流式计时：首输出等待、输出阶段与完整耗时分开显示](screenshots/15-speed-measured-1440.png)
+![原生流式计时：首输出等待、输出阶段与完整耗时分开显示](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/model-speed/screenshots/15-speed-measured-1440.png)
 
 第二条记录只有 SDK 完整耗时：380 token / 10 秒，显示 `≈38 tokens/s`，TTFT 保持未知。
 
-![只有 SDK 耗时的记录：显示全程估算与未知 TTFT](screenshots/16-speed-sdk-estimate-1440.png)
+![只有 SDK 耗时的记录：显示全程估算与未知 TTFT](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/model-speed/screenshots/16-speed-sdk-estimate-1440.png)

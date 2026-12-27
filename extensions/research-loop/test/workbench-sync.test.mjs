@@ -100,6 +100,78 @@ test('synchronous subagent dispatch/result becomes a real execution while status
 test('same-owner metadata cannot override a contradictory explicit child parent header',async()=>{
  const f=fixture(),p=f.addParent('parent-1',[response('entry-1')]),child=f.addParent('wrong-child',[response('unrelated-response')]);write(child.sessionFile,[{type:'session',id:'wrong-child',cwd:f.cwd,parentSession:'/synthetic/another-parent.jsonl',timestamp:'2026-10-30T00:20:00Z'},response('unrelated-response')].map(JSON.stringify).join('\n')+'\n');write(child.sessionFile.replace('.jsonl','.meta.json'),{cwd:f.cwd,principalOwner:p.principalOwner});write(path.join(f.native,'run-1/status.json'),{runId:'run-1',sessionId:p.id,cwd:f.cwd,mode:'single',state:'running',sessionFile:child.sessionFile,startedAt:'2026-10-30T00:20:00Z'});f.start();try{await f.collector.tick();const v=f.collector.readForCaller(f.binding,[p]);assert.equal(v.observedUsage.responses,1);assert.equal(v.executions[1].sessionId,undefined);assert.ok(v.coverage.reasons.includes('native-child-response-coverage-unverified'));}finally{f.collector.close();}
 });
+test('quota checks skip reading inactive checkpoints unless cleanup may be required', async t => {
+  const f = fixture();
+  f.addParent('parent-1', [response('entry-1')]);
+  f.start();
+  t.after(() => f.collector.close());
+  await f.collector.tick();
+  const ownerKey = JSON.stringify(['fixture', 'alice']);
+  const ownerDir = path.join(f.options.stateDir, digest(ownerKey));
+  const old = { ownerKey, cwd: f.cwd, adoptionId: 'adopt-' + 'b'.repeat(24), charterHash: f.binding.charterHash };
+  const file = path.join(ownerDir, digest([old.cwd, old.adoptionId, old.charterHash]), 'checkpoint.json');
+  write(file, { schema: 'pi-workbench-sync-checkpoint.v1', scope: old });
+  const open = t.mock.method(fs, 'openSync');
+  await f.collector.tick();
+  const reads = () => open.mock.calls.filter(c => c.arguments[0] === file).length;
+  assert.equal(reads(), 0);
+  assert.equal(f.collector.heartbeats().length, 1);
+  assert.equal(fs.existsSync(file), true);
+  f.options.maxInactivePartitions = 0;
+  await f.collector.tick();
+  assert.ok(reads() > 0);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(f.collector.heartbeats().length, 1);
+});
+test('unchanged subagent summaries are reused only for matching files and attachments', async t => {
+  const f = fixture(), parent = f.addParent('parent-1');
+  const dir = parent.sessionFile.slice(0, -6);
+  const files = ['a', 'b'].map(name => path.join(dir, name, 'session.jsonl'));
+  const writeSession = (file, id) => write(file, [
+    { type: 'session', id, cwd: f.cwd },
+    { type: 'session_info', name: 'subagent-reader' },
+    { type: 'message', message: { role: 'assistant', content: 'summary' } },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  // Only one of two records for the same execution fits in the checkpoint.
+  for (const file of files) writeSession(file, 'child-1');
+  const bytes = fs.statSync(files[0]).size;
+  f.start();
+  t.after(() => f.collector.close());
+  const read = t.mock.method(fs, 'readSync');
+  const reads = () => read.mock.calls.filter(c => c.arguments[3] === bytes).length;
+  await f.collector.tick();
+  assert.equal(reads(), 2);
+  await f.collector.tick();
+  assert.equal(reads(), 2);
+  const saved = files[1] + '.saved';
+  fs.renameSync(files[1], saved);
+  fs.symlinkSync(saved, files[1]);
+  await f.collector.tick();
+  assert.equal(reads(), 2);
+  fs.unlinkSync(files[1]);
+  fs.renameSync(saved, files[1]);
+  await f.collector.tick();
+  assert.equal(reads(), 3);
+  const old = fs.statSync(files[1]);
+  writeSession(files[1], 'child-2');
+  fs.utimesSync(files[1], old.atime, old.mtime);
+  await f.collector.tick();
+  assert.equal(reads(), 4);
+  fs.appendFileSync(files[1], '\n');
+  await f.collector.tick();
+  const extended = () => read.mock.calls.filter(c => c.arguments[3] === bytes + 1).length;
+  assert.equal(extended(), 1);
+  await f.collector.tick();
+  assert.equal(extended(), 1);
+  const before = reads();
+  const metadata = parent.sessionFile.replace(/\.jsonl$/, '.meta.json');
+  const row = JSON.parse(fs.readFileSync(metadata, 'utf8'));
+  row.pluginRefs['res-workflow'].resWorkflow.joinedAt = '2026-10-30T01:00:00.000Z';
+  write(metadata, row);
+  await f.collector.tick();
+  assert.equal(reads(), before + 1);
+  assert.equal(extended(), 2);
+});
 test('inactive private partitions are bounded while active storage exhaustion preserves counters and reports a gap',async()=>{
  const f=fixture(),p=f.addParent('parent-1',[response('entry-1')]);f.options.maxInactivePartitions=0;f.start();try{await f.collector.tick();const ownerDir=path.join(f.options.stateDir,digest(JSON.stringify(['fixture','alice']))),old=path.join(ownerDir,digest([f.cwd,f.adoptionId,f.binding.charterHash]));assert.equal(fs.existsSync(old),true);f.charter={...f.charter,revision:2,frozenAt:'2026-10-30T03:00:00.000Z'};f.binding.charterHash='sha256:'+digest(f.charter);write(path.join(f.cwd,'.pi/research-loop/state.json'),{charter:f.charter});await f.collector.tick();assert.equal(fs.existsSync(old),false);assert.equal(fs.readdirSync(ownerDir).length,1);f.options.maxStateBytes=1;fs.appendFileSync(p.sessionFile,JSON.stringify(response('entry-2','2026-10-30T04:00:00Z'))+'\n');await f.collector.tick();let v=f.collector.readForCaller(f.binding,[p]);assert.equal(v.observedUsage.responses,0);assert.ok(v.coverage.reasons.includes('collector-storage-capacity'));assert.equal(fs.readdirSync(ownerDir).length,1);f.options.maxStateBytes=64*1024*1024;await f.collector.tick();v=f.collector.readForCaller(f.binding,[p]);assert.equal(v.observedUsage.responses,1);}finally{f.collector.close();}
 });

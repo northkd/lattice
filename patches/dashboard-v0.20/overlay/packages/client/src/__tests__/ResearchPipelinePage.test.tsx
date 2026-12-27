@@ -105,7 +105,8 @@ describe("ResearchPipelinePage formal science and actual executions", () => {
     render(<ResearchPipelinePage cwd={CWD} />); await flush(); expect(screen.getByTestId("research-current-stage").textContent).toBe("实验与验证");
     expect(screen.queryAllByTestId("research-agent-node")).toHaveLength(0);
     fireEvent.click(screen.getByTestId("research-workflow-step-fallback").querySelector("[role=button]")!);
-    expect(screen.getAllByTestId("research-workflow-step-record")).toHaveLength(1); expect(screen.getByText("记录模型：actual/model")).toBeTruthy();
+    expect(screen.getAllByTestId("research-workflow-step-record")).toHaveLength(1);
+    expect(screen.getByText("记录模型：model").getAttribute("title")).toBe("actual/model");
     expect(screen.getByTestId("research-stage-2-experiment").closest("ol")?.textContent).not.toContain("已完成"); fireEvent.click(screen.getByTestId("research-stage-3-review")); expect(screen.queryAllByTestId("research-workflow-step-record")).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "跟随当前实际记录" })); expect(screen.getByTestId("research-workflow-step-fallback")).toBeTruthy();
   });

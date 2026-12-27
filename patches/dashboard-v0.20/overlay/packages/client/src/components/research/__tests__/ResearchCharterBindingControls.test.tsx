@@ -33,6 +33,17 @@ beforeEach(() => { api.get.mockReset(); api.update.mockReset(); api.base = ''; }
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('research target binding beside the chosen main conversation', () => {
+  it('coalesces file hints without aborting a slow binding read', async () => {
+    const first = deferred<ReturnType<typeof state>>();
+    api.get.mockReturnValueOnce(first.promise).mockResolvedValue(state({ current: true }));
+    const view = render(<ResearchCharterBindingControls {...props} refreshSignal="initial" />);
+    view.rerender(<ResearchCharterBindingControls {...props} refreshSignal="a" />);
+    view.rerender(<ResearchCharterBindingControls {...props} refreshSignal="b" />);
+    expect(api.get).toHaveBeenCalledTimes(1);
+    await act(async () => first.resolve(state()));
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('research-charter-binding-status').textContent).toContain('目标 v2');
+  });
   it('distinguishes an already joined session with an old charter binding and previews the exact current scope', async () => {
     api.get.mockResolvedValue(state({ boundRevision: null }));
     render(<ResearchCharterBindingControls {...props} />);

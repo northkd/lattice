@@ -25,7 +25,7 @@ export function readVerified(file, max=2*1024*1024) {
 const json = (file,max) => JSON.parse(readVerified(file,max));
 function privateDir(dir) { fs.mkdirSync(dir,{recursive:true,mode:0o700});noLinks(dir);fs.chmodSync(dir,0o700); }
 function durable(file,value) { privateDir(path.dirname(file));const tmp=path.join(path.dirname(file),'.'+path.basename(file)+'.'+randomUUID()+'.tmp');const bytes=JSON.stringify(value);if(Buffer.byteLength(bytes)>16*1024*1024)throw Error('checkpoint-capacity');const fd=fs.openSync(tmp,'wx',0o600);try{fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.renameSync(tmp,file);const dir=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(dir);}finally{fs.closeSync(dir);} }
-function walk(root,accept,max=4096,depth=4) { const found=[];let visited=0;const visit=(dir,remaining)=>{noLinks(dir);for(const item of fs.readdirSync(dir,{withFileTypes:true})){if(++visited>max)return;if(item.isSymbolicLink())continue;const file=path.join(dir,item.name);if(item.isDirectory()&&remaining)visit(file,remaining-1);else if(item.isFile()&&accept(item.name))found.push(file);}};try{visit(root,depth);}catch{}return{found,truncated:visited>max}; }
+function walk(root,accept,max=4096,depth=4,descend=()=>true) { const found=[];let visited=0;const visit=(dir,remaining)=>{noLinks(dir);for(const item of fs.readdirSync(dir,{withFileTypes:true})){if(++visited>max)return;if(item.isSymbolicLink())continue;const file=path.join(dir,item.name);if(item.isDirectory()&&remaining&&descend(item.name))visit(file,remaining-1);else if(item.isFile()&&accept(item.name))found.push(file);}};try{visit(root,depth);}catch{}return{found,truncated:visited>max}; }
 function participation(row) { const ref=row.resWorkflow??row.pluginRefs?.['res-workflow']?.resWorkflow;return object(ref)&&typeof ref.canonicalCwd==='string'&&iso(ref.joinedAt)&&['manual','adoption','spawn'].includes(ref.via)?ref:undefined; }
 export function parentIdentity(row) { const ref=participation(row);return digest([row.id,row.sessionFile,row.principalOwner?.iss??null,row.principalOwner?.sub??null,ref?.canonicalCwd,ref?.joinedAt]); }
 function ownerAllows(ownerKey,row) { let owner;try{owner=JSON.parse(ownerKey);}catch{return false;}if(!Array.isArray(owner)||owner.length!==2)return false;if(owner[0]==='urn:pi-dashboard:local-operator')return true;if(owner[0]==='host'&&owner[1]==='inert-operator')return !row.principalOwner;return row.principalOwner?.iss===owner[0]&&row.principalOwner?.sub===owner[1]; }
@@ -81,7 +81,7 @@ function selectSessionBranches(rows, provenance, activeNativeParents, scope, lim
 
 /** Private adoption pointers and persisted joined metadata; no browser must be open. */
 export function discoverWorkbenchScopes(options) {
-  const scopes=[];const catalog=walk(options.adoptionRoot,name=>name==='adopted.json',2048,2);
+  const scopes=[];const catalog=walk(options.adoptionRoot,name=>name==='adopted.json',2048,2,name=>/^[a-f0-9]{64}$/.test(name));
   for(const file of catalog.found)try{
     const pointer=json(file,16384);if(pointer.confirmed!==true||!/^adopt-[a-f0-9]{24}$/.test(pointer.id??''))continue;
     const op=json(path.join(path.dirname(file),pointer.id+'.json'),4*1024*1024);
@@ -92,7 +92,70 @@ export function discoverWorkbenchScopes(options) {
   }catch{}
   return scopes;
 }
-function discoverParents(options,scope) {const parents=[];let partial=false;for(const root of options.historyRoots){const result=walk(root,name=>name.endsWith('.meta.json'),options.maxHistoryEntries??4096,4);partial||=result.truncated;for(const file of result.found)try{const meta=json(file,128*1024),ref=participation(meta);if(!ref||ref.canonicalCwd!==scope.cwd)continue;const sessionFile=file.replace(/\.meta\.json$/,'.jsonl');const header=readHeader(sessionFile);const row={...meta,id:header.id,cwd:meta.cwd??header.cwd,sessionFile,resWorkflow:ref};if(eligible(row,scope)&&header.cwd&&fs.realpathSync(header.cwd)===scope.cwd)parents.push({...row,metaFile:file,header});}catch{}}return{parents,partial};}
+// Group paths once per tick. The index is only a hint: re-read membership
+// and the session header for the project, including immediately before commit.
+function indexHistory(options) {
+  const byProject = new Map();
+  let partial = false;
+  for (const root of options.historyRoots) {
+    const result = walk(root, name => name.endsWith('.meta.json'), options.maxHistoryEntries ?? 65536, 4);
+    partial ||= result.truncated;
+    for (const file of result.found) {
+      try {
+        const cwd = participation(json(file, 128 * 1024))?.canonicalCwd;
+        if (!cwd) continue;
+        if (!byProject.has(cwd)) byProject.set(cwd, []);
+        byProject.get(cwd).push(file);
+      } catch { /* A removed or invalid membership cannot authorize a session. */ }
+    }
+  }
+  return { byProject, partial };
+}
+
+function discoverParents(index, scope) {
+  const parents = [];
+  for (const file of index.byProject.get(scope.cwd) ?? []) {
+    try {
+      const meta = json(file, 128 * 1024), ref = participation(meta);
+      if (ref?.canonicalCwd !== scope.cwd) continue;
+      const sessionFile = file.replace(/\.meta\.json$/, '.jsonl');
+      const header = readHeader(sessionFile);
+      const row = { ...meta, id: header.id, cwd: meta.cwd ?? header.cwd, sessionFile, resWorkflow: ref };
+      if (eligible(row, scope) && header.cwd && fs.realpathSync(header.cwd) === scope.cwd)
+        parents.push({ ...row, metaFile: file, header });
+    } catch { /* Fail closed on an unavailable source. */ }
+  }
+  return { parents, partial: index.partial };
+}
+
+function sourceStamp(stat) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+}
+
+function pendingParents(state, parents, limit) {
+  const offset = state.nextParent ?? 0;
+  const pending = [];
+  let next = 0;
+  for (let i = 0; i < parents.length; i++) {
+    const index = (offset + i) % parents.length;
+    const parent = parents[index];
+    const source = state.sources[sourceKey(parent.sessionFile)];
+    if (source && state.parents[parent.id]?.identity === source.parentIdentity && source.parentIdentity === parentIdentity(parent)) {
+      try {
+        const stat = fs.lstatSync(parent.sessionFile);
+        if (source.cursor?.offset === stat.size && source.stamp === sourceStamp(stat)) continue;
+      } catch { /* Let the verified reader report the error. */ }
+    }
+    if (pending.length === limit) {
+      state.issues.push('parent-catchup-capacity');
+      next = index;
+      break;
+    }
+    pending.push(parent);
+  }
+  state.nextParent = next;
+  return pending;
+}
 function readHeader(file){noLinks(file);const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0));try{if(!fs.fstatSync(fd).isFile())throw Error('source-type');const b=Buffer.alloc(16384);const n=fs.readSync(fd,b,0,b.length,0);const end=b.subarray(0,n).indexOf(10);if(end<0)throw Error('header-incomplete');const h=JSON.parse(b.subarray(0,end).toString());if(h.type!=='session'||!token(h.id,128))throw Error('header-invalid');return{type:'session',id:h.id,cwd:h.cwd,timestamp:iso(h.timestamp),...(typeof h.parentSession==='string'?{parentSession:h.parentSession}:{})};}finally{fs.closeSync(fd);}}
 const issueCode=error=>new Set(['source-link-refused','source-type','source-record-too-large','source-rotation-unverified','source-prefix-changed','source-changed','checkpoint-capacity','source-capacity']).has(error?.message)?error.message:'source-unavailable';
 const emptyUsage=()=>({responses:0,inputTokens:0,outputTokens:0,inheritedExcluded:0});
@@ -100,7 +163,8 @@ function initial(scope) {return{schema:'pi-workbench-sync-checkpoint.v1',scope,p
 function sourceKey(file){return digest(file);}
 function sourceIdentity(stat,header){return[stat.dev,stat.ino,header.id].join(':');}
 function normalizeConfiguration(options,scope) {try{const raw=json(options.stageMap,256*1024),stages={};for(const [name,entry]of Object.entries(raw.stages??{})){if(!STAGES.has(name)||!object(entry))continue;const role=rawRole=>{const r=typeof rawRole==='string'?{role:rawRole}:rawRole;if(!object(r)||!token(r.role,128))return;const out={role:r.role};if(Array.isArray(r.skills))out.skills=r.skills.filter(s=>token(s,128)).slice(0,64);for(const field of ['purpose','note'])if(typeof r[field]==='string'&&r[field].length<=1000&&!/[\x00-\x1f]/.test(r[field]))out[field]=r[field];for(const root of [...(options.agentRoots??[]),path.join(scope.cwd,'.pi/agents')])try{const text=readVerified(path.join(root,r.role+'.md'),64*1024),front=text.match(/^---\r?\n([\s\S]*?)\r?\n---/);const m=front?.[1].match(/^model:\s*(.+)$/m)?.[1]?.trim();if(token(m))out.model=m;}catch{}return out;};const value={};if(Array.isArray(entry.roles))value.roles=entry.roles.map(role).filter(Boolean).slice(0,64);const sequential=role(entry.sequentialRole);if(sequential)value.sequentialRole=sequential;stages[name]=value;}const configuration={stages};return{configuration,configurationSource:{kind:'stage-map',sha256:digest(configuration)}};}catch{return{};}}
-function sourceEntries(options,file,cursor,header){noLinks(file);const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0));try{const stat=fs.fstatSync(fd);if(!stat.isFile())throw Error('source-type');const identity=sourceIdentity(stat,header);let offset=cursor?.offset??0;if(cursor&&cursor.identity!==identity||stat.size<offset)throw Error('source-rotation-unverified');if(offset&&cursor.anchor){const b=Buffer.alloc(Math.min(128,offset));fs.readSync(fd,b,0,b.length,offset-b.length);if(digest(b.toString('base64'))!==cursor.anchor)throw Error('source-prefix-changed');}let budget=Math.min(options.bytesPerSource??4*1024*1024,stat.size-offset),data,end;do{const b=Buffer.alloc(budget);const n=fs.readSync(fd,b,0,b.length,offset);data=b.subarray(0,n);end=data.lastIndexOf(10);if(end>=0||budget>=stat.size-offset)break;if(budget>=8*1024*1024)throw Error('source-record-too-large');budget=Math.min(budget*2,stat.size-offset,8*1024*1024);}while(true);if(end<0)return{entries:[],cursor:cursor??{identity,offset:0},partial:stat.size>offset};const entries=data.subarray(0,end+1).toString('utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line));offset+=end+1;const anchor=Buffer.alloc(Math.min(128,offset));if(anchor.length)fs.readSync(fd,anchor,0,anchor.length,offset-anchor.length);const after=fs.lstatSync(file);if(after.dev!==stat.dev||after.ino!==stat.ino)throw Error('source-changed');return{entries,cursor:{identity,offset,anchor:digest(anchor.toString('base64'))},partial:stat.size>offset};}finally{fs.closeSync(fd);}}
+const MAX_SOURCE_RECORD_BYTES = 24 * 1024 * 1024;
+function sourceEntries(options,file,cursor,header){noLinks(file);const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0));try{const stat=fs.fstatSync(fd);if(!stat.isFile())throw Error('source-type');const identity=sourceIdentity(stat,header);let offset=cursor?.offset??0;if(cursor&&cursor.identity!==identity||stat.size<offset)throw Error('source-rotation-unverified');if(offset&&cursor.anchor){const b=Buffer.alloc(Math.min(128,offset));fs.readSync(fd,b,0,b.length,offset-b.length);if(digest(b.toString('base64'))!==cursor.anchor)throw Error('source-prefix-changed');}let budget=Math.min(options.bytesPerSource??4*1024*1024,stat.size-offset),data,end;do{const b=Buffer.alloc(budget);const n=fs.readSync(fd,b,0,b.length,offset);data=b.subarray(0,n);end=data.lastIndexOf(10);if(end>=0||budget>=stat.size-offset)break;if(budget>=MAX_SOURCE_RECORD_BYTES)throw Error('source-record-too-large');budget=Math.min(budget*2,stat.size-offset,MAX_SOURCE_RECORD_BYTES);}while(true);if(end<0)return{entries:[],stamp:sourceStamp(stat),cursor:cursor??{identity,offset:0},partial:stat.size>offset};const entries=data.subarray(0,end+1).toString('utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line));offset+=end+1;const anchor=Buffer.alloc(Math.min(128,offset));if(anchor.length)fs.readSync(fd,anchor,0,anchor.length,offset-anchor.length);const after=fs.lstatSync(file);if(after.dev!==stat.dev||after.ino!==stat.ino)throw Error('source-changed');return{entries,stamp:sourceStamp(stat),cursor:{identity,offset,anchor:digest(anchor.toString('base64'))},partial:stat.size>offset};}finally{fs.closeSync(fd);}}
 function collectEntries(state,source,entries,scope){const root=state.parents[source.rootParentId];for(const entry of entries){if(entry.type!=='message'||!object(entry.message)||!token(entry.id,128))continue;const message=entry.message,at=iso(entry.timestamp);
   if(message.role==='user'){
     const rawUser=typeof message.content==='string'?message.content:Array.isArray(message.content)?message.content.find(b=>b?.type==='text')?.text:undefined;
@@ -168,7 +232,64 @@ function nativeMetadata(raw,step=false) {
   if(!step&&Array.isArray(raw.nestedChildren)&&raw.nestedChildren.length)out.nestedChildren=[{}];
   return out;
 }
-function collectNative(options,state,parents) {
+// Retain only the previous scan's clipped fields, never transcript text buffers
+// or authority/lineage decisions. A file may outlive the 128 displayed rows.
+function subSessionReader(previous) {
+  const entries = new Map();
+  let bytes = 0;
+  function read(file, stat, parentKey, scope) {
+    const stamp = sourceStamp(stat);
+    const key = digest([scope.ownerKey, ...scopeKeyForProof(scope), parentKey, file, stamp]);
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      if (sourceStamp(fs.fstatSync(fd)) !== stamp) throw Error('source-changed');
+      const hit = previous.get(key);
+      const data = hit ? JSON.parse(hit) : parseSubSession(fd, file, stat.size);
+      if (!data) return null;
+      if (sourceStamp(fs.fstatSync(fd)) !== stamp) throw Error('source-changed');
+      // A serialized value cannot retain a sliced string's full backing store.
+      const encoded = hit ?? Buffer.from(JSON.stringify(data));
+      if (entries.size < 2048 && bytes + encoded.length <= 4 * 1024 * 1024) {
+        entries.set(key, encoded);
+        bytes += encoded.length;
+      }
+      return data;
+    } finally { fs.closeSync(fd); }
+  }
+  return { entries, read };
+}
+
+function parseSubSession(fd, childFile, size) {
+  const chunk = Buffer.allocUnsafe(Math.min(size, 65536));
+  const textAt = (offset, length) => {
+    const n = fs.readSync(fd, chunk, 0, length, offset);
+    if (n !== length) throw Error('source-changed');
+    return chunk.toString('utf8', 0, n);
+  };
+  const headText = textAt(0, chunk.length);
+  const tailLength = Math.min(size - chunk.length, chunk.length);
+  const tailText = tailLength ? textAt(size - tailLength, tailLength) : '';
+  const parseLines=txt=>txt.split('\n').filter(Boolean).flatMap(line=>{try{return[JSON.parse(line)];}catch{return[];}});
+  const headLines=parseLines(headText);
+  const tailLines=tailText?parseLines(tailText.slice(tailText.indexOf('\n')+1)):headLines;
+  const header=headLines[0];if(!object(header)||header.type!=='session'||!token(header.id,128))return null;
+  const info=headLines.find(l=>object(l)&&l.type==='session_info'&&typeof l.name==='string'&&l.name.startsWith('subagent-'));
+  if(!info)return null;
+  const m=info.name.match(/^subagent-(.+)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(\d+)$/);
+  const role=token(m?.[1],128);
+  const runId=token(m?.[2],128)??token(path.basename(path.dirname(path.dirname(childFile))),128);
+  const mc=headLines.find(l=>object(l)&&l.type==='model_change'&&token(l.provider)&&token(l.modelId));
+  const uMsg=headLines.find(l=>object(l)&&l.message?.role==='user');
+  const aMsgs=[...headLines,...tailLines].filter(l=>object(l)&&l.message?.role==='assistant');
+  const lastA=aMsgs.at(-1);
+  const obsModel=(lastA?.message&&token(lastA.message.provider)&&token(lastA.message.model))?model(lastA.message.provider,lastA.message.model):mc?model(mc.provider,mc.modelId):undefined;
+  const uRaw=typeof uMsg?.message?.content==='string'?uMsg.message.content:Array.isArray(uMsg?.message?.content)?uMsg.message.content.find(b=>b?.type==='text')?.text:undefined;
+  const aRaw=typeof lastA?.message?.content==='string'?lastA.message.content:Array.isArray(lastA?.message?.content)?lastA.message.content.filter(b=>b?.type==='text'&&typeof b?.text==='string').map(b=>b.text.trim()).join('\n'):undefined;
+  const pText=cleanText(uRaw,4096),oText=cleanText(aRaw,4096);
+  const startedAt=iso(header.timestamp),endedAt=iso(lastA?.timestamp??info.timestamp);
+  return { id: header.id, role, runId, obsModel, pText, oText, startedAt, endedAt };
+}
+function collectNative(options,state,parents,subSessions) {
   const roots=new Map(parents.map(p=>[p.id,p])),sessionProofs=new Map(),runProofs=new Map(),candidates=[],seenFiles=new Set(),processed=new Set();let metadataBytes=0;
   for(const parent of parents){const proof={rootParentId:parent.id,executionId:'session-'+parent.id,file:parent.sessionFile,sessionId:parent.id,rootRunId:undefined};sessionProofs.set(parent.id,proof);sessionProofs.set(parent.sessionFile,proof);}
   const addFiles=(directory,depth=1)=>{
@@ -327,35 +448,10 @@ function collectNative(options,state,parents) {
       const subKey='subsession:'+sourceKey(childFile);
       const cached=state.native[subKey];
       if(cached&&cached.parentIdentity===pIdentity&&cached.sourceIdentity===sIdentity)continue;
-      const fd=fs.openSync(childFile,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));
-      let headText='',tailText='';
-      try{
-        const headLen=Math.min(stat.size,65536);
-        const hb=Buffer.alloc(headLen);fs.readSync(fd,hb,0,headLen,0);headText=hb.toString('utf8');
-        if(stat.size>65536){
-          const tailLen=Math.min(stat.size-65536,65536);
-          const tb=Buffer.alloc(tailLen);fs.readSync(fd,tb,0,tailLen,stat.size-tailLen);tailText=tb.toString('utf8');
-        }
-      }finally{fs.closeSync(fd);}
-      const parseLines=txt=>txt.split('\n').filter(Boolean).flatMap(line=>{try{return[JSON.parse(line)];}catch{return[];}});
-      const headLines=parseLines(headText);
-      const tailLines=tailText?parseLines(tailText.slice(tailText.indexOf('\n')+1)):headLines;
-      const header=headLines[0];if(!object(header)||header.type!=='session'||!token(header.id,128))continue;
-      const info=headLines.find(l=>object(l)&&l.type==='session_info'&&typeof l.name==='string'&&l.name.startsWith('subagent-'));
-      if(!info)continue;
-      const m=info.name.match(/^subagent-(.+)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(\d+)$/);
-      const role=token(m?.[1],128);
-      const runId=token(m?.[2],128)??token(path.basename(path.dirname(path.dirname(childFile))),128);
-      const mc=headLines.find(l=>object(l)&&l.type==='model_change'&&token(l.provider)&&token(l.modelId));
-      const uMsg=headLines.find(l=>object(l)&&l.message?.role==='user');
-      const aMsgs=[...headLines,...tailLines].filter(l=>object(l)&&l.message?.role==='assistant');
-      const lastA=aMsgs.at(-1);
-      const obsModel=(lastA?.message&&token(lastA.message.provider)&&token(lastA.message.model))?model(lastA.message.provider,lastA.message.model):mc?model(mc.provider,mc.modelId):undefined;
-      const uRaw=typeof uMsg?.message?.content==='string'?uMsg.message.content:Array.isArray(uMsg?.message?.content)?uMsg.message.content.find(b=>b?.type==='text')?.text:undefined;
-      const aRaw=typeof lastA?.message?.content==='string'?lastA.message.content:Array.isArray(lastA?.message?.content)?lastA.message.content.filter(b=>b?.type==='text'&&typeof b?.text==='string').map(b=>b.text.trim()).join('\n'):undefined;
-      const pText=cleanText(uRaw,4096),oText=cleanText(aRaw,4096);
-      const startedAt=iso(header.timestamp),endedAt=iso(lastA?.timestamp??info.timestamp);
-      const existing=Object.values(state.native).find(r=>r.rootParentId===parent.id&&r!==cached&&(r.execution.sessionId===header.id||(runId&&r.execution.nativeRunId===runId)));
+      const summary = subSessions.read(childFile, stat, pIdentity, state.scope);
+      if (!summary) continue;
+      const {id, role, runId, obsModel, pText, oText, startedAt, endedAt} = summary;
+      const existing=Object.values(state.native).find(r=>r.rootParentId===parent.id&&r!==cached&&(r.execution.sessionId===id||(runId&&r.execution.nativeRunId===runId)));
       if(existing){
         if(role&&!existing.execution.role)existing.execution.role=role;
         if(obsModel&&!existing.execution.observedModel)existing.execution.observedModel=obsModel;
@@ -367,10 +463,10 @@ function collectNative(options,state,parents) {
         continue;
       }
       const row={
-        id:'subagent-'+(runId??header.id),
+        id:'subagent-'+(runId??id),
         kind:'native-subagent',
         parentExecutionId:context.executionId,
-        sessionId:header.id,
+        sessionId:id,
         status:'completed',
         ...(runId?{nativeRunId:runId}:{}),
         ...(role?{role}:{}),
@@ -380,14 +476,19 @@ function collectNative(options,state,parents) {
         ...(pText?{prompt:pText}:{}),
         ...(oText?{output:oText}:{})
       };
-      upsert(subKey,row,context,{kind:'native-status',file:childFile,stat,runId:runId??header.id});
+      upsert(subKey,row,context,{kind:'native-status',file:childFile,stat,runId:runId??id});
     }catch{}
   }
 }
 function scopeKeyForProof(scope){return[scope.adoptionId,scope.charterHash];}
 
 export function maintainWorkbenchStorage(options,activeScopes=[],reserveBytes=0) {
+  return checkStorage(options, activeScopes, reserveBytes, true);
+}
+
+function checkStorage(options, activeScopes, reserveBytes=0, reportPartitions=false) {
   const active=new Set(activeScopes.map(s=>path.join(options.stateDir,digest(s.ownerKey),digest([s.cwd,s.adoptionId,s.charterHash])))),partitions=[];
+  const candidates = [];
   let bytes=0,removed=0;
   for(const owner of fs.readdirSync(options.stateDir,{withFileTypes:true})){
     if(!owner.isDirectory()||!/^[a-f0-9]{64}$/.test(owner.name))continue;
@@ -401,6 +502,17 @@ export function maintainWorkbenchStorage(options,activeScopes=[],reserveBytes=0)
         bytes+=size;
         // Unknown/private files count against the quota but are never garbage-collected.
         if(names.some(name=>!['checkpoint.json','pending.json'].includes(name)))continue;
+        candidates.push({owner,entry,dir,file,names,stamps,size});
+      }catch{}
+    }
+  }
+  const limit=options.maxStateBytes??64*1024*1024,maxInactive=options.maxInactivePartitions??32;
+  // Stat every file, including private ones. No checkpoint needs parsing until
+  // its partition might be evicted or an exact count has been requested.
+  if (!reportPartitions && bytes + reserveBytes <= limit &&
+      candidates.filter(p => !active.has(p.dir)).length <= maxInactive) return;
+  for (const {owner,entry,dir,file,names,stamps,size} of candidates) {
+      try{
         let checkpoint;try{checkpoint=json(file,16*1024*1024);}catch(error){if(error.code!=='ENOENT')continue;checkpoint=json(path.join(dir,'pending.json'),16*1024*1024).state;}
         const s=checkpoint.scope;
         if(checkpoint.schema!=='pi-workbench-sync-checkpoint.v1'||digest(s.ownerKey)!==owner.name||digest([s.cwd,s.adoptionId,s.charterHash])!==entry.name)continue;
@@ -409,9 +521,7 @@ export function maintainWorkbenchStorage(options,activeScopes=[],reserveBytes=0)
         if(!live)try{const proof=path.join(options.adoptionRoot,digest(s.ownerKey),digest(s.cwd),'adopted.json'),pointer=json(proof,16384),state=json(path.join(s.cwd,'.pi/research-loop/state.json'),256*1024);live=pointer.confirmed===true&&pointer.id===s.adoptionId&&'sha256:'+digest(state.charter)===s.charterHash;}catch(error){live=error.code!=='ENOENT';}
         partitions.push({dir,names,bytes:size,live,mtime:Math.max(...names.map(name=>fs.statSync(path.join(dir,name)).mtimeMs)),stamps});
       }catch{}
-    }
   }
-  const limit=options.maxStateBytes??64*1024*1024,maxInactive=options.maxInactivePartitions??32;
   const inactive=partitions.filter(p=>!p.live).sort((a,b)=>a.mtime-b.mtime);
   while(inactive.length>maxInactive||bytes+reserveBytes>limit){
     const old=inactive.shift();if(!old)break;
@@ -446,17 +556,22 @@ export function createWorkbenchSyncCollector(options) {
   fs.writeFileSync(lockFd,lockText);fs.fsyncSync(lockFd);
   const ownsLock=()=>{const named=fs.lstatSync(lock);if(named.dev!==lockOwned.dev||named.ino!==lockOwned.ino||readVerified(lock,1024)!==lockText)throw Error('collector-lock-lost');};
   let scopes=[],closed=false;const runtimeIssues=new Map(),lastSuccessfulTickAt=new Map();
+  let summaries = new Map();
   const location=scope=>path.join(options.stateDir,digest(scope.ownerKey),digest([scope.cwd,scope.adoptionId,scope.charterHash]));
   const load=scope=>{const dir=location(scope),file=path.join(dir,'checkpoint.json'),wal=path.join(dir,'pending.json');privateDir(dir);let s;try{s=json(file,16*1024*1024);}catch(error){if(error.code==='ENOENT')s=initial(scope);else throw error;}if(s.schema!=='pi-workbench-sync-checkpoint.v1'||s.scope.ownerKey!==scope.ownerKey||s.scope.charterHash!==scope.charterHash)throw Error('checkpoint-scope-invalid');if(fs.existsSync(wal)){const pending=json(wal,16*1024*1024);if(pending.state?.schema!=='pi-workbench-sync-checkpoint.v1'||pending.state.scope.ownerKey!==scope.ownerKey||pending.state.scope.charterHash!==scope.charterHash)throw Error('journal-scope-invalid');if(pending.id!==s.lastBatchId){s=pending.state;s.lastBatchId=pending.id;durable(file,s);}fs.unlinkSync(wal);}return s;};
-  const commit=(scope,state)=>{ownsLock();maintainWorkbenchStorage(options,scopes,2*Buffer.byteLength(JSON.stringify(state))+256);const dir=location(scope),id=digest(state);durable(path.join(dir,'pending.json'),{id,state});options.fault?.('after-journal');state.lastBatchId=id;durable(path.join(dir,'checkpoint.json'),state);options.fault?.('after-checkpoint');fs.unlinkSync(path.join(dir,'pending.json'));};
-  async function tick(){if(closed)return;ownsLock();if(options.refreshNativeRoots)options.nativeRoots=options.refreshNativeRoots();scopes=discoverWorkbenchScopes(options);try{maintainWorkbenchStorage(options,scopes);}catch{for(const scope of scopes)runtimeIssues.set(location(scope),'collector-storage-capacity');return;}for(const scope of scopes){try{runtimeIssues.delete(location(scope));const state=load(scope),before=digest(state);state.scope=scope;state.issues=[];const discovery=discoverParents(options,scope);if(discovery.partial)state.issues.push('history-discovery-capacity');const allowed=new Set(discovery.parents.map(p=>p.id));for(const id of Object.keys(state.parents))if(!allowed.has(id))delete state.parents[id];let admitted=0;const offset=state.nextParent??0,ordered=[...discovery.parents.slice(offset),...discovery.parents.slice(0,offset)];state.nextParent=discovery.parents.length>(options.sourcesPerTick??32)?(offset+(options.sourcesPerTick??32))%discovery.parents.length:0;
-      for(const parent of ordered){if(++admitted>(options.sourcesPerTick??32)){state.issues.push('parent-catchup-capacity');break;}const identity=parentIdentity(parent);let previous=state.parents[parent.id];if(previous&&previous.identity!==identity){state.issues.push('parent-identity-changed');delete state.parents[parent.id];for(const k of Object.keys(state.sources))if(state.sources[k].rootParentId===parent.id)delete state.sources[k];for(const k of Object.keys(state.native))if(state.native[k].rootParentId===parent.id)delete state.native[k];previous=undefined;}const root=previous??{identity,sessionFile:parent.sessionFile,usage:emptyUsage(),execution:{id:'session-'+parent.id,kind:'pi-session',sessionId:parent.id,status:'unknown',...(iso(parent.header.timestamp)?{startedAt:iso(parent.header.timestamp)}:{}),...(typeof parent.name==='string'&&parent.name.trim()?{prompt:parent.name.slice(0,32768)}:{}),...(typeof parent.model==='string'&&parent.model.trim()?{observedModel:parent.model}:{})}};
+  const commit=(scope,state)=>{ownsLock();checkStorage(options,scopes,2*Buffer.byteLength(JSON.stringify(state))+256);const dir=location(scope),id=digest(state);durable(path.join(dir,'pending.json'),{id,state});options.fault?.('after-journal');state.lastBatchId=id;durable(path.join(dir,'checkpoint.json'),state);options.fault?.('after-checkpoint');fs.unlinkSync(path.join(dir,'pending.json'));};
+  async function tick(){if(closed)return;ownsLock();if(options.refreshNativeRoots)options.nativeRoots=options.refreshNativeRoots();scopes=discoverWorkbenchScopes(options);const history=indexHistory(options);
+    const subSessions = subSessionReader(summaries);
+    summaries = subSessions.entries;
+    try{checkStorage(options,scopes);}catch{for(const scope of scopes)runtimeIssues.set(location(scope),'collector-storage-capacity');return;}for(const scope of scopes){try{runtimeIssues.delete(location(scope));const state=load(scope),before=digest(state);state.scope=scope;state.issues=[];const discovery=discoverParents(history,scope);if(discovery.partial)state.issues.push('history-discovery-capacity');const allowed=new Set(discovery.parents.map(p=>p.id));for(const id of Object.keys(state.parents))if(!allowed.has(id))delete state.parents[id];
+      const ordered = pendingParents(state, discovery.parents, options.sourcesPerTick ?? 32);
+      for(const parent of ordered){const identity=parentIdentity(parent);let previous=state.parents[parent.id];if(previous&&previous.identity!==identity){state.issues.push('parent-identity-changed');delete state.parents[parent.id];for(const k of Object.keys(state.sources))if(state.sources[k].rootParentId===parent.id)delete state.sources[k];for(const k of Object.keys(state.native))if(state.native[k].rootParentId===parent.id)delete state.native[k];previous=undefined;}const root=previous??{identity,sessionFile:parent.sessionFile,usage:emptyUsage(),execution:{id:'session-'+parent.id,kind:'pi-session',sessionId:parent.id,status:'unknown',...(iso(parent.header.timestamp)?{startedAt:iso(parent.header.timestamp)}:{}),...(typeof parent.name==='string'&&parent.name.trim()?{prompt:parent.name.slice(0,32768)}:{}),...(typeof parent.model==='string'&&parent.model.trim()?{observedModel:parent.model}:{})}};
 if(!root.execution.prompt&&typeof parent.name==='string'&&parent.name.trim())root.execution.prompt=parent.name.slice(0,32768);
-if(!root.execution.observedModel&&typeof parent.model==='string'&&parent.model.trim())root.execution.observedModel=parent.model;root.identity=identity;state.parents[parent.id]=root;const key=sourceKey(parent.sessionFile),old=state.sources[key];const source={...old,file:parent.sessionFile,rootParentId:parent.id,parentIdentity:identity,header:parent.header,usageSince:iso(participation(parent).joinedAt),pending:old?.pending??{},execution:root.execution};try{const batch=sourceEntries(options,parent.sessionFile,source.cursor,parent.header);collectEntries(state,source,batch.entries,scope);source.cursor=batch.cursor;state.sources[key]=source;if(batch.partial)state.issues.push('catchup-pending');}catch(e){state.issues.push(issueCode(e));}}
-      collectNative(options,state,discovery.parents);for(const record of Object.values(state.native)){try{noLinks(record.sourceFile);const st=fs.lstatSync(record.sourceFile);if(record.sourceKind!=='tool-call'&&[st.dev,st.ino,st.size,st.mtimeMs].join(':')!==record.sourceIdentity)throw Error('native-source-changed');}catch{state.issues.push('native-source-unavailable');if(!TERMINAL.has(record.execution.status)){record.execution.status='unknown';record.execution.currentTool=null;}}}const orderedNative=Object.entries(state.native).filter(([,r])=>state.parents[r.rootParentId]?.identity===r.parentIdentity).sort((a,b)=>(Number(!TERMINAL.has(b[1].execution.status))-Number(!TERMINAL.has(a[1].execution.status)))||(b[1].execution.lastActivityAt??b[1].execution.endedAt??b[1].execution.startedAt??'').localeCompare(a[1].execution.lastActivityAt??a[1].execution.endedAt??a[1].execution.startedAt??''));
+if(!root.execution.observedModel&&typeof parent.model==='string'&&parent.model.trim())root.execution.observedModel=parent.model;root.identity=identity;state.parents[parent.id]=root;const key=sourceKey(parent.sessionFile),old=state.sources[key];const source={...old,file:parent.sessionFile,rootParentId:parent.id,parentIdentity:identity,header:parent.header,usageSince:iso(participation(parent).joinedAt),pending:old?.pending??{},execution:root.execution};try{const batch=sourceEntries(options,parent.sessionFile,source.cursor,parent.header);collectEntries(state,source,batch.entries,scope);source.cursor=batch.cursor;source.stamp=batch.stamp;state.sources[key]=source;if(batch.partial)state.issues.push('catchup-pending');}catch(e){state.issues.push(issueCode(e));}}
+      collectNative(options,state,discovery.parents,subSessions);for(const record of Object.values(state.native)){try{noLinks(record.sourceFile);const st=fs.lstatSync(record.sourceFile);if(record.sourceKind!=='tool-call'&&[st.dev,st.ino,st.size,st.mtimeMs].join(':')!==record.sourceIdentity)throw Error('native-source-changed');}catch{state.issues.push('native-source-unavailable');if(!TERMINAL.has(record.execution.status)){record.execution.status='unknown';record.execution.currentTool=null;}}}const orderedNative=Object.entries(state.native).filter(([,r])=>state.parents[r.rootParentId]?.identity===r.parentIdentity).sort((a,b)=>(Number(!TERMINAL.has(b[1].execution.status))-Number(!TERMINAL.has(a[1].execution.status)))||(b[1].execution.lastActivityAt??b[1].execution.endedAt??b[1].execution.startedAt??'').localeCompare(a[1].execution.lastActivityAt??a[1].execution.endedAt??a[1].execution.startedAt??''));
       const byExecution=new Map(orderedNative.map(item=>[item[1].execution.id,item])),kept=new Map();
       for(const item of orderedNative){const chain=[],seen=new Set();let current=item;while(current&&!kept.has(current[0])&&chain.length<9&&!seen.has(current[0])){chain.unshift(current);seen.add(current[0]);current=byExecution.get(current[1].execution.parentExecutionId);}if(kept.size+chain.length>128){state.issues.push('native-retention-capacity');continue;}for(const ancestor of chain)kept.set(ancestor[0],ancestor[1]);}state.native=Object.fromEntries(kept);
-      const nativeFiles=new Set(Object.values(state.native).map(r=>r.execution.sessionId).filter(Boolean));for(const k of Object.keys(state.sources)){const s=state.sources[k];if(!state.parents[s.rootParentId]||s.execution.kind==='native-subagent'&&!nativeFiles.has(s.header.id))delete state.sources[k];}if(Object.keys(state.sources).length>1024)throw Error('source-capacity');Object.assign(state,normalizeConfiguration(options,scope));state.issues=[...new Set(state.issues)].slice(0,32);const fresh=discoverParents(options,scope).parents;const freshMap=new Map(fresh.map(p=>[p.id,parentIdentity(p)]));for(const id of Object.keys(state.parents))if(freshMap.get(id)!==state.parents[id].identity)delete state.parents[id];if(!discoverWorkbenchScopes(options).some(s=>s.ownerKey===scope.ownerKey&&s.cwd===scope.cwd&&s.adoptionId===scope.adoptionId&&s.charterHash===scope.charterHash))continue;if(digest(state)!==before){state.updatedAt=new Date().toISOString();commit(scope,state);}lastSuccessfulTickAt.set(location(scope),iso(options.now?.()??Date.now()));
+      const nativeFiles=new Set(Object.values(state.native).map(r=>r.execution.sessionId).filter(Boolean));for(const k of Object.keys(state.sources)){const s=state.sources[k];if(!state.parents[s.rootParentId]||s.execution.kind==='native-subagent'&&!nativeFiles.has(s.header.id))delete state.sources[k];}if(Object.keys(state.sources).length>1024)throw Error('source-capacity');Object.assign(state,normalizeConfiguration(options,scope));state.issues=[...new Set(state.issues)].slice(0,32);const fresh=discoverParents(history,scope).parents;const freshMap=new Map(fresh.map(p=>[p.id,parentIdentity(p)]));for(const id of Object.keys(state.parents))if(freshMap.get(id)!==state.parents[id].identity)delete state.parents[id];if(!discoverWorkbenchScopes(options).some(s=>s.ownerKey===scope.ownerKey&&s.cwd===scope.cwd&&s.adoptionId===scope.adoptionId&&s.charterHash===scope.charterHash))continue;if(digest(state)!==before){state.updatedAt=new Date().toISOString();commit(scope,state);}lastSuccessfulTickAt.set(location(scope),iso(options.now?.()??Date.now()));
     }catch(error){runtimeIssues.set(location(scope),error.message==='collector-storage-capacity'?'collector-storage-capacity':'collector-scope-unavailable');options.onError?.('collector-scope-unavailable');}}}
   function readForCaller(binding, sessions) {
     ownsLock();
@@ -477,7 +592,7 @@ if(!root.execution.observedModel&&typeof parent.model==='string'&&parent.model.t
       return heartbeatAt ? [{ cwd, ownerKey, adoptionId, charterHash, heartbeatAt }] : [];
     });
   }
-  return{tick,readForCaller,heartbeats,close(){if(closed)return;closed=true;let owned=false;try{ownsLock();owned=true;}catch{}try{fs.closeSync(lockFd);}catch{}if(owned)try{fs.unlinkSync(lock);}catch{}}};
+  return{tick,readForCaller,heartbeats,close(){if(closed)return;closed=true;summaries.clear();let owned=false;try{ownsLock();owned=true;}catch{}try{fs.closeSync(lockFd);}catch{}if(owned)try{fs.unlinkSync(lock);}catch{}}};
 }
 
 function projectWorkbenchObservation(scope, state, sessions, heartbeatAt) {

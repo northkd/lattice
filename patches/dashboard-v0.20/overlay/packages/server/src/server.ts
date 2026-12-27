@@ -3365,6 +3365,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
   };
   const resWorkflowService = registerResWorkflowRoutes(fastify, {
     ...resWorkflowAccessDeps,
+    liveSessions: () => sessionManager.listAll(),
     networkGuard,
     pool: () => directoryService.ensureLoadWorkerPool(),
     remoteTranscriptStore,

@@ -4,7 +4,7 @@
 
 本次修改基于 `main` 的 `36a5540`，交付分支为 `feat/autonomous-collaboration-20261106`。Dashboard 仍以固定上游提交 `65dc4558c7b07ef755ee4f0eda89d9f63e7e76e0` 为基线。本文说明实际执行方式和验证边界；合成演示中的任务、结果和授权均不是科研运行记录。
 
-同日后续增加了完整目标委托和有限上下文回执，详见[主 agent 上下文减负](context-offload.md)与[跟进验证](context-offload-validation.json)。本文末尾保留六项原始修改的首轮验证记录；后续的 627 文件覆盖层和 308 项 Harness 回归以跟进记录为准。
+同日后续增加了完整目标委托和有限上下文回执，详见[主 agent 上下文减负](context-offload.md)与[跟进验证](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/context-offload-validation.json)。本文末尾保留六项原始修改的首轮验证记录；后续的 627 文件覆盖层和 308 项 Harness 回归以跟进记录为准。
 
 ## 本次修改
 
@@ -107,13 +107,13 @@
 
 以下截图来自 2026-11-06 最终实际构建与原生服务部署；会话、任务、结果及授权使用明确标记的合成演示。
 
-![真实派发来源形成的三层协作关系（合成数据）](screenshots/06-agents-demo-1440.png)
+![真实派发来源形成的三层协作关系（合成数据）](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/screenshots/06-agents-demo-1440.png)
 
-![堆叠执行直接在当前画布内展开（合成数据）](screenshots/12-subagents-spread-1440.png)
+![堆叠执行直接在当前画布内展开（合成数据）](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/screenshots/12-subagents-spread-1440.png)
 
-![长任务授权的任务、范围与时长编辑（合成数据）](screenshots/14a-task-authorization-editor-1440.png)
+![长任务授权的任务、范围与时长编辑（合成数据）](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/screenshots/14a-task-authorization-editor-1440.png)
 
-[360px 画布展开](screenshots/13-subagents-spread-360.png) · [启用后的授权状态](screenshots/14-task-authorization-1440.png) · [深色主题与滚动条](screenshots/09-workbench-dark-1440.png)
+[360px 画布展开](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/screenshots/13-subagents-spread-360.png) · [启用后的授权状态](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/screenshots/14-task-authorization-1440.png) · [深色主题与滚动条](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/screenshots/09-workbench-dark-1440.png)
 
 ## 部署与复现
 
@@ -163,7 +163,7 @@ node scripts/ui-preview/launcher.mjs run \
 
 浏览器实际检查了五个主视图、未发送消息与未保存编辑、三层协作来源、父会话导航、正常及减少动效模式下的画布展开、360px 窄屏、授权编辑与撤销、费用和明暗主题。移动场景沿用现有响应式外壳重挂载行为，并通过移动导航进入智能体视图；没有声称桌面选中状态跨断点保持。
 
-可核查的记录包括 [机器可读验证结果](validation.json)、[浏览器完整检查表](evidence/browser-report.json)、[测试输出摘录](evidence/test-summary.txt)、[完整类型诊断](evidence/typescript-diagnostics.txt)和[类型诊断对比](evidence/typescript-comparison.json)。保留了最终运行的六张重点截图；原始浏览器报告还列出了启动器临时生成的其他截图，可按上述命令重放。
+可核查的记录包括 [机器可读验证结果](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/validation.json)、[浏览器完整检查表](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/evidence/browser-report.json)、[测试输出摘录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/evidence/test-summary.txt)、[完整类型诊断](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/evidence/typescript-diagnostics.txt)和[类型诊断对比](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/autonomous-collaboration/evidence/typescript-comparison.json)。保留了最终运行的六张重点截图；原始浏览器报告还列出了启动器临时生成的其他截图，可按上述命令重放。
 
 ## 验证边界
 

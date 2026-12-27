@@ -4,8 +4,9 @@ import { getApiBase, useApiBase } from '../../lib/api/api-context.js';
 import { getResearchAccessMode, updateResearchAccessMode, type ResearchAccessMode } from '../../lib/api/research-access-mode-api.js';
 
 /** A persisted workspace preference. Choosing a mode is the operator action. */
-export function ResearchAccessControls({ cwd, connectionGeneration = 0 }: {
+export function ResearchAccessControls({ cwd, visible = true, connectionGeneration = 0 }: {
   cwd: string;
+  visible?: boolean;
   connectionGeneration?: number;
 }) {
   const apiBase = useApiBase(), id = useId();
@@ -21,11 +22,11 @@ export function ResearchAccessControls({ cwd, connectionGeneration = 0 }: {
   const current = (abort: AbortController) => !abort.signal.aborted && generation.current === scope && getApiBase() === apiBase;
 
   async function reload() {
-    if (pendingSave.current === scope) return;
+    if (pendingSave.current === scope || requests.current.size > 0) return;
     const read = ++sequence.current;
     const abort = new AbortController(); requests.current.add(abort);
     try {
-      const fresh = await getResearchAccessMode(cwd, abort.signal);
+      const fresh = await getResearchAccessMode(cwd, AbortSignal.any([abort.signal, AbortSignal.timeout(25_000)]));
       // The admitted server canonicalizes directory aliases (for example
       // /var on macOS). Request scope/epoch, not string equality, binds a read.
       if (!current(abort) || read !== sequence.current || pendingSave.current === scope) return;
@@ -37,15 +38,23 @@ export function ResearchAccessControls({ cwd, connectionGeneration = 0 }: {
     } finally { requests.current.delete(abort); }
   }
 
-  useEffect(() => {
-    void reload();
-    const timer = window.setInterval(() => void reload(), 15000);
-    return () => {
-      sequence.current++; window.clearInterval(timer);
-      for (const request of requests.current) request.abort();
-      requests.current.clear();
-    };
+  useEffect(() => () => {
+    sequence.current++;
+    for (const request of requests.current) request.abort();
+    requests.current.clear();
   }, [scope]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const check = () => { if (!document.hidden) void reload(); };
+    check();
+    const timer = window.setInterval(check, 15000);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [scope, visible]);
 
   async function choose(mode: ResearchAccessMode['mode']) {
     if (!value || pendingSave.current === scope || mode === value.mode || !['default', 'full-access'].includes(mode)) return;

@@ -11,7 +11,7 @@
 | 后台主线监督及比例化/阶段降频 | `extensions/mainline-supervision/`源码、离线/host/SDK合成检查与只读角色 | 根包自动发现；显式配置自己的认证模型与每项目最小证据授权；见[SUPERVISION.md](SUPERVISION.md)，不复制私人监管状态 |
 | 受控嵌套与监督科研约定 | `config/AGENTS.md`与脱离作者模型绑定的角色 | 仅当前授权/资源内生效；不使角色无限存活，不自动转交外发/SSH权限 |
 | 9 个额外 dashboard server/shared 源文件 | 第三个 MIT 补丁 `0003-deployed-runtime-config.patch`；旧部署shared reader的context-window解析 | `prepare-dashboard.sh`顺序应用4补丁，按`config/snapshot.json`核对完整源码hash，再构建 |
-| 当前 dashboard 完整开发差异 | 第4补丁 `0004-current-development.patch`；计费、Goal、会话入口与历史重放候选 | 查看[本轮更新](UPDATES-2026-10-18.md)；保存源码不等于全部已部署 |
+| 当前 dashboard 完整开发差异 | 第4补丁 `0004-current-development.patch`；计费、Goal、会话入口与历史重放候选 | 查看[本轮更新](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/UPDATES-2026-10-18.md)；保存源码不等于全部已部署 |
 | 原生 Goal Resume／轮数预算ACK | `patches/goals/pi-goal-hermes-0.1.0-resume.patch`、`config/goal-hermes-patch.json`与显式应用脚本 | 单独安装原生0.1.0包并注册settings；隔离目录内核对版本与9文件前后hash；不自动加载或启动目标 |
 | 21项CNY费率 | `config/model-pricing.example.json`仅含provider、模型ID与cost | 手动合并费率，不覆盖现有`models.json`；自行保留端点与认证 |
 | 子代理嵌套 async 身份修正 | `patches/subagents/`、包版本和前后hash、MIT许可证 | 核心安装后自动应用；未知版本或未知源码拒绝修改；check-only可验证 |
@@ -89,4 +89,4 @@ PI_RESEARCH_AGENT_DIR=/absolute/path/to/new-agent \
 - 本机专用且许可未证实的20个技能。
 - 新设备CPU/OS/系统工具、网页实际模型、远程计算资源差异。
 
-因此现在的目标是**可复刻当前已保存的软件源码和配置机制**，而不是把私有整机镜像放进Git。是否完整安装、插件加载、fresh dashboard build和认证工作流可用，仍需看[验证记录](VALIDATION.md)，不能由文件数量推导。
+因此现在的目标是**可复刻当前已保存的软件源码和配置机制**，而不是把私有整机镜像放进Git。是否完整安装、插件加载、fresh dashboard build和认证工作流可用，仍需看[验证记录](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/VALIDATION.md)，不能由文件数量推导。

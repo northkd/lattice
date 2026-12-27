@@ -23,5 +23,13 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 
+# Local browser runs and runtime diagnostics
+/.playwright-cli/
+/output/playwright/
+/playwright-report/
+/test-results/
+*.heapsnapshot
+*.cpuprofile
+
 # Generated machine-local skill indexes must never be committed.
 /extensions/research-loop/generated/

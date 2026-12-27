@@ -244,17 +244,17 @@ SDK 检查拦截 `fetch`，不发网络模型请求。
 
 | 证据文件 | 内容 |
 |---|---|
-| [test-summary.txt](evidence/test-summary.txt) | Harness、client、server、构建日志节选 |
-| [browser-report.json](evidence/browser-report.json) | 39 项浏览器结果、绑定状态、原文件保留断言 |
-| [sdk-validation.json](evidence/sdk-validation.json) | 16 项实际 SDK / driver 检查与零网络计数 |
-| [server-baseline-comparison.json](evidence/server-baseline-comparison.json) | 同布局前后失败对照、额外 native 路径控制 |
-| [overlay-verification.json](evidence/overlay-verification.json) | 648 项覆盖层核验 |
-| [typescript-comparison.json](evidence/typescript-comparison.json) | 当前与[上一轮基线](../workflow-controls/evidence/typescript-diagnostics.txt)的诊断对比 |
-| [typescript-diagnostics.txt](evidence/typescript-diagnostics.txt) | 当前 61 条类型诊断 |
+| [test-summary.txt](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/test-summary.txt) | Harness、client、server、构建日志节选 |
+| [browser-report.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/browser-report.json) | 39 项浏览器结果、绑定状态、原文件保留断言 |
+| [sdk-validation.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/sdk-validation.json) | 16 项实际 SDK / driver 检查与零网络计数 |
+| [server-baseline-comparison.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/server-baseline-comparison.json) | 同布局前后失败对照、额外 native 路径控制 |
+| [overlay-verification.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/overlay-verification.json) | 648 项覆盖层核验 |
+| [typescript-comparison.json](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/typescript-comparison.json) | 当前与[上一轮基线](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/workflow-controls/evidence/typescript-diagnostics.txt)的诊断对比 |
+| [typescript-diagnostics.txt](https://github.com/northkd/lattice/blob/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/typescript-diagnostics.txt) | 当前 61 条类型诊断 |
 
-![已接入会话显示旧目标绑定与版本衔接入口；合成隔离项目](evidence/22-charter-binding-stale-1440.png)
+![已接入会话显示旧目标绑定与版本衔接入口；合成隔离项目](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/22-charter-binding-stale-1440.png)
 
-![一次合法衔接后显示当前目标版本已绑定；原会话与研究记录保留](evidence/23-charter-binding-current-1440.png)
+![一次合法衔接后显示当前目标版本已绑定；原会话与研究记录保留](https://raw.githubusercontent.com/northkd/lattice/b4d8e10c825755a96db2283d32148d0b6c67df51/docs/charter-binding-models/evidence/23-charter-binding-current-1440.png)
 
 本目录只保存本轮新增的两张绑定截图。
 浏览器报告保留完整回归的截图名称。
